@@ -41,11 +41,13 @@
 
 /* Used for version information displayed to user at boot (& stored in os_release string) */
 #ifndef KERNEL_VERSION
-#define KERNEL_VERSION "- GIT "
+#define KERNEL_VERSION "RP2350"
 #endif
 
 /* actual version string */
-#define KVS(v,s,o) "FreeDOS kernel " v "(build 20" #s " OEM:" #o ") [compiled " __DATE__ "]\n"
+#define STR2(x) #x
+#define STR(x) STR2(x)
+#define KVS(v,s,o) "FreeDOS " STR(MAJOR_RELEASE) "." STR(MINOR_RELEASE) " kernel " v " (build 20" #s " OEM:" #o ") [compiled " __DATE__ "]\n"
 #define xKVS(v,s,o) KVS(v,s,o)
 #define KERNEL_VERSION_STRING xKVS(KERNEL_VERSION, REVISION_SEQ, OEM_ID)
-
+#define KERNEL_VERSION_SHORT_STRING "FreeDOS " STR(MAJOR_RELEASE) "." STR(MINOR_RELEASE) " " KERNEL_VERSION " kernel\n"
