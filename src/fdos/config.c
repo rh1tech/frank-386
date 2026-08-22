@@ -1,6 +1,26 @@
 #include <ctype.h>
+
+#define new fdos_new
+#define strchr fdos_strchr_compat
+#define _Static_assert static_assert
+extern "C" {
 #include "bios/bios.h"
 #include "hdrs.h"
+}
+#undef _Static_assert
+#undef strchr
+#undef new
+#ifdef load
+#undef load
+#endif
+#include "guest_ref.hpp"
+
+using fdos_guest::lol_ref;
+using fdos_guest::dos_data_ref;
+static constexpr uint32_t config_fixed_data_linear = ((uint32_t)DOS_PSP << 4) + 0x08F0u;
+static constexpr uint32_t config_internal_data_linear = ((uint32_t)DOS_PSP << 4) + X86_INTERNAL_DATA_OFF;
+static const lol_ref config_lol(config_fixed_data_linear);
+static const dos_data_ref config_idata(config_internal_data_linear);
 
 #define HMA_NONE 0              /* do nothing */
 #define HMA_REQ 1               /* DOS = HIGH detected */
@@ -146,8 +166,8 @@ STATIC void config_init_buffers_ex(int wantedbuffers, int allow_hma)
   if (wantedbuffers > buffers)   /* more specified than available -> get em */
     buffers = wantedbuffers;
 
-  LoL->nbuffers = buffers;
-  LoL->inforecptr = LoL->firstbuf;
+  config_lol.nbuffers() = buffers;
+  config_lol.inforecptr(config_lol.firstbuf());
   struct buffer *pbuffer;
   dos_far_ptr x86_buffer;
   {
@@ -162,17 +182,17 @@ STATIC void config_init_buffers_ex(int wantedbuffers, int allow_hma)
     }
     else
     {
-      LoL->bufloc = LOC_HMA;
+      config_lol.bufloc() = LOC_HMA;
       /* space in HMA beyond requested buffers available as user space */
       x86_firstAvailableBuf = MK_FP(FP_SEG(x86_buffer), FP_OFF(x86_buffer) + wantedbuffers * sizeof(struct buffer));
     }
     pbuffer = (struct buffer*)ARM_PTR(x86_buffer);
   }
-  LoL->deblock_buf = DiskTransferBuffer;
-  LoL->firstbuf = x86_buffer;
+  config_lol.deblock_buf(DiskTransferBuffer);
+  config_lol.firstbuf(x86_buffer);
 
   CfgDbgPrintf(("init_buffers (size %u) at", sizeof(struct buffer)));
-  CfgDbgPrintf((" (%p)", LoL->firstbuf));
+  CfgDbgPrintf((" (%p)", config_lol.firstbuf()));
 
   buffers--;
   UWORD base_off = FP_OFF(x86_buffer);
@@ -220,20 +240,20 @@ void PreConfig(void)
   CfgDbgPrintf(("SDA located at 0x%p\n", internal_data));
   /* Begin by initializing our system buffers                     */
   /* DebugPrintf(("Preliminary %d buffers allocated at 0x%p\n", Config.cfgBuffers, buffers));*/
-  LoL->sfthead = MK_FP(FP_SEG(x86_FIXED_DATA), FP_OFF(x86_FIXED_DATA) + 0xcc); /* &(LoL->firstsftt) */
-  /* LoL->FCBp = (sfttbl FAR *)&FcbSft; */
-  /* LoL->FCBp = (sfttbl FAR *)
+  config_lol.sfthead(MK_FP(FP_SEG(x86_FIXED_DATA), FP_OFF(x86_FIXED_DATA) + 0xcc)); /* &(LoL->firstsftt) */
+  /* config_lol.fcb() = (sfttbl FAR *)&FcbSft; */
+  /* config_lol.fcb() = (sfttbl FAR *)
      KernelAlloc(sizeof(sftheader)
      + Config.cfgFiles * sizeof(sft)); */
 
   config_init_buffers(Config.cfgBuffers);
 
-  LoL->CDSp = KernelAlloc(sizeof(struct cds) * LoL->lastdrive, 'L', 0);
+  config_lol.cds(KernelAlloc(sizeof(struct cds) * config_lol.lastdrive(), 'L', 0));
 
-/*  CfgDbgPrintf((" FCB table 0x%p\n",LoL->FCBp));*/
-  CfgDbgPrintf((" sft table 0x%p\n", LoL->sfthead));
-  CfgDbgPrintf((" CDS table 0x%p\n", LoL->CDSp));
-  CfgDbgPrintf((" DPB table 0x%p\n", LoL->DPBp));
+/*  CfgDbgPrintf((" FCB table 0x%p\n",config_lol.fcb()));*/
+  CfgDbgPrintf((" sft table 0x%p\n", config_lol.sfthead()));
+  CfgDbgPrintf((" CDS table 0x%p\n", config_lol.cds()));
+  CfgDbgPrintf((" DPB table 0x%p\n", config_lol.dpb()));
 
   /* Done.  Now initialize the MCB structure                      */
   /* This next line is 8086 and 80x86 real mode specific          */
@@ -620,8 +640,8 @@ STATIC VOID Dosmem(BYTE * pLine)
 
   if (UmbState == 0)
   {
-    LoL->uppermem_link = 0;
-    LoL->uppermem_root = 0xffff;
+    config_lol.uppermem_link() = 0;
+    config_lol.uppermem_root() = 0xffff;
     UmbState = UMBwanted ? 2 : 0;
   }
   /* Check if HMA is available straight away */
@@ -631,15 +651,53 @@ STATIC VOID Dosmem(BYTE * pLine)
   }
 }
 
+static BYTE cfg_mcb_type(seg s)
+{
+  mcb v;
+  mcb_guest_load(s, &v);
+  return v.m_type;
+}
+
+static UWORD cfg_mcb_size(seg s)
+{
+  mcb v;
+  mcb_guest_load(s, &v);
+  return v.m_size;
+}
+
+static void cfg_mcb_set_type(seg s, BYTE type)
+{
+  mcb v;
+  mcb_guest_load(s, &v);
+  v.m_type = type;
+  mcb_guest_store(s, &v);
+}
+
+static void cfg_mcb_set_size(seg s, UWORD size)
+{
+  mcb v;
+  mcb_guest_load(s, &v);
+  v.m_size = size;
+  mcb_guest_store(s, &v);
+}
+
+static void cfg_mcb_add_size(seg s, UWORD add)
+{
+  mcb v;
+  mcb_guest_load(s, &v);
+  v.m_size = (UWORD)(v.m_size + add);
+  mcb_guest_store(s, &v);
+}
+
 STATIC seg prev_mcb(seg cur_mcb, seg start)
 {
   /* determine prev mcb */
   seg mcb_prev, mcb_next;
   mcb_prev = mcb_next = start;
-  while (mcb_next < cur_mcb && para2far(mcb_next)->m_type == MCB_NORMAL)
+  while (mcb_next < cur_mcb && cfg_mcb_type(mcb_next) == MCB_NORMAL)
   {
     mcb_prev = mcb_next;
-    mcb_next += para2far(mcb_prev)->m_size + 1;
+    mcb_next += cfg_mcb_size(mcb_prev) + 1;
   }
   return mcb_prev;
 }
@@ -667,19 +725,24 @@ STATIC void umb_init(void)
        removed): 0040:0013 is the same value INT 12h returns, and this
        avoids a guest interrupt during early init. */
     ram_top = pload16(0x413);
-    LoL->uppermem_root = ram_top * 64 - 1;
+    config_lol.uppermem_root() = ram_top * 64 - 1;
 
 #ifdef INT21_DIAG
     printf("UMBINIT ram_top=%u root=%04x base_seg=%04x zsize=%04x zend=%04x umb=%04x+%04x\n",
-           ram_top, LoL->uppermem_root, base_seg,
-           para2far(base_seg)->m_size,
-           (UWORD)(base_seg + 1 + para2far(base_seg)->m_size),
+           ram_top, config_lol.uppermem_root(), base_seg,
+           cfg_mcb_size(base_seg),
+           (UWORD)(base_seg + 1 + cfg_mcb_size(base_seg)),
            umb_seg, umb_size);
 #endif
     /* create link mcb (below) */
-    para2far(base_seg)->m_type = MCB_NORMAL;
-    para2far(base_seg)->m_size--;
-    mumcb_init(LoL->uppermem_root, umb_seg - LoL->uppermem_root - 1);
+    {
+      mcb v;
+      mcb_guest_load(base_seg, &v);
+      v.m_type = MCB_NORMAL;
+      v.m_size--;
+      mcb_guest_store(base_seg, &v);
+    }
+    mumcb_init(config_lol.uppermem_root(), umb_seg - config_lol.uppermem_root() - 1);
 
     /* setup the real mcb for the devicehigh block */
     mcb_init(umb_seg, umb_size - 2, MCB_NORMAL);
@@ -702,8 +765,8 @@ STATIC void umb_init(void)
       mcb_init(umb_seg, umb_size - 2, MCB_NORMAL);
 
       /* determine prev and next umbs */
-      umb_prev = prev_mcb(umb_seg, LoL->uppermem_root);
-      umb_next = umb_prev + para2far(umb_prev)->m_size + 1;
+      umb_prev = prev_mcb(umb_seg, config_lol.uppermem_root());
+      umb_next = umb_prev + cfg_mcb_size(umb_prev) + 1;
 
       if (umb_seg < umb_max)
       {
@@ -711,8 +774,8 @@ STATIC void umb_init(void)
         {
           /* should the UMB driver return
              adjacent memory in several pieces */
-          umb_size += para2far(umb_next)->m_size + 1;
-          para2far(umb_seg)->m_size = umb_size;
+          umb_size += cfg_mcb_size(umb_next) + 1;
+          cfg_mcb_set_size(umb_seg, umb_size);
         }
         else
         {
@@ -728,7 +791,7 @@ STATIC void umb_init(void)
       if (umb_seg - umb_prev - 1 == 0)
         /* should the UMB driver return
            adjacent memory in several pieces */
-        para2far(prev_mcb(umb_prev, LoL->uppermem_root))->m_size += umb_size;
+        cfg_mcb_add_size(prev_mcb(umb_prev, config_lol.uppermem_root()), umb_size);
       else
       {
         /* create link mcb (below) */
@@ -738,8 +801,13 @@ STATIC void umb_init(void)
       if (umb_seg > umb_max)
         umb_max = umb_seg;
     }
-    para2far(umb_max)->m_size++;
-    para2far(umb_max)->m_type = MCB_LAST;
+    {
+      mcb v;
+      mcb_guest_load(umb_max, &v);
+      v.m_size++;
+      v.m_type = MCB_LAST;
+      mcb_guest_store(umb_max, &v);
+    }
     CfgDbgPrintf(("UMB Allocation completed: start at 0x%x\n", umb_base_seg));
   }
 }
@@ -887,13 +955,13 @@ STATIC VOID CfgBreak(BYTE *pLine)
 {
     pLine = skipwh(pLine);
     if (toupper(pLine[0]) == 'O' && toupper(pLine[1]) == 'N') {
-        internal_data->break_ena = TRUE;
+        config_idata.break_ena() = TRUE;
         return;
     }
     if (toupper(pLine[0]) == 'O' &&
         toupper(pLine[1]) == 'F' &&
         toupper(pLine[2]) == 'F') {
-        internal_data->break_ena = FALSE;
+        config_idata.break_ena() = FALSE;
         return;
     }
     CfgFailure(pLine);
@@ -1158,8 +1226,8 @@ STATIC VOID sysVersion(BYTE * pLine)
 
   if (InitKernelConfig.Verbose >= 0) printf("Changing reported version to %d.%d\n", major, minor);
 
-  LoL->os_setver_major = major; /* not the internal os_major */
-  LoL->os_setver_minor = minor; /* not the internal os_minor */
+  config_lol.os_setver_major() = major; /* not the internal os_major */
+  config_lol.os_setver_minor() = minor; /* not the internal os_minor */
   ((psp far *) ARM_PTR(x86_PSP))->ps_retdosver = (minor << 8) + major;
 }
 
@@ -1603,7 +1671,7 @@ STATIC BOOL InstallFakeMemMgr(const char devname[8], const char mcbname[8], COUN
   UWORD req_seg = (UWORD)offsetof(struct fake_memmgr_driver, request_seg);
 
   memset(drv, 0, paras * 16);
-  drv->hdr.dh_next = LoL->nul_dev.dh_next;
+  drv->hdr.dh_next = config_lol.nul_dev_next();
   drv->hdr.dh_attr = ATTR_CHAR;
   drv->hdr.x86.dh_strategy =
       (UWORD)offsetof(struct fake_memmgr_driver, strategy);
@@ -1640,7 +1708,7 @@ STATIC BOOL InstallFakeMemMgr(const char devname[8], const char mcbname[8], COUN
     memcpy(drv->interrupt, code, sizeof(code));
   }
 
-  LoL->nul_dev.dh_next = x86_dhp;
+  config_lol.nul_dev_next(x86_dhp);
   CfgDbgPrintf(("Installed fake memory-manager device %.8s at %04x:0000 (%u paragraphs)\n",
                 devname, FP_SEG(x86_dhp), (unsigned)paras));
   return TRUE;
@@ -1661,7 +1729,7 @@ STATIC BOOL LoadDevice(BYTE * pLine, dos_far_ptr top, COUNT mode)
   else
   {
     base = base_seg;
-    start = LoL->first_mcb;
+    start = config_lol.first_mcb();
   }
 
   if (base == start)
@@ -1786,8 +1854,8 @@ STATIC BOOL LoadDevice(BYTE * pLine, dos_far_ptr top, COUNT mode)
     next_dhp = MK_FP(FP_SEG(dhp), FP_OFF(p->dh_next));
 
     /* Link in device driver and save LoL->nul_dev pointer to next */
-    p->dh_next = LoL->nul_dev.dh_next;
-    LoL->nul_dev.dh_next = dhp;
+    p->dh_next = config_lol.nul_dev_next();
+    config_lol.nul_dev_next(dhp);
 
     dhp = next_dhp;
   }
@@ -1967,13 +2035,13 @@ VOID DoConfig(int nPass)
 {
   BOOL bEof = FALSE;
 #ifdef MEMDISK_ARGS
-  /* check if MEMDISK used for LoL->BootDrive, if so check for special appended arguments */
+  /* check if MEMDISK used for config_lol.boot_drive(), if so check for special appended arguments */
   struct memdiskinfo FAR *mdsk = NULL;
   BYTE FAR *cLine;
   /* memdisk check & usage requires 386+, DO NOT invoke if less than 386 */
-  if (LoL->cpu >= 3)
+  if (config_lol.cpu_family() >= 3)
   {
-    UBYTE drv = (LoL->BootDrive < 3)?0x0:0x80; /* 1=A,2=B,3=C */
+    UBYTE drv = (config_lol.boot_drive() < 3)?0x0:0x80; /* 1=A,2=B,3=C */
     mdsk = query_memdisk(drv);
     if (mdsk != NULL)
     {
@@ -2256,7 +2324,7 @@ STATIC dos_far_ptr AlignParagraph(dos_far_ptr lpPtr)
 STATIC VOID mcb_init_copy(UCOUNT seg, UWORD size, mcb *near_mcb)
 {
   near_mcb->m_size = size;
-  memcpy(ARM_PTR(MK_FP(seg, 0)), near_mcb, sizeof(mcb));
+  mcb_guest_store(seg, near_mcb);
 }
 
 STATIC VOID mcb_init(UCOUNT seg, UWORD size, BYTE type)
@@ -2282,7 +2350,7 @@ STATIC VOID mumcb_init(UCOUNT seg, UWORD size)
  * pointer split.
  *
  * Original effects kept here:
- *   - initialize LoL->first_mcb/base_seg;
+ *   - initialize config_lol.first_mcb()/base_seg;
  *   - create the low-memory MCB chain;
  *   - append the second 3-entry SFT block after the built-in 5-entry block.
  * 
@@ -2295,21 +2363,21 @@ VOID PreConfig2(VOID)
 {
   dos_far_ptr x86_dyn_last = DynLast();
   dos_far_ptr x86_first_mcb = AlignParagraph(ADD_OFF(x86_dyn_last, 0x0F));
-  base_seg = LoL->first_mcb = FP_SEG(x86_first_mcb);
+  base_seg = config_lol.first_mcb() = FP_SEG(x86_first_mcb);
 
   /*
     * ram_top is in Kbytes; MCB size is in paragraphs.
     * DynAlloc() data is below first_mcb, as in the original kernel.
     * The MCB itself occupies first_mcb:0000, so usable size is -1.
    */
-  mcb_init(base_seg, ram_top * 64 - LoL->first_mcb - 1, MCB_LAST);
+  mcb_init(base_seg, ram_top * 64 - config_lol.first_mcb() - 1, MCB_LAST);
 
   /*
    * Built-in firstsftt has 5 SFT entries. Original PreConfig2 appends
    * a second 3-entry SFT block, giving the initial 8 entries expected
    * before PostConfig() allocates the final FILES= block.
    */
-  sfttbl *sp = (sfttbl *)ARM_PTR(LoL->sfthead);
+  sfttbl *sp = (sfttbl *)ARM_PTR(config_lol.sfthead());
   dos_far_ptr x86_sft2 = KernelAlloc(sizeof(sftheader) + 3 * sizeof(sft), 'F', 0);
   sp->sftt_next = x86_sft2;
 
@@ -2345,7 +2413,7 @@ dos_far_ptr KernelAllocPara(size_t nPara, char type, char *name, int mode)
   else
   {
     base = base_seg;
-    start = LoL->first_mcb;
+    start = config_lol.first_mcb();
   }
 
   /* create the special DOS data MCB if it doesn't exist yet */
@@ -2353,19 +2421,25 @@ dos_far_ptr KernelAllocPara(size_t nPara, char type, char *name, int mode)
 
   if (base == start)
   {
-    /*mcb*/ dos_far_ptr x86_p = x86_para2far(base);
-    mcb* p = (mcb*)ARM_PTR(x86_p);
+    mcb first;
+    mcb_guest_load(base, &first);
     base++;
-    mcb_init(base, p->m_size - 1, p->m_type);
-    mumcb_init(FP_SEG(x86_p), 0);
-    p->m_name[1] = 'D';
+    mcb_init(base, first.m_size - 1, first.m_type);
+    mumcb_init(start, 0);
+    mcb_guest_load(start, &first);
+    first.m_name[1] = 'D';
+    mcb_guest_store(start, &first);
   }
 
   nPara++;
-  mcb_init(base + nPara, para2far(base)->m_size - nPara, para2far(base)->m_type);
-  para2far(start)->m_size += nPara;
+  {
+    mcb cur;
+    mcb_guest_load(base, &cur);
+    mcb_init(base + nPara, cur.m_size - nPara, cur.m_type);
+  }
+  cfg_mcb_add_size(start, (UWORD)nPara);
 
-  struct submcb* p = (struct submcb*)para2far(base);
+  struct submcb* p = (struct submcb*)ARM_PTR(MK_FP(base, 0));
   seg alloc_seg = base + 1;
   p->type = type;
   p->start = alloc_seg;
@@ -2386,7 +2460,7 @@ dos_far_ptr KernelAlloc(size_t nBytes, char type, int mode)
   dos_far_ptr p;
   size_t nPara = (nBytes + 15)/16;
 
-  if (LoL->first_mcb == 0)
+  if (config_lol.first_mcb() == 0)
   {
     /* prealloc */
     lpTop = MK_FP(FP_SEG(lpTop) - nPara, FP_OFF(lpTop));
@@ -2424,9 +2498,9 @@ VOID PostConfig(VOID)
     Config.cfgStacksHigh = TRUE;
   }
 
-  LoL->lastdrive = Config.cfgLastdrive;
-  if (LoL->lastdrive < LoL->nblkdev)
-    LoL->lastdrive = LoL->nblkdev;
+  config_lol.lastdrive() = Config.cfgLastdrive;
+  if (config_lol.lastdrive() < config_lol.nblkdev())
+    config_lol.lastdrive() = config_lol.nblkdev();
 
   CfgDbgPrintf(("starting FAR allocations at %x\n", base_seg));
   /* Original FreeDOS reinitializes buffers here after first_mcb exists.
@@ -2439,7 +2513,7 @@ VOID PostConfig(VOID)
    * PreConfig2() appended the second 3-entry SFT block after the
    * built-in 5-entry block. Now append the final FILES= extension.
    */
-  x86_sp = LoL->sfthead;
+  x86_sp = config_lol.sfthead();
   sp = (sfttbl *)ARM_PTR(x86_sp);
   x86_sp = sp->sftt_next;
   sp = (sfttbl *)ARM_PTR(x86_sp);
@@ -2457,14 +2531,14 @@ VOID PostConfig(VOID)
     sp->sftt_count = extra_files;
   }
 
-  LoL->CDSp = KernelAlloc(sizeof(struct cds) * LoL->lastdrive,
-                          'L', Config.cfgLastdriveHigh);
+  config_lol.cds(KernelAlloc(sizeof(struct cds) * config_lol.lastdrive(),
+                          'L', Config.cfgLastdriveHigh));
 
   CfgDbgPrintf((" sft table %04x:%04x\n",
-                FP_SEG(((sfttbl *)ARM_PTR(LoL->sfthead))->sftt_next),
-                FP_OFF(((sfttbl *)ARM_PTR(LoL->sfthead))->sftt_next)));
-  CfgDbgPrintf((" CDS table %04x:%04x\n", FP_SEG(LoL->CDSp), FP_OFF(LoL->CDSp)));
-  CfgDbgPrintf((" DPB table %04x:%04x\n", FP_SEG(LoL->DPBp), FP_OFF(LoL->DPBp)));
+                FP_SEG(((sfttbl *)ARM_PTR(config_lol.sfthead()))->sftt_next),
+                FP_OFF(((sfttbl *)ARM_PTR(config_lol.sfthead()))->sftt_next)));
+  CfgDbgPrintf((" CDS table %04x:%04x\n", FP_SEG(config_lol.cds()), FP_OFF(config_lol.cds())));
+  CfgDbgPrintf((" DPB table %04x:%04x\n", FP_SEG(config_lol.dpb()), FP_OFF(config_lol.dpb())));
 
   if (Config.cfgStacks)
   {
@@ -2486,7 +2560,7 @@ VOID PostConfig(VOID)
 VOID configDone(VOID)
 {
   if (UmbState == 1)
-    para2far(base_seg)->m_type = MCB_LAST;
+    cfg_mcb_set_type(base_seg, MCB_LAST);
 
 /* ///TODO: ??
   if (HMAState != HMA_DONE)
@@ -2581,12 +2655,12 @@ STATIC VOID InstallExec(struct instCmds *icmd)
        always actually runs an INSTALL= program with EXEC_LOADNGO,
        just possibly preferring UMB for its allocations. This mirrors
        upstream's own set_strategy(cmd->mode) before InstallExec(). */
-    UBYTE saved_mem_access_mode = internal_data->mem_access_mode;
+    UBYTE saved_mem_access_mode = config_idata.mem_access_mode();
 
-    internal_data->mem_access_mode = icmd->mode;
+    config_idata.mem_access_mode() = icmd->mode;
     if (DosExec(EXEC_LOADNGO, &exb, filename) != SUCCESS)
       CfgFailure(cmd);
-    internal_data->mem_access_mode = saved_mem_access_mode;
+    config_idata.mem_access_mode() = saved_mem_access_mode;
   }
 
   CPU_SP += (namelen + 1) + (taillen + 3);
