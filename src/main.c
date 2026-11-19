@@ -62,6 +62,9 @@
 #include "codeprofile.h"
 #include "pcsample.h"
 #include "autotype.h"
+#if SD_SLAVE_CACHE
+#include "sc_master.h"
+#endif
 #include "bbprofile.h"
 #include "diskcache.h"
 #include "gameport.h"
@@ -1177,6 +1180,19 @@ static bool init_hardware(void) {
 #endif
     }
 
+#ifdef SDIO_PIN_CMD
+    /* clk_sys is final: the SDIO clock was divided from the boot one (at
+     * 378 -> 504 MHz a 75.6 MHz card clock became 100.8), and the slave's
+     * link times itself from clk_sys on both chips */
+    {
+        extern void sd_clock_changed(void);
+        sd_clock_changed();
+    }
+#endif
+#if SD_SLAVE_CACHE
+    sc_start();
+#endif
+
     /* The configured PSRAM clock is now final. Re-detect at that frequency so
      * the capacity used by the emulator is validated under the actual runtime
      * timing rather than only at the build-time default. */
@@ -1442,6 +1458,10 @@ static void console_cmd(char *line) {
     else if (!strncmp(line, "type ", 5))
         autotype_text(line + 5);
 #ifdef SDIO_PIN_CMD
+    else if (!strcmp(line, "sd")) {           /* where the card's time went, the caches */
+        extern void sd_stats_report(void);
+        sd_stats_report();
+    }
     else if (!strcmp(line, "sdbench")) {      /* the card's raw speeds (sd_sdio.c) */
         extern void sd_bench(void);
         sd_bench();

@@ -91,3 +91,40 @@ pico_enable_stdio_usb(frank-386-slave 0)
 pico_enable_stdio_uart(frank-386-slave 1)
 
 pico_add_extra_outputs(frank-386-slave)
+
+# FRANK Next (and Core 2: the slave halves are pin-identical): the SD sector
+# cache the NX master's sd_sdio.c fills and reads (link/link_proto.h).
+add_executable(frank-386-sdcache
+    sdcache/main.c
+    ${REPO_ROOT}/link/link_bus.c
+    ${REPO_ROOT}/link/link_session.c
+    ${REPO_ROOT}/link/link_proto.c
+    ${REPO_ROOT}/drivers/psram/psram_init.c
+)
+target_include_directories(frank-386-sdcache PRIVATE
+    ${REPO_ROOT}/link
+    ${REPO_ROOT}/drivers/psram
+    ${REPO_ROOT}/src
+)
+pico_generate_pio_header(frank-386-sdcache ${REPO_ROOT}/link/link_bus.pio)
+target_compile_definitions(frank-386-sdcache PRIVATE
+    CPU_CLOCK_MHZ=${CPU_SPEED}
+    CPU_VOLTAGE=${CPU_VOLTAGE}
+    PSRAM_MAX_FREQ_MHZ=133
+    BOARD_C2=1
+    PICO_ON_DEVICE=1
+    LINK_CTRL_CLKDIV=4.0f
+)
+target_compile_options(frank-386-sdcache PRIVATE -O2)
+target_link_libraries(frank-386-sdcache
+    pico_stdlib
+    pico_rand
+    hardware_pio
+    hardware_dma
+    hardware_clocks
+    hardware_vreg
+    hardware_gpio
+)
+pico_enable_stdio_usb(frank-386-sdcache 0)
+pico_enable_stdio_uart(frank-386-sdcache 1)
+pico_add_extra_outputs(frank-386-sdcache)

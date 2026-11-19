@@ -545,6 +545,16 @@ static inline uint get_psram_pin(void) {
 
 #define M_SLAVE_RUN_PIN      43
 
+/*
+ * PIO: SDIO on PIO0 (GPIO0..7), HDMI on PIO1 (2 SMs, 15 instructions) with
+ * the I2S codec beside it (1 SM, 8 instructions): SDIO's 16-instruction
+ * command program and a data program of up to 9 leave no room for I2S on
+ * PIO0. PIO2 is then free for the link to the slave, which needs a
+ * whole instance set to gpio base 16 (its bus B is GPIO30..39).
+ */
+#define I2S_PIO              pio1
+#define LINK_PIO_MASTER      pio2
+
 #endif // BOARD_NX
 
 //=============================================================================
