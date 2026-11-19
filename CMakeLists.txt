@@ -516,20 +516,22 @@ target_compile_options(${BUILD_NAME} PRIVATE
     -fdata-sections
 )
 
-# The i386 core's fast loop (fastloop.inc) and its Thumb-2 kernel
-# (fastloop_m33.S), from frank-react. -DFX_KERNEL=OFF: the C fast loop alone.
-option(FX_KERNEL "the fast loop's Thumb-2 kernel" ON)
-if(FX_KERNEL)
-    target_sources(${BUILD_NAME} PRIVATE src/fastloop_m33.S)
-    target_compile_definitions(${BUILD_NAME} PRIVATE FX_KERNEL=1)
-endif()
 # SRAM holds cpu_exec1 (the interpreter real-mode and 16-bit code runs on) or
-# the fast loop and its kernel, not both: 1 = cpu_exec1 (default), 0 = the loop.
-option(CPU_EXEC1_SRAM "cpu_exec1 in SRAM, the fast loop in flash" ON)
+# the fast loop and its kernel, not both: ON = cpu_exec1 (default; the fast
+# loop is then not run at all: from flash it was slower than cpu_exec1 alone,
+# see fastloop.inc), OFF = frank-react's layout, the loop in SRAM.
+option(CPU_EXEC1_SRAM "cpu_exec1 in SRAM, no fast loop" ON)
 if(CPU_EXEC1_SRAM)
     target_compile_definitions(${BUILD_NAME} PRIVATE CPU_EXEC1_SRAM=1 FX_SRAM=0)
 else()
     target_compile_definitions(${BUILD_NAME} PRIVATE CPU_EXEC1_SRAM=0 FX_SRAM=1)
+endif()
+# The i386 core's fast loop (fastloop.inc) and its Thumb-2 kernel
+# (fastloop_m33.S), from frank-react. -DFX_KERNEL=OFF: the C fast loop alone.
+option(FX_KERNEL "the fast loop's Thumb-2 kernel" ON)
+if(FX_KERNEL AND NOT CPU_EXEC1_SRAM)
+    target_sources(${BUILD_NAME} PRIVATE src/fastloop_m33.S)
+    target_compile_definitions(${BUILD_NAME} PRIVATE FX_KERNEL=1)
 endif()
 set_source_files_properties(src/fastloop_m33.S PROPERTIES
     COMPILE_FLAGS "-mcpu=cortex-m33 -mthumb"
