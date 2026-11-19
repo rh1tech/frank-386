@@ -2,10 +2,19 @@
 #include "remote_mem.h"
 #include "codeprofile.h"
 #include "bbprofile.h"
-#include <pico.h>
+#include "cpu_port.h" /* frank-react: was <pico.h> */
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#if CPU_IP_RING
+#define CPU_IP_RING_N 4096
+#if defined(PICO_RP2350) || defined(PICO_BUILD)
+static uint32_t cpu_ip_ring[CPU_IP_RING_N] __attribute__((section(".psram_bss")));
+#else
+static uint32_t cpu_ip_ring[CPU_IP_RING_N];
+#endif
+static unsigned cpu_ip_ring_pos;
+#endif
 #include <unistd.h>
 #include <string.h>
 
@@ -13,7 +22,32 @@
 #include "esp_attr.h"
 #else
 #define IRAM_ATTR __not_in_flash()
+/* cpu_exec1 is the fast loop's fall back (fastloop.inc). frank-react keeps it
+ * in flash: Win32 code is nearly all the fast loop's. murm386 runs real-mode
+ * and 16-bit code, all of it cpu_exec1's, and from flash that is 2.5x slower
+ * (Wolf3D 2.3 -> 0.92 MIPS), so here it and the helpers it lives on are in
+ * SRAM unless CPU_EXEC1_SRAM is 0. */
+#ifndef CPU_EXEC1_SRAM
+#define CPU_EXEC1_SRAM 1
+#endif
+#if CPU_EXEC1_SRAM
 #define IRAM_ATTR_CPU_EXEC1 __not_in_flash()
+#define IRAM_ATTR_X1 __not_in_flash()
+/* What lets it fit beside the 256 KB VGA buffer and still leave pc_new() its
+ * heap: -Os for cpu_exec1 alone (203 KB at -O3 against the old core's 128),
+ * no fbase decode (-18 KB), translate_fast out of line. At 89.3% static RAM it
+ * boots; at 92.5% pc_new() runs out. Measured on FRANK Next, Wolf3D's demo:
+ * 2.54 MIPS against the old core's 2.30. */
+#ifndef CPU_EXEC1_OPT
+#define CPU_EXEC1_OPT "Os"
+#endif
+#ifndef FBASE_OK
+#define FBASE_OK 0
+#endif
+#else
+#define IRAM_ATTR_CPU_EXEC1
+#define IRAM_ATTR_X1
+#endif
 #endif
 
 #define I386_OPT1
@@ -32,13 +66,6 @@
 typedef void FPU;
 #endif
 
-/* Prefetch buffer: holds 4 bytes fetched as one 32-bit aligned read.
- * cpu->prefetch_base is the physical address of the aligned 4-byte slot currently
- * in the buffer (always a multiple of 4).  (u32)-1 means "invalid / empty".
- * Invalidated automatically when the physical address of next_ip falls outside
- * the current 4-byte slot */
-//static u32 cpu->prefetch_base = (u32)-1;
-//static u8  cpu->prefetch[16] __attribute__((aligned(4))) = {0};
 
 // #define DEBUG_CPU 1
 #ifdef DEBUG_CPU
@@ -503,7 +530,7 @@ static int IRAM_ATTR get_OF(CPUI386 *cpu)
 	assert(false);
 }
 
-static void IRAM_ATTR refresh_flags(CPUI386 *cpu)
+static IRAM_ATTR_X1 void refresh_flags(CPUI386 *cpu)
 {
 	/*
 	 * Only materialise the flags that are actually pending.
@@ -546,8 +573,9 @@ static inline int get_IOPL(CPUI386 *cpu)
 #endif
 typedef struct {
 	enum {
-		ADDR_OK1,
-		ADDR_OK2,
+		ADDR_OK1,       /* one page of plain memory: addr1 */
+		ADDR_OK2,       /* across two pages: addr1, addr2 */
+		ADDR_IO,        /* one page that may not be plain memory: load/store check */
 	} res;
 	uword addr1;
 	uword addr2;
@@ -557,9 +585,115 @@ static void tlb_clear(CPUI386 *cpu)
 {
 	for (int i = 0; i < tlb_size; i++) {
 		cpu->tlb.tab[i].lpgno = -1;
+		cpu->tlb.tab[i].rtag = -1;
+		cpu->tlb.tab[i].wtag = -1;
 	}
 	cpu->ifetch.laddr = -1;
 	cpu->prefetch_base = (u32)-1;
+}
+
+/* The TLB's tags hold for one privilege class (cpl 0 or not) */
+static inline void set_cpl(CPUI386 *cpu, int pl)
+{
+	if ((pl > 0) != (cpu->cpl > 0))
+		tlb_clear(cpu);
+	cpu->cpl = pl;
+}
+
+/* frank-react (debug): the instruction fetch's cached state */
+void cpui386_debug_fetch(CPUI386 *cpu, uint32_t out[8])
+{
+	out[0] = (uint32_t)cpu->ifetch.laddr;
+	out[1] = cpu->ifetch.xaddr;
+	out[2] = cpu->prefetch_base;
+	memcpy(&out[3], cpu->prefetch, 16);
+	struct tlb_entry *e = &cpu->tlb.tab[(cpu->ip >> 12) % tlb_size];
+	out[7] = e->lpgno == (uword)(cpu->ip >> 12) ? e->xaddr ^ (cpu->ip & ~0xFFFu) : 0xFFFFFFFFu;
+}
+
+/* frank-react: does the TLB hold va's page (an instruction may be using it)? */
+bool cpui386_tlb_has(CPUI386 *cpu, uint32_t va)
+{
+	return cpu->tlb.tab[(va >> 12) % tlb_size].lpgno == (uword)(va >> 12);
+}
+
+/* frank-react: the HLE memory manager switches address spaces and edits page tables */
+void cpui386_flush_tlb(CPUI386 *cpu)
+{
+	tlb_clear(cpu);
+}
+
+/* frank-react: a guest thread's whole CPU state (registers, lazy flags,
+ * segments, x87), saved and restored on a thread switch.  Every thread is
+ * the same CPUI386, so its pointers stay valid across a restore. */
+unsigned long cpui386_ctx_size(void)
+{
+	return sizeof(CPUI386) + fpu_state_size();
+}
+
+void cpui386_ctx_save(CPUI386 *cpu, void *buf)
+{
+	memcpy(buf, cpu, sizeof *cpu);
+	if (cpu->fpu)
+		memcpy((char *)buf + sizeof *cpu, cpu->fpu, fpu_state_size());
+}
+
+void cpui386_ctx_restore(CPUI386 *cpu, const void *buf)
+{
+	uword cr3 = cpu->cr3;
+	int cpl = cpu->cpl;
+	FPU *fpu = cpu->fpu;
+	memcpy(cpu, buf, sizeof *cpu);
+	cpu->fpu = fpu;
+	if (fpu)
+		memcpy(fpu, (const char *)buf + sizeof *cpu, fpu_state_size());
+	cpu->ifetch.laddr = -1;
+	cpu->prefetch_base = (u32)-1;
+	if (cpu->cr3 != cr3 || (cpu->cpl > 0) != (cpl > 0))
+		tlb_clear(cpu);
+}
+
+void cpui386_set_paging(CPUI386 *cpu, uint32_t cr3)
+{
+	cpu->cr3 = cr3;
+	cpu->cr0 |= CR0_PG | CR0_WP;
+	tlb_clear(cpu);
+}
+
+static inline bool __attribute__((always_inline)) in_iomem(uword addr)
+{
+	/* one unsigned-subtract trick replaces two comparisons for VGA window */
+	return ((addr - 0xa0000u) < 0x20000u) || addr >= 0xe0000000u;
+}
+
+/* a physical page of ordinary guest memory: inside phys_mem, and not in the
+ * memory-mapped I/O ranges when there are callbacks for them (load8 & co.) */
+static inline bool __attribute__((always_inline)) plain_page(CPUI386 *cpu, uword paddr)
+{
+	uword pg = paddr & ~0xfffu;
+#if REMOTE_MEM
+	if (is_remote(pg))      /* murm386 C2: the slave's window is not host memory */
+		return false;
+#endif
+	return pg < (uword)cpu->phys_mem_size - 0xfff &&
+		!(in_iomem(pg) && (cpu->cb.iomem_read8 || cpu->cb.iomem_write8 || cpu->cb.iomem_read16 ||
+				   cpu->cb.iomem_write16 || cpu->cb.iomem_read32 || cpu->cb.iomem_write32 ||
+				   cpu->cb.iomem_write_string));
+}
+
+/* murm386: without paging (real mode, and the flat protected mode of DOS
+ * extenders) a page of plain memory is tagged too, as the identity map, so
+ * translate_fast and the fast loop take it as they take a paged one. The
+ * entries go with tlb_clear when CR0.PG changes (MOV CR0), as paged ones do. */
+static inline void tlb_tag_identity(CPUI386 *cpu, uword laddr)
+{
+	uword lpgno = laddr >> 12;
+	struct tlb_entry *ent = &cpu->tlb.tab[lpgno % tlb_size];
+	ent->lpgno = lpgno;
+	ent->xaddr = 0;
+	ent->hbase = (uintptr_t)cpu->phys_mem;
+	ent->rtag = lpgno;
+	ent->wtag = lpgno;
 }
 
 static int pte_lookup[2][4][2][2] = { //[wp != 0][(pte >> 1) & 3][cpl > 0][rwm > 1]
@@ -597,7 +731,11 @@ static bool IRAM_ATTR tlb_refill(CPUI386 *cpu, struct tlb_entry *ent, uword lpgn
 	mem[base_addr2 + j * 4] |= 1 << 5; // accessed
 //	mem[base_addr2 + j * 4] |= 1 << 6; // dirty
 
+	if (ent->lpgno == (uword)(cpu->ifetch.laddr >> 12))
+		cpu->ifetch.laddr = -1;     /* (the page leaves the TLB: mm may evict it) */
 	ent->lpgno = lpgno;
+	ent->rtag = -1;
+	ent->wtag = -1;
 	ent->xaddr = (pte & ~0xfff) ^ (lpgno << 12);
 	pte = pte & ((pde & 7) | 0xfffffff8);
 	ent->pte_lookup = pte_lookup[!!(cpu->cr0 & CR0_WP)][(pte >> 1) & 3];
@@ -629,39 +767,48 @@ static bool IRAM_ATTR translate_lpgno(CPUI386 *cpu, int rwm, uword lpgno, uword 
 		if (cpl)
 			cpu->excerr |= 4;
 		ent->lpgno = -1;
+		ent->rtag = -1;
+		ent->wtag = -1;
 		return false;
 	}
 	*paddr = ent->xaddr ^ laddr;
 	if (rwm & 2) {
 		*(ent->ppte) |= 1 << 6; // dirty
-//		pstore8(cpu, ent->ppte,
-//			pload8(cpu, ent->ppte) | (1 << 6)); // dirty
+	}
+	/* the next access of this kind to this page needs none of the above */
+	if ((cpl > 0) == (cpu->cpl > 0) && plain_page(cpu, *paddr)) {
+		ent->hbase = (uintptr_t)cpu->phys_mem + (*paddr & ~0xfffu) - (lpgno << 12);
+		ent->rtag = lpgno;
+		if (rwm & 2)
+			ent->wtag = lpgno;
 	}
 	return true;
 }
 
-static bool IRAM_ATTR translate_laddr(CPUI386 *cpu, OptAddr *res, int rwm, uword laddr, int size, int cpl)
+static IRAM_ATTR_X1 bool translate_laddr(CPUI386 *cpu, OptAddr *res, int rwm, uword laddr, int size, int cpl)
 {
 	if (cpu->cr0 & CR0_PG) {
 		uword lpgno = laddr >> 12;
 		uword paddr;
 		TRY(translate_lpgno(cpu, rwm, lpgno, laddr, cpl, &paddr));
-		res->res = ADDR_OK1;
+		res->res = plain_page(cpu, paddr) ? ADDR_OK1 : ADDR_IO;
 		res->addr1 = paddr;
 		if ((laddr & 0xfff) > 0x1000 - size) {
-			lpgno++;
+			lpgno = (lpgno + 1) & 0xfffff;   /* (wraps at 4 GB) */
 			TRY(translate_lpgno(cpu, rwm, lpgno, lpgno << 12, cpl, &paddr));
 			res->res = ADDR_OK2;
 			res->addr2 = paddr;
 		}
 	} else {
-		res->res = ADDR_OK1;
+		res->res = plain_page(cpu, laddr) && (laddr & 0xfff) <= 0x1000u - size ? ADDR_OK1 : ADDR_IO;
 		res->addr1 = laddr;
+		if (res->res == ADDR_OK1)
+			tlb_tag_identity(cpu, laddr);
 	}
 	return true;
 }
 
-static bool IRAM_ATTR segcheck(CPUI386 *cpu, int rwm, int seg, uword addr, int size)
+static IRAM_ATTR_X1 bool segcheck(CPUI386 *cpu, int rwm, int seg, uword addr, int size)
 {
 	if ((cpu->cr0 & 1) && !(cpu->flags & VM)) {
 		/* null selector check */
@@ -677,7 +824,7 @@ static bool IRAM_ATTR segcheck(CPUI386 *cpu, int rwm, int seg, uword addr, int s
 	return true;
 }
 
-static bool IRAM_ATTR translate(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr, int size, int cpl)
+static IRAM_ATTR_X1 bool translate(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr, int size, int cpl)
 {
 	assert(seg != -1);
 	uword laddr = cpu->seg[seg].base + addr;
@@ -716,38 +863,57 @@ static bool IRAM_ATTR translate8r(CPUI386 *cpu, OptAddr *res, int seg, uword add
 			ent->lpgno = -1;
 			return false;
 		}
-		res->res = ADDR_OK1;
 		res->addr1 = ent->xaddr ^ laddr;
 	} else {
-		res->res = ADDR_OK1;
 		res->addr1 = laddr;
 	}
-
+	res->res = plain_page(cpu, res->addr1) ? ADDR_OK1 : ADDR_IO;
 	return true;
+}
+
+/*
+ * The TLB hit, inline: an access within one page that the entry's tag says
+ * needs no checks (permission, dirty bit, plain memory: translate_lpgno set
+ * the tag after doing them once).  A null data segment (limit 0) takes the
+ * full path for segcheck.  Everything else is translate(), unchanged.
+ */
+#if CPU_EXEC1_SRAM
+/* (out of line: inlined at every access, cpu_exec1 outgrows the SRAM) */
+static IRAM_ATTR_X1 __attribute__((noinline))
+#else
+static inline __attribute__((always_inline))
+#endif
+bool translate_fast(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr, int size)
+{
+	uword laddr = cpu->seg[seg].base + addr;
+	uword lpgno = laddr >> 12;
+	struct tlb_entry *ent = &cpu->tlb.tab[lpgno % tlb_size];
+	if (likely(((rwm & 2) ? ent->wtag : ent->rtag) == lpgno &&
+		   (laddr & 0xfff) <= 0x1000u - size && cpu->seg[seg].limit != 0)) {
+		res->res = ADDR_OK1;
+		res->addr1 = ent->xaddr ^ laddr;
+		return true;
+	}
+	return translate(cpu, res, rwm, seg, addr, size, cpu->cpl);
 }
 
 static inline bool translate8(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr)
 {
-	return translate(cpu, res, rwm, seg, addr, 1, cpu->cpl);
+	return translate_fast(cpu, res, rwm, seg, addr, 1);
 }
 
 static inline bool translate16(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr)
 {
-	return translate(cpu, res, rwm, seg, addr, 2, cpu->cpl);
+	return translate_fast(cpu, res, rwm, seg, addr, 2);
 }
 
 static inline bool translate32(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr)
 {
-	return translate(cpu, res, rwm, seg, addr, 4, cpu->cpl);
+	return translate_fast(cpu, res, rwm, seg, addr, 4);
 }
 
-static inline bool __attribute__((always_inline)) in_iomem(uword addr)
-{
-	/* one unsigned-subtract trick replaces two comparisons for VGA window */
-	return ((addr - 0xa0000u) < 0x20000u) || addr >= 0xe0000000u;
-}
 
-static u8 IRAM_ATTR load8(CPUI386 *cpu, OptAddr *res)
+static IRAM_ATTR_X1 u8 load8_slow(CPUI386 *cpu, OptAddr *res)
 {
 	uword addr = res->addr1;
 	if (in_iomem(addr) && cpu->cb.iomem_read8)
@@ -758,27 +924,27 @@ static u8 IRAM_ATTR load8(CPUI386 *cpu, OptAddr *res)
 	return pload8(cpu, addr);
 }
 
-static u16 IRAM_ATTR load16(CPUI386 *cpu, OptAddr *res)
+static IRAM_ATTR_X1 u16 load16_slow(CPUI386 *cpu, OptAddr *res)
 {
 	if (in_iomem(res->addr1) && cpu->cb.iomem_read16)
 		return cpu->cb.iomem_read16(cpu->cb.iomem, res->addr1);
 	if (unlikely(res->addr1 >= cpu->phys_mem_size)) {
 		return 0;
 	}
-	if (likely(res->res == ADDR_OK1))
+	if (likely(res->res != ADDR_OK2))
 		return pload16(cpu, res->addr1);
 	else
 		return pload8(cpu, res->addr1) | (pload8(cpu, res->addr2) << 8);
 }
 
-static u32 IRAM_ATTR load32(CPUI386 *cpu, OptAddr *res)
+static IRAM_ATTR_X1 u32 load32_slow(CPUI386 *cpu, OptAddr *res)
 {
 	if (in_iomem(res->addr1) && cpu->cb.iomem_read32)
 		return cpu->cb.iomem_read32(cpu->cb.iomem, res->addr1);
 	if (unlikely(res->addr1 >= cpu->phys_mem_size)) {
 		return 0;
 	}
-	if (likely(res->res == ADDR_OK1)) {
+	if (likely(res->res != ADDR_OK2)) {
 		return pload32(cpu, res->addr1);
 	} else {
 		switch(res->addr1 & 0xf) {
@@ -795,7 +961,7 @@ static u32 IRAM_ATTR load32(CPUI386 *cpu, OptAddr *res)
 	assert(false);
 }
 
-static void IRAM_ATTR store8(CPUI386 *cpu, OptAddr *res, u8 val)
+static IRAM_ATTR_X1 void store8_slow(CPUI386 *cpu, OptAddr *res, u8 val)
 {
 	uword addr = res->addr1;
 	if (in_iomem(addr) && cpu->cb.iomem_write8) {
@@ -808,7 +974,7 @@ static void IRAM_ATTR store8(CPUI386 *cpu, OptAddr *res, u8 val)
 	pstore8(cpu, addr, val);
 }
 
-static void IRAM_ATTR store16(CPUI386 *cpu, OptAddr *res, u16 val)
+static IRAM_ATTR_X1 void store16_slow(CPUI386 *cpu, OptAddr *res, u16 val)
 {
 	if (in_iomem(res->addr1) && cpu->cb.iomem_write16) {
 		cpu->cb.iomem_write16(cpu->cb.iomem, res->addr1, val);
@@ -817,7 +983,7 @@ static void IRAM_ATTR store16(CPUI386 *cpu, OptAddr *res, u16 val)
 	if (unlikely(res->addr1 >= cpu->phys_mem_size)) {
 		return;
 	}
-	if (likely(res->res == ADDR_OK1)) {
+	if (likely(res->res != ADDR_OK2)) {
 		pstore16(cpu, res->addr1, val);
 	} else {
 		pstore8(cpu, res->addr1, val);
@@ -825,7 +991,7 @@ static void IRAM_ATTR store16(CPUI386 *cpu, OptAddr *res, u16 val)
 	}
 }
 
-static void IRAM_ATTR store32(CPUI386 *cpu, OptAddr *res, u32 val)
+static IRAM_ATTR_X1 void store32_slow(CPUI386 *cpu, OptAddr *res, u32 val)
 {
 	if (in_iomem(res->addr1) && cpu->cb.iomem_write32) {
 		cpu->cb.iomem_write32(cpu->cb.iomem, res->addr1, val);
@@ -834,7 +1000,7 @@ static void IRAM_ATTR store32(CPUI386 *cpu, OptAddr *res, u32 val)
 	if (unlikely(res->addr1 >= cpu->phys_mem_size)) {
 		return;
 	}
-	if (likely(res->res == ADDR_OK1)) {
+	if (likely(res->res != ADDR_OK2)) {
 		pstore32(cpu, res->addr1, val);
 	} else {
 		switch(res->addr1 & 0xf) {
@@ -854,6 +1020,52 @@ static void IRAM_ATTR store32(CPUI386 *cpu, OptAddr *res, u32 val)
 			break;
 		}
 	}
+}
+
+/* plain memory within a page (translate's ADDR_OK1) inline; the rest above */
+static inline __attribute__((always_inline)) u8 load8(CPUI386 *cpu, OptAddr *res)
+{
+	if (likely(res->res == ADDR_OK1))
+		return pload8(cpu, res->addr1);
+	return load8_slow(cpu, res);
+}
+
+static inline __attribute__((always_inline)) u16 load16(CPUI386 *cpu, OptAddr *res)
+{
+	if (likely(res->res == ADDR_OK1))
+		return pload16(cpu, res->addr1);
+	return load16_slow(cpu, res);
+}
+
+static inline __attribute__((always_inline)) u32 load32(CPUI386 *cpu, OptAddr *res)
+{
+	if (likely(res->res == ADDR_OK1))
+		return pload32(cpu, res->addr1);
+	return load32_slow(cpu, res);
+}
+
+static inline __attribute__((always_inline)) void store8(CPUI386 *cpu, OptAddr *res, u8 val)
+{
+	if (likely(res->res == ADDR_OK1))
+		pstore8(cpu, res->addr1, val);
+	else
+		store8_slow(cpu, res, val);
+}
+
+static inline __attribute__((always_inline)) void store16(CPUI386 *cpu, OptAddr *res, u16 val)
+{
+	if (likely(res->res == ADDR_OK1))
+		pstore16(cpu, res->addr1, val);
+	else
+		store16_slow(cpu, res, val);
+}
+
+static inline __attribute__((always_inline)) void store32(CPUI386 *cpu, OptAddr *res, u32 val)
+{
+	if (likely(res->res == ADDR_OK1))
+		pstore32(cpu, res->addr1, val);
+	else
+		store32_slow(cpu, res, val);
 }
 
 #define LOADSTORE(BIT) \
@@ -878,179 +1090,172 @@ LOADSTORE(16)
 LOADSTORE(32)
 
 /*
- * Instruction prefetch buffer: 16 bytes loaded as four 32-bit reads from a
- * 16-byte-aligned physical address.  cpu->prefetch_base holds that physical base
- * address (always a multiple of 16), or (u32)-1 when invalid.
+ * Instruction fetch.  ifetch holds the page the code runs in: its linear
+ * address and xaddr (physical ^ linear), set only for a page of plain
+ * memory, so a hit is one compare and a direct (unaligned) load from guest
+ * memory.  On the board that memory sits behind the XIP cache, which is
+ * the prefetch buffer this replaced (a 16-byte copy, refilled with four
+ * reads after every taken branch: 46% of the core's time in cpubench).
  *
- * Invalidation is implicit: any jump/call/ret changes next_ip so that the
- * resulting paddr falls outside [cpu->prefetch_base, cpu->prefetch_base+16), causing
- * an automatic refill on the very next fetch.  No explicit flush is needed
- * at branch sites.
+ * The page goes when the TLB does (tlb_clear) or when its TLB entry is
+ * replaced (tlb_refill), so code never runs from a frame the memory
+ * manager has taken back.  Stores into it are seen at once.
  *
- * cpu->prefetch[] is aligned to 4 bytes so the four pload32 calls are natural.
+ * A miss -- another page, a fetch across the page's end, memory that
+ * isn't plain -- goes byte by byte through peek8_slow, which translates.
  */
-
-/* Refill: load 16 bytes (4 x u32) from the 16-byte-aligned block that
- * contains paddr.  Caller guarantees paddr is in plain RAM and within the
- * current ifetch page. */
-static inline void __attribute__((always_inline))
-prefetch_fill(CPUI386 *cpu, uword paddr)
-{
-	u32 base = paddr & ~(u32)15;
-	cp_note(base);
-	cpu->prefetch_base = base;
-	u32* prefetch = (u32*)cpu->prefetch;
-	*prefetch++ = pload32(cpu, base);
-	*prefetch++ = pload32(cpu, base + 4);
-	*prefetch++ = pload32(cpu, base + 8);
-	*prefetch++ = pload32(cpu, base + 12);
-}
-
-/* True if paddr is covered by the current prefetch buffer. */
-#define PREFETCH_HIT(paddr) \
-	(likely(((uword)(paddr) - cpu->prefetch_base) < 16u))
-
-/*
- * Instruction fetch is 21% of core-0 time, and peek8 was being called
- * out of line from 473 sites — one call, prologue and return per
- * instruction *byte*. IRAM_ATTR is __not_in_flash(), an explicit
- * section attribute, and GCC will not inline a function that carries
- * one, so the `static` here was never enough.
- *
- * The split below inlines only the hit path: two compares and a byte
- * load, ~20 bytes per site. Everything else — prefetch refill, page
- * miss, the full TLB walk — stays out of line in peek8_slow, which is
- * the original function unchanged.
- */
-static bool IRAM_ATTR peek8_slow(CPUI386 *cpu, u8 *val)
+static IRAM_ATTR_X1 bool peek8_slow(CPUI386 *cpu, u8 *val)
 {
 	uword laddr = cpu->seg[SEG_CS].base + cpu->next_ip;
-	if (likely((laddr ^ cpu->ifetch.laddr) < 4096)) {
-		uword paddr = cpu->ifetch.xaddr ^ laddr;
-		if (!PREFETCH_HIT(paddr))
-			prefetch_fill(cpu, paddr);
-		*val = cpu->prefetch[paddr & 15];
-		return true;
-	}
-	/* ifetch page miss: full TLB translate */
 	OptAddr res;
 	TRY(translate8r(cpu, &res, SEG_CS, cpu->next_ip));
-	cpu->ifetch.laddr = laddr & (~4095ul);
-	cpu->ifetch.xaddr = res.addr1 ^ laddr;
-	if (!in_iomem(res.addr1) && res.addr1 + 15 < cpu->phys_mem_size) {
-		prefetch_fill(cpu, res.addr1);
-		*val = cpu->prefetch[res.addr1 & 15];
+	if (res.res == ADDR_OK1) {
+		cpu->ifetch.laddr = laddr & (~4095ul);
+		cpu->ifetch.xaddr = res.addr1 ^ laddr;
 	} else {
-		cpu->prefetch_base = (u32)-1;
-		*val = load8(cpu, &res);
+		cpu->ifetch.laddr = -1;
 	}
+	*val = load8(cpu, &res);
 	return true;
 }
 
-/*
- * Gated because it costs ~12 KB of RAM.
- *
- * The win is board-independent, but master SRAM is not: C2 sits at 88.9%
- * with it and the emulator stops booting around 91% when pc_new() can no
- * longer allocate. M1/M2/PC/Z2 were at 88.3% before this change and 90.7%
- * after — still building, but close enough to a threshold I have actually
- * hit that enabling it on boards I cannot boot-test would be careless.
- *
- * ON for C2, where it is measured. Other boards keep their previous
- * footprint byte for byte; enable FAST_FETCH per board once tested.
- */
-#if FAST_FETCH
 static inline __attribute__((always_inline))
 bool peek8(CPUI386 *cpu, u8 *val)
 {
 	uword laddr = cpu->seg[SEG_CS].base + cpu->next_ip;
 	if (likely((laddr ^ cpu->ifetch.laddr) < 4096)) {
-		uword paddr = cpu->ifetch.xaddr ^ laddr;
-		if (likely(PREFETCH_HIT(paddr))) {
-			*val = cpu->prefetch[paddr & 15];
-			return true;
-		}
+		*val = pload8(cpu, cpu->ifetch.xaddr ^ laddr);
+		return true;
 	}
 	return peek8_slow(cpu, val);
 }
-#else
-#define peek8 peek8_slow
-#endif
 
-static bool IRAM_ATTR fetch8(CPUI386 *cpu, u8 *val)
+static inline __attribute__((always_inline))
+bool fetch8(CPUI386 *cpu, u8 *val)
 {
 	TRY(peek8(cpu, val));
 	cpu->next_ip++;
 	return true;
 }
 
-static bool IRAM_ATTR fetch16(CPUI386 *cpu, u16 *val)
+static IRAM_ATTR_X1 bool fetch16_slow(CPUI386 *cpu, u16 *val)
+{
+	u8 lo, hi;
+	TRY(fetch8(cpu, &lo));
+	TRY(fetch8(cpu, &hi));
+	*val = lo | hi << 8;
+	return true;
+}
+
+static inline __attribute__((always_inline))
+bool fetch16(CPUI386 *cpu, u16 *val)
 {
 	uword laddr = cpu->seg[SEG_CS].base + cpu->next_ip;
 	if (likely((laddr ^ cpu->ifetch.laddr) < 4095)) {
-		uword paddr = cpu->ifetch.xaddr ^ laddr;
-		if (!PREFETCH_HIT(paddr))
-			prefetch_fill(cpu, paddr);
-		unsigned off = paddr & 15;
-		if (likely(off <= 14)) {
-			/* Both bytes inside the buffer */
-			*val = cpu->prefetch[off] | ((u16)cpu->prefetch[off + 1] << 8);
-		} else {
-			/* Byte 1 is last byte of current block; byte 0 already in buffer.
-			 * Read second byte via pload (still within ifetch page). */
-			u8 lo = cpu->prefetch[15];
-			u8 hi = pload8(cpu, paddr + 1);
-			*val = lo | ((u16)hi << 8);
-		}
-	} else {
-		OptAddr res;
-		TRY(translate16(cpu, &res, 1, SEG_CS, cpu->next_ip));
-		*val = load16(cpu, &res);
-		cpu->prefetch_base = (u32)-1;
+		*val = pload16(cpu, cpu->ifetch.xaddr ^ laddr);
+		cpu->next_ip += 2;
+		return true;
 	}
-	cpu->next_ip += 2;
+	return fetch16_slow(cpu, val);
+}
+
+static IRAM_ATTR_X1 bool fetch32_slow(CPUI386 *cpu, u32 *val)
+{
+	u16 lo, hi;
+	TRY(fetch16_slow(cpu, &lo));
+	TRY(fetch16_slow(cpu, &hi));
+	*val = lo | (u32)hi << 16;
 	return true;
 }
 
-static bool IRAM_ATTR fetch32(CPUI386 *cpu, u32 *val)
+static inline __attribute__((always_inline))
+bool fetch32(CPUI386 *cpu, u32 *val)
 {
 	uword laddr = cpu->seg[SEG_CS].base + cpu->next_ip;
 	if (likely((laddr ^ cpu->ifetch.laddr) < 4093)) {
-		uword paddr = cpu->ifetch.xaddr ^ laddr;
-		if (!PREFETCH_HIT(paddr))
-			prefetch_fill(cpu, paddr);
-		unsigned off = paddr & 15;
-		if (likely(off <= 12)) {
-			/* All 4 bytes inside the buffer */
-			*val = cpu->prefetch[off]
-			     | ((u32)cpu->prefetch[off + 1] << 8)
-			     | ((u32)cpu->prefetch[off + 2] << 16)
-			     | ((u32)cpu->prefetch[off + 3] << 24);
-		} else {
-			/* Spans two 16-byte blocks: read the remaining bytes
-			 * directly and let the next fetch refill. */
-			*val = pload32(cpu, paddr);
-			cpu->prefetch_base = (u32)-1;
-		}
-	} else {
-		OptAddr res;
-		TRY(translate32(cpu, &res, 1, SEG_CS, cpu->next_ip));
-		*val = load32(cpu, &res);
-		cpu->prefetch_base = (u32)-1;
+		*val = pload32(cpu, cpu->ifetch.xaddr ^ laddr);
+		cpu->next_ip += 4;
+		return true;
 	}
-	cpu->next_ip += 4;
-	return true;
+	return fetch32_slow(cpu, val);
+}
+
+/*
+ * Within cpu_exec1 an instruction that starts at least 15 bytes before the
+ * end of the fetch page (the longest instruction fits) reads its bytes
+ * through fbase, set at its start: byte next_ip is *(u8 *)(fbase + next_ip),
+ * no checks.  fbase 0 is the checked path above.
+ */
+#ifndef FBASE_OK
+#if REMOTE_MEM
+#define FBASE_OK 0
+#else
+#define FBASE_OK 1
+#endif
+#endif
+
+static inline __attribute__((always_inline))
+uintptr_t fetch_base(CPUI386 *cpu)
+{
+	uword laddr = cpu->seg[SEG_CS].base + cpu->next_ip;
+	if (FBASE_OK && likely((laddr ^ cpu->ifetch.laddr) < 4096 - 15))
+		return (uintptr_t)cpu->phys_mem + (cpu->ifetch.xaddr ^ laddr) - (uintptr_t)cpu->next_ip;
+	return 0;
+}
+
+static inline __attribute__((always_inline))
+bool fetch8_f(CPUI386 *cpu, u8 *val, uintptr_t fbase)
+{
+	if (likely(fbase)) {
+		*val = *(u8 *)(fbase + cpu->next_ip);
+		cpu->next_ip++;
+		return true;
+	}
+	return fetch8(cpu, val);
+}
+
+static inline __attribute__((always_inline))
+bool peek8_f(CPUI386 *cpu, u8 *val, uintptr_t fbase)
+{
+	if (likely(fbase)) {
+		*val = *(u8 *)(fbase + cpu->next_ip);
+		return true;
+	}
+	return peek8(cpu, val);
+}
+
+static inline __attribute__((always_inline))
+bool fetch16_f(CPUI386 *cpu, u16 *val, uintptr_t fbase)
+{
+	if (likely(fbase)) {
+		*val = *(u16 *)(fbase + cpu->next_ip);
+		cpu->next_ip += 2;
+		return true;
+	}
+	return fetch16(cpu, val);
+}
+
+static inline __attribute__((always_inline))
+bool fetch32_f(CPUI386 *cpu, u32 *val, uintptr_t fbase)
+{
+	if (likely(fbase)) {
+		*val = *(u32 *)(fbase + cpu->next_ip);
+		cpu->next_ip += 4;
+		return true;
+	}
+	return fetch32(cpu, val);
 }
 
 /* insts decode && execute */
-static inline bool modsib32(CPUI386 *cpu, int mod, int rm, uword *addr, int *seg)
+static inline __attribute__((always_inline))
+bool modsib32(CPUI386 *cpu, int mod, int rm, uword *addr, int *seg, uintptr_t fbase)
 {
 	if (rm == 4) {
 		u8 sib;
-		TRY(fetch8(cpu, &sib));
+		TRY(fetch8_f(cpu, &sib, fbase));
 		int b = sib & 7;
 		if (b == 5 && mod == 0) {
-			TRY(fetch32(cpu, addr));
+			TRY(fetch32_f(cpu, addr, fbase));
 		} else {
 			*addr = REGi(b);
 			// sp bp as base register
@@ -1061,7 +1266,7 @@ static inline bool modsib32(CPUI386 *cpu, int mod, int rm, uword *addr, int *seg
 		if (i != 4)
 			*addr += REGi(i) << (sib >> 6);
 	} else if (rm == 5 && mod == 0) {
-		TRY(fetch32(cpu, addr));
+		TRY(fetch32_f(cpu, addr, fbase));
 	} else {
 		*addr = REGi(rm);
 		// bp as base register
@@ -1070,11 +1275,11 @@ static inline bool modsib32(CPUI386 *cpu, int mod, int rm, uword *addr, int *seg
 	}
 	if (mod == 1) {
 		u8 imm8;
-		TRY(fetch8(cpu, &imm8));
+		TRY(fetch8_f(cpu, &imm8, fbase));
 		*addr += (s8) imm8;
 	} else if (mod == 2) {
 		u32 imm32;
-		TRY(fetch32(cpu, &imm32));
+		TRY(fetch32_f(cpu, &imm32, fbase));
 		*addr += (s32) imm32;
 	}
 	if (*seg == -1)
@@ -1082,11 +1287,12 @@ static inline bool modsib32(CPUI386 *cpu, int mod, int rm, uword *addr, int *seg
 	return true;
 }
 
-static inline bool modsib16(CPUI386 *cpu, int mod, int rm, uword *addr, int *seg)
+static inline __attribute__((always_inline))
+bool modsib16(CPUI386 *cpu, int mod, int rm, uword *addr, int *seg, uintptr_t fbase)
 {
 	if (rm == 6 && mod == 0) {
 		u16 imm16;
-		TRY(fetch16(cpu, &imm16));
+		TRY(fetch16_f(cpu, &imm16, fbase));
 		*addr = imm16;
 	} else {
 		switch(rm) {
@@ -1101,11 +1307,11 @@ static inline bool modsib16(CPUI386 *cpu, int mod, int rm, uword *addr, int *seg
 		}
 		if (mod == 1) {
 			u8 imm8;
-			TRY(fetch8(cpu, &imm8));
+			TRY(fetch8_f(cpu, &imm8, fbase));
 			*addr += (s8) imm8;
 		} else if (mod == 2) {
 			u16 imm16;
-			TRY(fetch16(cpu, &imm16));
+			TRY(fetch16_f(cpu, &imm16, fbase));
 			*addr += imm16;
 		}
 		*addr &= 0xffff;
@@ -1121,10 +1327,10 @@ static inline bool modsib16(CPUI386 *cpu, int mod, int rm, uword *addr, int *seg
 	return true;
 }
 
-static bool IRAM_ATTR modsib(CPUI386 *cpu, int adsz16, int mod, int rm, uword *addr, int *seg)
+static IRAM_ATTR_X1 bool modsib_f(CPUI386 *cpu, int adsz16, int mod, int rm, uword *addr, int *seg, uintptr_t fbase)
 {
-	if (adsz16) return modsib16(cpu, mod, rm, addr, seg);
-	else return modsib32(cpu, mod, rm, addr, seg);
+	if (adsz16) return modsib16(cpu, mod, rm, addr, seg, fbase);
+	else return modsib32(cpu, mod, rm, addr, seg, fbase);
 }
 
 static bool read_desc(CPUI386 *cpu, int sel, uword *w1, uword *w2)
@@ -1155,7 +1361,7 @@ static bool read_desc(CPUI386 *cpu, int sel, uword *w1, uword *w2)
 	return true;
 }
 
-static bool __not_in_flash_func(set_seg)(CPUI386 *cpu, int seg, int sel)
+static IRAM_ATTR_X1 bool set_seg(CPUI386 *cpu, int seg, int sel)
 {
 	sel = sel & 0xffff;
 	if (!(cpu->cr0 & 1) || (cpu->flags & VM)) {
@@ -1164,7 +1370,7 @@ static bool __not_in_flash_func(set_seg)(CPUI386 *cpu, int seg, int sel)
 		cpu->seg[seg].limit = 0xffff;
 		cpu->seg[seg].flags = 0; // D_BIT is not set
 		if (seg == SEG_CS) {
-			cpu->cpl = cpu->flags & VM ? 3 : 0;
+			set_cpl(cpu, cpu->flags & VM ? 3 : 0);
 			cpu->code16 = true;
 		}
 		if (seg == SEG_SS) {
@@ -1225,7 +1431,7 @@ static bool __not_in_flash_func(set_seg)(CPUI386 *cpu, int seg, int sel)
 		cpu->seg[seg].limit = (cpu->seg[seg].limit << 12) | 0xfff;
 	cpu->seg[seg].flags = (w2 >> 8) & 0xffff;
 	if (seg == SEG_CS) {
-		cpu->cpl = sel & 3;
+		set_cpl(cpu, sel & 3);
 		cpu->code16 = !(cpu->seg[SEG_CS].flags & SEG_D_BIT);
 	}
 	if (seg == SEG_SS) {
@@ -2363,7 +2569,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 #define IRET() \
 	if ((cpu->cr0 & 1) && (!(cpu->flags & VM) || get_IOPL(cpu) < 3)) { \
 		TRY(pmret(cpu, opsz16, 0, true)); \
-        cpu->prefetch_base = (u32)-1; \
+        \
 	} else { \
 		OptAddr meml1, meml2, meml3; \
 		uword sp = lreg32(4); \
@@ -2399,7 +2605,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 			set_sp(sp + 12, sp_mask); \
 		} \
 		cpu->next_ip = newip; \
-        cpu->prefetch_base = (u32)-1; \
+        \
 	} \
 	if (cpu->intr && (cpu->flags & IF)) return true;
 
@@ -2426,8 +2632,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 			set_sp(sp + 8 + li(i), sp_mask); \
 		} \
 		cpu->next_ip = newip; \
-		cpu->prefetch_base = (u32)-1; \
-	}
+		}
 
 #define RETFAR() RETFARw(0, limm, 0)
 
@@ -3054,39 +3259,39 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 #define JCXZb(i, li, _) \
 	sword d = sext8(li(i)); \
 	if (adsz16) { \
-		if (lreg16(1) == 0) { cpu->next_ip += d; cpu->prefetch_base = (u32)-1; } \
+		if (lreg16(1) == 0) { cpu->next_ip += d; } \
 	} else { \
-		if (lreg32(1) == 0) { cpu->next_ip += d; cpu->prefetch_base = (u32)-1; } \
+		if (lreg32(1) == 0) { cpu->next_ip += d; } \
 	}
 
 #define LOOPb(i, li, _) \
 	sword d = sext8(li(i)); \
 	if (adsz16) { \
 		sreg16(1, lreg16(1) - 1); \
-		if (lreg16(1)) { cpu->next_ip += d; cpu->prefetch_base = (u32)-1; } \
+		if (lreg16(1)) { cpu->next_ip += d; } \
 	} else { \
 		sreg32(1, lreg32(1) - 1); \
-		if (lreg32(1)) { cpu->next_ip += d; cpu->prefetch_base = (u32)-1; } \
+		if (lreg32(1)) { cpu->next_ip += d; } \
 	}
 
 #define LOOPEb(i, li, _) \
 	sword d = sext8(li(i)); \
 	if (adsz16) { \
 		sreg16(1, lreg16(1) - 1); \
-		if (lreg16(1) && get_ZF(cpu)) { cpu->next_ip += d; cpu->prefetch_base = (u32)-1; } \
+		if (lreg16(1) && get_ZF(cpu)) { cpu->next_ip += d; } \
 	} else { \
 		sreg32(1, lreg32(1) - 1); \
-		if (lreg32(1) && get_ZF(cpu)) { cpu->next_ip += d; cpu->prefetch_base = (u32)-1; } \
+		if (lreg32(1) && get_ZF(cpu)) { cpu->next_ip += d; } \
 	}
 
 #define LOOPNEb(i, li, _) \
 	sword d = sext8(li(i)); \
 	if (adsz16) { \
 		sreg16(1, lreg16(1) - 1); \
-		if (lreg16(1) && !get_ZF(cpu)) { cpu->next_ip += d; cpu->prefetch_base = (u32)-1; } \
+		if (lreg16(1) && !get_ZF(cpu)) { cpu->next_ip += d; } \
 	} else { \
 		sreg32(1, lreg32(1) - 1); \
-		if (lreg32(1) && !get_ZF(cpu)) { cpu->next_ip += d; cpu->prefetch_base = (u32)-1; } \
+		if (lreg32(1) && !get_ZF(cpu)) { cpu->next_ip += d; } \
 	}
 
 #define COND() \
@@ -3112,7 +3317,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 
 #define JCC_common(d) \
 	COND() \
-	if (cond) { cpu->next_ip += d; cpu->prefetch_base = (u32)-1; }
+	if (cond) { cpu->next_ip += d; }
 
 #define SETCCb(a, la, sa) \
 	COND() \
@@ -3132,21 +3337,21 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 
 #define JMPb(i, li, _) \
 	sword d = sext8(li(i)); \
-	cpu->next_ip += d; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip += d;
 
 #define JMPw(i, li, _) \
 	sword d = sext16(li(i)); \
-	cpu->next_ip += d; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip += d;
 
 #define JMPd(i, li, _) \
 	sword d = sext32(li(i)); \
-	cpu->next_ip += d; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip += d;
 
 #define JMPABSw(i, li, _) \
-	cpu->next_ip = li(i); cpu->prefetch_base = (u32)-1;
+	cpu->next_ip = li(i);
 
 #define JMPABSd(i, li, _) \
-	cpu->next_ip = li(i); cpu->prefetch_base = (u32)-1;
+	cpu->next_ip = li(i);
 
 #define JMPFAR(addr, seg) \
 	if ((cpu->cr0 & 1) && !(cpu->flags & VM)) { \
@@ -3154,8 +3359,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 	} else { \
 	    TRY(set_seg(cpu, SEG_CS, seg)); \
 	    cpu->next_ip = addr; \
-	} \
-	cpu->prefetch_base = (u32)-1;
+	}
 
 #define CALLFAR(addr, seg) \
 	if ((cpu->cr0 & 1) && !(cpu->flags & VM)) { \
@@ -3178,8 +3382,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 	} \
 	TRY(set_seg(cpu, SEG_CS, seg)); \
 	cpu->next_ip = addr; \
-	} \
-	cpu->prefetch_base = (u32)-1;
+	}
 
 #define CALLw(i, li, _) \
 	sword d = sext16(li(i)); \
@@ -3187,7 +3390,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 	TRY(translate16(cpu, &meml, 2, SEG_SS, (sp - 2) & sp_mask)); \
 	set_sp(sp - 2, sp_mask); \
 	saddr16(&meml, cpu->next_ip); \
-	cpu->next_ip += d; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip += d;
 
 #define CALLd(i, li, _) \
 	sword d = sext32(li(i)); \
@@ -3195,7 +3398,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 	TRY(translate32(cpu, &meml, 2, SEG_SS, (sp - 4) & sp_mask)); \
 	set_sp(sp - 4, sp_mask); \
 	saddr32(&meml, cpu->next_ip); \
-	cpu->next_ip += d; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip += d;
 
 #define CALLABSw(i, li, _) \
 	uword nip = li(i); \
@@ -3203,7 +3406,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 	TRY(translate16(cpu, &meml, 2, SEG_SS, (sp - 2) & sp_mask)); \
 	set_sp(sp - 2, sp_mask); \
 	saddr16(&meml, cpu->next_ip); \
-	cpu->next_ip = nip; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip = nip;
 
 #define CALLABSd(i, li, _) \
 	uword nip = li(i); \
@@ -3211,7 +3414,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 	TRY(translate32(cpu, &meml, 2, SEG_SS, (sp - 4) & sp_mask)); \
 	set_sp(sp - 4, sp_mask); \
 	saddr32(&meml, cpu->next_ip); \
-	cpu->next_ip = nip; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip = nip;
 
 #define RETw(i, li, _) \
 	if (opsz16) { \
@@ -3224,12 +3427,11 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 		TRY(translate32(cpu, &meml, 1, SEG_SS, sp & sp_mask)); \
 		set_sp(sp + 4 + li(i), sp_mask); \
 		cpu->next_ip = laddr32(&meml); \
-	} \
-	cpu->prefetch_base = (u32)-1;
+	}
 
 #define RET() RETw(0, limm, 0)
 
-static bool __not_in_flash_func(enter_helper)(
+static bool enter_helper(
 	CPUI386 *cpu,
 	bool opsz16,
 	uword sp_mask,
@@ -3434,7 +3636,7 @@ static bool __not_in_flash_func(enter_helper)(
 #define LFSw(...) LSEGw(FS, __VA_ARGS__)
 #define LGSw(...) LSEGw(GS, __VA_ARGS__)
 
-static bool __not_in_flash_func( check_ioperm )(CPUI386 *cpu, int port, int bit)
+static IRAM_ATTR_X1 bool check_ioperm(CPUI386 *cpu, int port, int bit)
 {
 	bool allow = true;
 	if ((cpu->cr0 & 1) && (cpu->cpl > get_IOPL(cpu) || (cpu->flags & VM))) {
@@ -3817,7 +4019,13 @@ static bool verrw_helper(CPUI386 *cpu, int sel, int wr, int *zf)
 #define WBINVD()
 
 // 586 and later...
-#define UD0() THROW0(EX_UD);
+/* frank-react: 0F FF ("UD0") is the HLE escape.  Every native export's thunk is
+ * 0F FF <u16 id>; the hook reads the id at cpu->ip+2, runs the native code and
+ * sets next_ip itself (normally to the popped return address).  It may return
+ * false to stop cpu_exec1 (a native->guest call has returned). */
+#define UD0() \
+	if (!cpu->hle_trap) THROW0(EX_UD); \
+	if (!cpu->hle_trap(cpu)) { cpu->stop = true; return true; }
 
 #if defined(I386_ENABLE_SSE3)
 #define CPUID_SIMD_FEATURE2 0x1
@@ -3862,9 +4070,10 @@ static bool verrw_helper(CPUI386 *cpu, int sel, int wr, int *zf)
 		break; \
 	}
 
-#include <hardware/timer.h>
+/* frank-react: RDTSC counts platform microseconds (was the SDK's time_us_64). */
+uint64_t cpu_port_time_us(void);
 #define RDTSC() \
-	uint64_t tsc = time_us_64(); \
+	uint64_t tsc = cpu_port_time_us(); \
 	REGi(0) = tsc; \
 	REGi(2) = tsc >> 32;
 
@@ -3918,7 +4127,7 @@ static void __sysenter(CPUI386 *cpu, int pl, int cs)
 	cpu->seg[SEG_CS].base = 0;
 	cpu->seg[SEG_CS].limit = 0xffffffff;
 	cpu->seg[SEG_CS].flags = SEG_D_BIT | 0x5b | (pl << 5);
-	cpu->cpl = pl;
+	set_cpl(cpu, pl);
 	cpu->code16 = false;
 	cpu->sp_mask = 0xffffffff;
 	cpu->seg[SEG_SS].sel = ((cs + 8) & 0xfffc) | pl;
@@ -3932,13 +4141,13 @@ static void __sysenter(CPUI386 *cpu, int pl, int cs)
 	cpu->flags &= ~(VM | IF); \
 	__sysenter(cpu, 0, cpu->sysenter.cs); \
 	REGi(4) = cpu->sysenter.esp; \
-	cpu->next_ip = cpu->sysenter.eip; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip = cpu->sysenter.eip;
 
 #define SYSEXIT() \
 	if (!(cpu->cr0 & 1) || (cpu->sysenter.cs & ~0x3) == 0 || cpu->cpl) THROW(EX_GP, 0); \
 	__sysenter(cpu, 3, cpu->sysenter.cs + 16); \
 	REGi(4) = REGi(1); \
-	cpu->next_ip = REGi(2); cpu->prefetch_base = (u32)-1;
+	cpu->next_ip = REGi(2);
 
 #if defined(I386_ENABLE_MMX) || defined(I386_ENABLE_SSE)
 #define SIMD_i386_c
@@ -3947,7 +4156,7 @@ static void __sysenter(CPUI386 *cpu, int pl, int cs)
 #endif
 
 static bool pmcall(CPUI386 *cpu, bool opsz16, uword addr, int sel, bool isjmp);
-static bool IRAM_ATTR pmret(CPUI386 *cpu, bool opsz16, int off, bool isiret);
+static bool pmret(CPUI386 *cpu, bool opsz16, int off, bool isiret);
 
 static bool verbose;
 
@@ -3973,7 +4182,18 @@ static bool verbose;
 #define C_16(_1, ...) CX(_1) C_15(__VA_ARGS__)
 #define C(...) PASTE(C_, ARGCOUNT(__VA_ARGS__))(__VA_ARGS__)
 
+/* (the instruction macros' fetches, inside cpu_exec1: through its fbase) */
+#define fetch8(c, v) fetch8_f(c, v, fbase)
+#define fetch16(c, v) fetch16_f(c, v, fbase)
+#define fetch32(c, v) fetch32_f(c, v, fbase)
+#define peek8(c, v) peek8_f(c, v, fbase)
+#define modsib(c, a, m, r, ad, sg) modsib_f(c, a, m, r, ad, sg, fbase)
+
+#ifdef CPU_EXEC1_OPT
+static bool IRAM_ATTR_CPU_EXEC1 __attribute__((optimize(CPU_EXEC1_OPT))) cpu_exec1(CPUI386 *cpu, int stepcount)
+#else
 static bool IRAM_ATTR_CPU_EXEC1 cpu_exec1(CPUI386 *cpu, int stepcount)
+#endif
 {
 #ifndef I386_OPT2
 #define eswitch(b) switch(b)
@@ -4003,6 +4223,10 @@ static bool IRAM_ATTR_CPU_EXEC1 cpu_exec1(CPUI386 *cpu, int stepcount)
 
 	if (code16) cpu->next_ip &= 0xffff;
 	cpu->ip = cpu->next_ip;
+	uintptr_t fbase = fetch_base(cpu);
+#if CPU_IP_RING
+	cpu_ip_ring[cpu_ip_ring_pos++ & (CPU_IP_RING_N - 1)] = cpu->ip;
+#endif
 #if BB_PROFILE
 	{ static uint32_t bb_prev; bb_note(cpu->ip, bb_prev); bb_prev = cpu->ip; }
 #endif
@@ -4046,7 +4270,7 @@ static bool IRAM_ATTR_CPU_EXEC1 cpu_exec1(CPUI386 *cpu, int stepcount)
 		break;
 	}
 #else
-	static const void *pfxlabel[] __not_in_flash("pfxlabel") = {
+	static const void *const pfxlabel[] __not_in_flash("pfxlabel") = {
 /* 0x00 */	&&f0x00, &&f0x01, &&f0x02, &&f0x03, &&f0x04, &&f0x05, &&f0x06, &&f0x07,
 /* 0x08 */	&&f0x08, &&f0x09, &&f0x0a, &&f0x0b, &&f0x0c, &&f0x0d, &&f0x0e, &&f0x0f,
 /* 0x10 */	&&f0x10, &&f0x11, &&f0x12, &&f0x13, &&f0x14, &&f0x15, &&f0x16, &&f0x17,
@@ -4328,7 +4552,7 @@ static bool task_switch(CPUI386 *cpu, int tss, int sw_type)
 	}
 
 	TRY1(translate(cpu, &meml, 1, SEG_TR, 0x20, 4, 0));
-	cpu->next_ip = load32(cpu, &meml); cpu->prefetch_base = (u32)-1;
+	cpu->next_ip = load32(cpu, &meml);
 
 	TRY1(translate(cpu, &meml, 1, SEG_TR, 0x24, 4, 0));
 	cpu->flags = load32(cpu, &meml);
@@ -4400,7 +4624,7 @@ static bool pmcall(CPUI386 *cpu, bool opsz16, uword addr, int sel, bool isjmp)
 //		if ((sel & 3) != cpu->cpl)
 //			dolog("pmcall PVL %d => %d\n", cpu->cpl, sel & 3);
 		TRY1(set_seg(cpu, SEG_CS, sel));
-		cpu->next_ip = addr; cpu->prefetch_base = (u32)-1;
+		cpu->next_ip = addr;
 	} else {
 		int newcs = w1 >> 16;
 		uword newip = (w1 & 0xffff) | (w2 & 0xffff0000);
@@ -4552,7 +4776,7 @@ static bool pmcall(CPUI386 *cpu, bool opsz16, uword addr, int sel, bool isjmp)
 
 		TRY1(set_seg(cpu, SEG_CS, newcs));
 
-		cpu->next_ip = newip; cpu->prefetch_base = (u32)-1;
+		cpu->next_ip = newip;
 	}
 	return true;
 }
@@ -4561,7 +4785,7 @@ static bool pmcall(CPUI386 *cpu, bool opsz16, uword addr, int sel, bool isjmp)
 // 1: intra PVL
 // 2: inter PVL
 // 3: from v8086
-static int __not_in_flash_func(__call_isr_check_cs)(CPUI386 *cpu, int sel, int ext, int *csdpl)
+static int __call_isr_check_cs(CPUI386 *cpu, int sel, int ext, int *csdpl)
 {
 	sel = sel & 0xffff;
 	OptAddr meml;
@@ -4622,7 +4846,7 @@ static int __not_in_flash_func(__call_isr_check_cs)(CPUI386 *cpu, int sel, int e
 	__builtin_unreachable();
 }
 
-static bool IRAM_ATTR call_isr(CPUI386 *cpu, int no, bool pusherr, int ext)
+static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext)
 {
 	/* INT 2Fh network-attached-drive handler hook - intercept in V86 and real mode */
 	if (no == 0x2F && cpu->int2f_handler && (!(cpu->cr0 & 1) || (cpu->flags & VM))) {
@@ -4657,7 +4881,7 @@ static bool IRAM_ATTR call_isr(CPUI386 *cpu, int no, bool pusherr, int ext)
 		sreg32(4, (sp - 2 * 3) & sp_mask);
 
 		TRY1(set_seg(cpu, SEG_CS, newcs));
-		cpu->next_ip = newip; cpu->prefetch_base = (u32)-1;
+		cpu->next_ip = newip;
 		cpu->ip = newip;
 		cpu->flags &= ~(IF|TF);
 		return true;
@@ -4902,7 +5126,7 @@ static bool IRAM_ATTR call_isr(CPUI386 *cpu, int no, bool pusherr, int ext)
 		TRY1(set_seg(cpu, SEG_GS, 0));
 		cpu->flags &= ~(TF | RF | NT);
 		TRY1(set_seg(cpu, SEG_CS, newcs));
-		cpu->next_ip = newip; cpu->prefetch_base = (u32)-1;
+		cpu->next_ip = newip;
 		cpu->ip = newip;
 		if (gt == 0x6 || gt == 0xe)
 			cpu->flags &= ~IF;
@@ -4911,7 +5135,7 @@ static bool IRAM_ATTR call_isr(CPUI386 *cpu, int no, bool pusherr, int ext)
 	default: assert(false);
 	}
 	TRY1(set_seg(cpu, SEG_CS, newcs));
-	cpu->next_ip = newip; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip = newip;
 	cpu->ip = newip;
 	cpu->flags &= ~(TF | RF | NT);
 	if (gt == 0x6 || gt == 0xe)
@@ -4950,7 +5174,7 @@ static bool __pmiret_check_cs_same(CPUI386 *cpu, int sel)
 	return true;
 }
 
-static bool __not_in_flash_func(__pmiret_check_cs_outer)(CPUI386 *cpu, int sel)
+static bool __pmiret_check_cs_outer(CPUI386 *cpu, int sel)
 {
 	sel = sel & 0xffff;
 	if ((sel & ~0x3) == 0) {
@@ -5061,7 +5285,7 @@ static bool pmret(CPUI386 *cpu, bool opsz16, int off, bool isiret)
               laddr32(&meml4), laddr32(&meml5));
 		cpu->flags = newflags;
 		TRY1(set_seg(cpu, SEG_CS, newcs));
-		cpu->next_ip = newip; cpu->prefetch_base = (u32)-1;
+		cpu->next_ip = newip;
 		TRY1(set_seg(cpu, SEG_SS, laddr32(&meml5)));
 		TRY1(set_seg(cpu, SEG_ES, laddr32(&meml_vmes)));
 		TRY1(set_seg(cpu, SEG_DS, laddr32(&meml_vmds)));
@@ -5084,7 +5308,7 @@ static bool pmret(CPUI386 *cpu, bool opsz16, int off, bool isiret)
 			} else {
 				set_sp(sp + 8 + off, sp_mask);
 			}
-			cpu->next_ip = newip; cpu->prefetch_base = (u32)-1;
+			cpu->next_ip = newip;
 		} else {
 			// return to outer level
 			TRY(__pmiret_check_cs_outer(cpu, newcs));
@@ -5109,7 +5333,7 @@ static bool pmret(CPUI386 *cpu, bool opsz16, int off, bool isiret)
 			TRY1(set_seg(cpu, SEG_SS, newss));
 			uword newsp_mask = cpu->seg[SEG_SS].flags & SEG_B_BIT ? 0xffffffff : 0xffff;
 			set_sp(newsp, newsp_mask);
-			cpu->next_ip = newip; cpu->prefetch_base = (u32)-1;
+			cpu->next_ip = newip;
 			clear_segs(cpu);
 		}
 	}
@@ -5117,6 +5341,8 @@ static bool pmret(CPUI386 *cpu, bool opsz16, int off, bool isiret)
 		cpu->cc.mask = 0;
 	return true;
 }
+
+#include "fastloop.inc"
 
 void cpui386_step(CPUI386 *cpu, int stepcount)
 {
@@ -5138,7 +5364,14 @@ void cpui386_step(CPUI386 *cpu, int stepcount)
 		return;
 	}
 
-	if (!cpu_exec1(cpu, stepcount)) {
+	if (!fast_exec(cpu, stepcount)) {
+		/* frank-react: Win32 user mode has no IDT; faults go to the HLE
+		 * exception dispatcher (SEH), which sets up next_ip itself. */
+		if (cpu->exc_hook) {
+			cpu->next_ip = cpu->ip;
+			cpu->exc_hook(cpu, cpu->excno, cpu->excerr);
+			return;
+		}
 		bool pusherr = false;
 		switch (cpu->excno) {
 		case EX_DF: case EX_TS: case EX_NP: case EX_SS: case EX_GP:
@@ -5218,7 +5451,7 @@ void cpui386_reset(CPUI386 *cpu)
 	cpu->seg[1].flags = (1 << 22);
 
 	cpu->ip = 0xfff0;
-	cpu->next_ip = cpu->ip; cpu->prefetch_base = (u32)-1;
+	cpu->next_ip = cpu->ip;
 	cpu->seg[SEG_CS].sel = 0xf000;
 	cpu->seg[SEG_CS].base = 0xf0000;
 
@@ -5272,6 +5505,21 @@ void cpui386_set_gpr(CPUI386 *cpu, int i, u32 val)
 	sreg32(i, val);
 }
 
+#if CPU_IP_RING
+/* the recent instruction addresses (host build): cpui386_ip_ring */
+void cpui386_ip_ring(uint32_t *out, int n)
+{
+	for (int i = 0; i < n; i++)
+		out[i] = cpu_ip_ring[(cpu_ip_ring_pos - (unsigned)n + (unsigned)i) & (CPU_IP_RING_N - 1)];
+}
+#else
+void cpui386_ip_ring(uint32_t *out, int n)
+{
+	for (int i = 0; i < n; i++)
+		out[i] = 0;
+}
+#endif
+
 long IRAM_ATTR cpui386_get_cycle(CPUI386 *cpu)
 {
 	return cpu->cycle;
@@ -5279,7 +5527,7 @@ long IRAM_ATTR cpui386_get_cycle(CPUI386 *cpu)
 
 CPUI386 *cpui386_new(int gen, char *phys_mem, long phys_mem_size, CPU_CB **cb)
 {
-	CPUI386 *cpu = malloc(sizeof(CPUI386));
+	CPUI386 *cpu = calloc(1, sizeof(CPUI386)); /* frank-react: hooks must start NULL */
 	switch (gen) {
 	case 3: cpu->flags_mask = EFLAGS_MASK_386; break;
 	case 4: cpu->flags_mask = EFLAGS_MASK_486; break;
@@ -5298,7 +5546,7 @@ CPUI386 *cpui386_new(int gen, char *phys_mem, long phys_mem_size, CPU_CB **cb)
 			cpu->tlb.tab = pcmalloc(tlb_bytes);
 	}
 #else
-	cpu->tlb.tab = malloc(sizeof(struct tlb_entry) * tlb_size);
+	cpu->tlb.tab = cpu_port_fast_malloc(sizeof(struct tlb_entry) * tlb_size);
 #endif
 
 	cpu->phys_mem = (u8 *) phys_mem;
@@ -5328,6 +5576,7 @@ void cpui386_delete(CPUI386 *cpu)
 {
 	if (cpu->fpu)
 		fpu_delete(cpu->fpu);
+	free(cpu->tlb.tab);     /* frank-react */
 	free(cpu);
 }
 
