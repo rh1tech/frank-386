@@ -146,6 +146,12 @@ static void setsw(FPU *fpu, u16 sw)
 	fpu->top = (sw >> 11) & 7;
 }
 
+/* frank-react: thread switches save and restore the whole x87 state */
+unsigned long fpu_state_size(void)
+{
+	return sizeof(FPU);
+}
+
 FPU *fpu_new()
 {
 	FPU *fpu = malloc(sizeof(FPU));
@@ -1210,3 +1216,11 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 #include "simd.inc"
 #undef MMX_fpu_c
 #endif
+
+/* frank-react: native (HLE) functions return floating point in ST(0) and
+ * msvcrt's _controlfp/_fpreset touch the control word. */
+void fpu_hle_push(FPU *fpu, double val) { fppush(fpu, val); }
+double fpu_hle_pop(FPU *fpu) { double v = fpget(fpu, 0); fppop(fpu); return v; }
+uint16_t fpu_hle_get_cw(FPU *fpu) { return fpu->cw; }
+void fpu_hle_set_cw(FPU *fpu, uint16_t cw) { fpu->cw = cw; }
+void fpu_hle_reset(FPU *fpu) { fpu->cw = 0x27f; fpu->sw = 0; fpu->top = 0; }

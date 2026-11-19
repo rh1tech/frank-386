@@ -295,8 +295,7 @@ endif()
 #=============================================================================
 set(EMU_CORE_SOURCES
     # CPU and core
-    src/i386.c
-    src/i386_arm.S   # ARM assembly optimizations for hot paths
+    src/i386.c       # frank-react's core: fastloop.inc is #included here
     src/pc.c
 
     # Peripheral chips
@@ -477,16 +476,8 @@ option(PC_SAMPLE "Sample core-0 PC to find interpreter hot spots" OFF)
 
 # Basic-block discovery and reuse profiling. Stage 1 of the JIT.
 # SD block cache in the slave RP2350's PSRAM (C2 only). See src/diskcache.h.
-# Inline the instruction-fetch fast path. Worth +5.6% but costs ~12 KB of
-# RAM, so it is on only for the boards it was measured and boot-tested on.
-if(BOARD STREQUAL "C2" OR BOARD STREQUAL "NX")
-    option(FAST_FETCH "Inline the instruction-fetch fast path" ON)
-else()
-    option(FAST_FETCH "Inline the instruction-fetch fast path" OFF)
-endif()
-if(FAST_FETCH)
-    target_compile_definitions(${BUILD_NAME} PRIVATE FAST_FETCH=1)
-endif()
+# (FAST_FETCH is gone: frank-react's core reads instructions straight from
+# guest memory, inline, on every board.)
 
 option(DISK_CACHE "C2: cache SD blocks in the slave's PSRAM" OFF)
 if(DISK_CACHE AND BOARD STREQUAL "C2")
@@ -525,8 +516,22 @@ target_compile_options(${BUILD_NAME} PRIVATE
     -fdata-sections
 )
 
-# ARM assembly flags for Cortex-M33
-set_source_files_properties(src/i386_arm.S PROPERTIES
+# The i386 core's fast loop (fastloop.inc) and its Thumb-2 kernel
+# (fastloop_m33.S), from frank-react. -DFX_KERNEL=OFF: the C fast loop alone.
+option(FX_KERNEL "the fast loop's Thumb-2 kernel" ON)
+if(FX_KERNEL)
+    target_sources(${BUILD_NAME} PRIVATE src/fastloop_m33.S)
+    target_compile_definitions(${BUILD_NAME} PRIVATE FX_KERNEL=1)
+endif()
+# SRAM holds cpu_exec1 (the interpreter real-mode and 16-bit code runs on) or
+# the fast loop and its kernel, not both: 1 = cpu_exec1 (default), 0 = the loop.
+option(CPU_EXEC1_SRAM "cpu_exec1 in SRAM, the fast loop in flash" ON)
+if(CPU_EXEC1_SRAM)
+    target_compile_definitions(${BUILD_NAME} PRIVATE CPU_EXEC1_SRAM=1 FX_SRAM=0)
+else()
+    target_compile_definitions(${BUILD_NAME} PRIVATE CPU_EXEC1_SRAM=0 FX_SRAM=1)
+endif()
+set_source_files_properties(src/fastloop_m33.S PROPERTIES
     COMPILE_FLAGS "-mcpu=cortex-m33 -mthumb"
 )
 

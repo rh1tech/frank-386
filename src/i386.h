@@ -50,10 +50,18 @@ typedef struct {
 
 /* TLB entry structure */
 struct tlb_entry {
+	/* the page number again when an access may skip the checks: a read
+	 * (rtag) or a write (wtag, the PTE's dirty bit already set) that the
+	 * current privilege passes, to plain memory; else -1 */
+	uword rtag, wtag;
+	uintptr_t hbase;        /* with a tag: + the linear address = the host's */
 	uword lpgno;
 	uword xaddr;
 	int (*pte_lookup)[2];
 	u8 *ppte;
+#if UINTPTR_MAX == 0xffffffffu
+	u32 pad;                /* (32 bytes: an index is a shift) */
+#endif
 };
 
 /*
@@ -138,6 +146,12 @@ struct CPUI386 {
 	void *int2f_opaque;
 
 	u32 a20_mask;  /* 0xFFFFFFFF = A20 on, 0xFFEFFFFF = A20 off */
+
+	/* frank-react hooks (NULL = original tiny386 behaviour). */
+	bool (*hle_trap)(struct CPUI386 *cpu);   /* 0F FF: false = leave cpu_exec1 */
+	void (*exc_hook)(struct CPUI386 *cpu, int excno, uword excerr);
+	void *hle_opaque;
+	bool stop;                               /* hle_trap returned false (cpu_exec1 left early) */
 };
 
 typedef struct CPUI386 CPUI386;
@@ -147,10 +161,20 @@ void cpui386_delete(CPUI386 *cpu);
 void cpui386_enable_fpu(CPUI386 *cpu);
 void cpui386_reset(CPUI386 *cpu);
 void cpui386_reset_pm(CPUI386 *cpu, uint32_t start_addr);
+/* frank-react: CR0.PG|WP on with page directory cr3 (also: switch spaces); TLB flush */
+void cpui386_set_paging(CPUI386 *cpu, uint32_t cr3);
+void cpui386_flush_tlb(CPUI386 *cpu);
+/* frank-react: a thread's CPU state (cpui386_ctx_size bytes) */
+unsigned long cpui386_ctx_size(void);
+void cpui386_ctx_save(CPUI386 *cpu, void *buf);
+void cpui386_ctx_restore(CPUI386 *cpu, const void *buf);
 void cpui386_step(CPUI386 *cpu, int stepcount);
 void cpui386_raise_irq(CPUI386 *cpu);
 void cpui386_set_gpr(CPUI386 *cpu, int i, u32 val);
 long cpui386_get_cycle(CPUI386 *cpu);
+bool cpui386_tlb_has(CPUI386 *cpu, uint32_t va);
+void cpui386_debug_fetch(CPUI386 *cpu, uint32_t out[8]);
+void cpui386_ip_ring(uint32_t *out, int n);  /* the last n instructions' addresses (host builds; else 0) */
 void cpui386_get_state(CPUI386 *cpu, uint32_t *cs, uint32_t *ip, int *halt);
 
 bool cpu_load8(CPUI386 *cpu, int seg, uword addr, u8 *res);

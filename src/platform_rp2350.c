@@ -336,3 +336,9 @@ void platform_init(void) {
 
     // Platform is ready
 }
+
+/* the i386 core's RDTSC (i386.c): microseconds since boot */
+uint64_t cpu_port_time_us(void)
+{
+	return time_us_64();
+}
