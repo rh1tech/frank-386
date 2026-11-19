@@ -143,7 +143,10 @@ endif()
 
 include(pico_sdk_import.cmake)
 
-set(OUTPUT_DIR "${CMAKE_SOURCE_DIR}/bin/${CMAKE_BUILD_TYPE}")
+# Static libraries in the build directory: in the source tree's bin/ every
+# build directory shared one libsdcard.a, and a C2 build's (SPI) was linked
+# into the NX one (SDIO) that came after it.
+set(OUTPUT_DIR "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${OUTPUT_DIR}")
 
 project(${BUILD_NAME} C CXX ASM)
@@ -385,6 +388,7 @@ add_executable(${BUILD_NAME}
     src/config_save.c
     src/ps2kbd_mrmltr.cpp
     src/ps2kbd_wrapper.cpp
+    src/cxx_nothrow.cpp
     ${EMU_CORE_SOURCES}
 )
 

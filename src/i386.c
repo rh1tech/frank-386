@@ -35,14 +35,13 @@ static unsigned cpu_ip_ring_pos;
 #define IRAM_ATTR_X1 __not_in_flash()
 /* What lets it fit beside the 256 KB VGA buffer and still leave pc_new() its
  * heap: -Os for cpu_exec1 alone (203 KB at -O3 against the old core's 128),
- * no fbase decode (-18 KB), translate_fast out of line. At 89.3% static RAM it
- * boots; at 92.5% pc_new() runs out. Measured on FRANK Next, Wolf3D's demo:
- * 2.54 MIPS against the old core's 2.30. */
+ * translate_fast out of line (inline it costs 40 KB). fbase decode is worth
+ * its 8.6 KB: Doom 1.9's timedemo 25957 -> 22778 realtics on FRANK Next. */
 #ifndef CPU_EXEC1_OPT
 #define CPU_EXEC1_OPT "Os"
 #endif
 #ifndef FBASE_OK
-#define FBASE_OK 0
+#define FBASE_OK 1
 #endif
 #else
 #define IRAM_ATTR_CPU_EXEC1
@@ -897,17 +896,19 @@ bool translate_fast(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr, in
 	return translate(cpu, res, rwm, seg, addr, size, cpu->cpl);
 }
 
-static inline bool translate8(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr)
+/* (forced: at -Os, out of line, these landed in flash, and every memory
+ * operand went SRAM -> flash -> veneer -> translate_fast: 3.5% of Doom) */
+static inline __attribute__((always_inline)) bool translate8(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr)
 {
 	return translate_fast(cpu, res, rwm, seg, addr, 1);
 }
 
-static inline bool translate16(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr)
+static inline __attribute__((always_inline)) bool translate16(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr)
 {
 	return translate_fast(cpu, res, rwm, seg, addr, 2);
 }
 
-static inline bool translate32(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr)
+static inline __attribute__((always_inline)) bool translate32(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr)
 {
 	return translate_fast(cpu, res, rwm, seg, addr, 4);
 }
