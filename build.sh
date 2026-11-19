@@ -2,7 +2,7 @@
 # Build frank-386 - 386 Emulator for RP2350
 #
 # Usage: ./build.sh [OPTIONS]
-#   -b, --board      Board variant: M1, M2, PC, Z2, C2 (default: M2)
+#   -b, --board      Board variant: M1, M2, PC, Z2, C2, NX (default: M2)
 #   -a, --audio      Audio output: I2S, PWM (default: PWM; PC is always PWM)
 #   -p, --psram      PSRAM speed in MHz (default: 133)
 #   -c, --cpu        CPU speed in MHz: 378 (default), 504
@@ -13,7 +13,7 @@
 #   -h, --help       Show this help
 #
 # Short options:
-#   -M1, -M2, -PC, -Z2, -C2   Board variant
+#   -M1, -M2, -PC, -Z2, -C2, -NX   Board variant
 #   -378, -504            CPU speed in MHz
 #   -i2s, -pwm            Audio output type
 
@@ -62,6 +62,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -C2)
             BOARD="C2"
+            shift
+            ;;
+        -NX)
+            BOARD="NX"
             shift
             ;;
         -a|--audio)
@@ -171,7 +175,8 @@ fi
 
 # FRANK Core 2: TDA1387T I2S DAC, HDMI only, USB HID is the only input.
 # CMakeLists forces these too; set them here so the echoed summary is honest.
-if [[ "$BOARD" == "C2" ]]; then
+# FRANK Next: TLV320DAC3100 codec on I2S, likewise HDMI and USB HID only.
+if [[ "$BOARD" == "C2" || "$BOARD" == "NX" ]]; then
     AUDIO="I2S"
     USB_HID="ON"
     [[ "$VGA" != "ON" ]] && HDMI="ON"
