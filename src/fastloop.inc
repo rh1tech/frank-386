@@ -26,6 +26,13 @@
 #ifndef FX_SRAM
 #define FX_SRAM (!CPU_EXEC1_SRAM)
 #endif
+/* Run from flash, the loop loses: Doom 1.9's timedemo took 32827 realtics
+ * with it and 27759 with cpu_exec1 (in SRAM) alone, on FRANK Next. Its XIP
+ * misses share the QSPI bus with the PSRAM the guest's memory is in. So it
+ * runs only where it is in SRAM (CPU_EXEC1_SRAM=OFF). */
+#ifndef FX_ENABLE
+#define FX_ENABLE FX_SRAM
+#endif
 #if FX_SRAM
 #define IRAM_ATTR_FX __not_in_flash()
 #define FX_TAB_ATTR __not_in_flash("fx_tab")
@@ -457,7 +464,7 @@ static bool IRAM_ATTR_FX fast_exec(CPUI386 *cpu, int stepcount)
 	u8 b;
 
 again:
-	if (!fx_mode(cpu))
+	if (!FX_ENABLE || !fx_mode(cpu))
 		return cpu_exec1(cpu, stepcount);
 	pc = cpu->next_ip;
 	csb = cpu->seg[SEG_CS].base;
