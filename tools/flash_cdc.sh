@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/.."
 SER=${MASTER_SER:-A300F93AED82B232}
 PORT=${PORT:-/dev/cu.usbmodem213101}
-IMG=${1:-$(ls -t bin/MinSizeRel/nxp2-*.uf2 | head -1)}
+IMG=${1:-$(ls -t build/lib/nxp2-*.uf2 | head -1)}
 python3 -c "import serial,time;s=serial.Serial('$PORT');s.write(b'~BOOT~');time.sleep(1)" 2>/dev/null
 for i in $(seq 1 30); do picotool info -d --ser $SER >/dev/null 2>&1 && break; sleep 1; done
 out=$(picotool load -v -x --ser $SER "$IMG" 2>&1)

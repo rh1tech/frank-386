@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include <stdio.h>
 
 #include "pico/stdlib.h"
@@ -133,6 +134,15 @@ void *_sbrk(int incr) {
  * as much again in padding. Call while one core alone allocates.
  */
 void *video_ram_block;
+
+/* what the SRAM heap still has: its untouched top and its free blocks */
+void heap_report(void) {
+    struct mallinfo m = mallinfo();
+    char *e = heap_end ? heap_end : &end;
+    printf("heap: %u KB untouched above %p, %u KB free in %u KB taken; %u KB to grow at most\n",
+           (unsigned)((heap_limit - e) / 1024), e, (unsigned)(m.fordblks / 1024), (unsigned)(m.arena / 1024),
+           (unsigned)((heap_limit - e + m.fordblks) / 1024));
+}
 
 void *heap_reserve_top(size_t size) {
     char *top = (char *)(((uintptr_t)heap_limit - size) & ~(uintptr_t)(size - 1));

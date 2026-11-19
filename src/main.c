@@ -1457,6 +1457,10 @@ static void console_cmd(char *line) {
         console_put(path, size);
     else if (!strncmp(line, "type ", 5))
         autotype_text(line + 5);
+    else if (!strcmp(line, "mem")) {           /* the SRAM heap's room (platform_rp2350.c) */
+        extern void heap_report(void);
+        heap_report();
+    }
 #ifdef SDIO_PIN_CMD
     else if (!strcmp(line, "sd")) {           /* where the card's time went, the caches */
         extern void sd_stats_report(void);
@@ -1750,6 +1754,11 @@ int main(void) {
         while (true) {
             sleep_ms(1000);
         }
+    }
+
+    {   /* what pc_new() left of the SRAM heap: the margin SRAM changes eat */
+        extern void heap_report(void);
+        heap_report();
     }
 
     // Start the core-0 cycle counter before emulation begins.

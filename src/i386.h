@@ -59,8 +59,9 @@ struct tlb_entry {
 	uword xaddr;
 	int (*pte_lookup)[2];
 	u8 *ppte;
-#if UINTPTR_MAX == 0xffffffffu
-	u32 pad;                /* (32 bytes: an index is a shift) */
+#if UINTPTR_MAX == 0xffffffffu && (FX_KERNEL || !defined(PICO_ON_DEVICE))
+	u32 pad;                /* (32 bytes: an index is a shift; fastloop_m33.S relies on it.
+				 * murm386 without the kernel: 28, 2 KB of SRAM heap back) */
 #endif
 };
 
