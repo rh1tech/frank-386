@@ -562,13 +562,20 @@ void sd_bench(void)
 {
 	if (Stat & STA_NOINIT)
 		return;
-	enum { BIG = 256 };     /* sectors: 128 KB */
-	uint8_t *buf = malloc(BIG * 512);
-	if (!buf)
+	/* murm386: the SRAM heap has tens of KB, not frank-react's PSRAM heap;
+	 * the SDK's malloc panics when it fails, __real_malloc does not */
+	extern void *__real_malloc(size_t);
+	UINT BIG = 256;         /* sectors: 128 KB, or the most there is room for */
+	uint8_t *buf = NULL;
+	while (BIG >= 16 && !(buf = __real_malloc(BIG * 512)))
+		BIG /= 2;
+	if (!buf) {
+		printf("sdbench: no memory\n");
 		return;
+	}
 	LBA_t base = sectors - 4096;
 	bool ok = true;
-	static const UINT runs[] = { 8, 64, BIG };
+	const UINT runs[] = { 8, BIG < 64 ? BIG : 64, BIG };
 	uint32_t rd[3];
 	for (int r = 0; r < 3; r++) {
 		uint64_t t0 = time_us_64();
@@ -592,10 +599,10 @@ void sd_bench(void)
 		wr[r] = kbps(1024, time_us_64() - t0);
 	}
 	free(buf);
-	printf("sdbench: %s at %lu kHz; read KB/s: %lu (4 KB), %lu (32 KB), %lu (128 KB); one sector %lu us; "
-	       "write KB/s: %lu (4 KB), %lu (128 KB)\n",
+	printf("sdbench: %s at %lu kHz; read KB/s: %lu (4 KB), %lu (%u KB), %lu (%u KB); one sector %lu us; "
+	       "write KB/s: %lu (4 KB), %lu (%u KB)\n",
 	       ok ? "ok" : "FAILED", (unsigned long)(clk_hz / 1000), (unsigned long)rd[0], (unsigned long)rd[1],
-	       (unsigned long)rd[2], (unsigned long)one, (unsigned long)wr[0], (unsigned long)wr[1]);
+	       runs[1] / 2, (unsigned long)rd[2], BIG / 2, (unsigned long)one, (unsigned long)wr[0], (unsigned long)wr[1], BIG / 2);
 }
 
 #if !FF_FS_READONLY && !FF_FS_NORTC

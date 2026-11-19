@@ -1441,6 +1441,27 @@ static void console_cmd(char *line) {
         console_put(path, size);
     else if (!strncmp(line, "type ", 5))
         autotype_text(line + 5);
+#ifdef SDIO_PIN_CMD
+    else if (!strcmp(line, "sdbench")) {      /* the card's raw speeds (sd_sdio.c) */
+        extern void sd_bench(void);
+        sd_bench();
+    }
+#endif
+    else if (sscanf(line, "rd %199s", path) == 1) {     /* a file read through FatFs, timed */
+        static FIL f;
+        enum { RD_BUF = 4096 };
+        uint8_t *buf = malloc(RD_BUF);      /* (for the command only: SRAM is tight) */
+        if (!buf) { printf("rd: no memory\n"); return; }
+        if (f_open(&f, path, FA_READ) != FR_OK) { printf("rd: no %s\n", path); free(buf); return; }
+        uint64_t t0 = time_us_64();
+        UINT n, total = 0;
+        while (f_read(&f, buf, RD_BUF, &n) == FR_OK && n) total += n;
+        uint64_t us = time_us_64() - t0;
+        f_close(&f);
+        free(buf);
+        printf("rd %s: %u bytes in %llu ms, %llu KB/s\n", path, total, us / 1000,
+               (unsigned long long)total * 1000000 / 1024 / (us + 1));
+    }
     else
         printf("? %s\n", line);
 }
