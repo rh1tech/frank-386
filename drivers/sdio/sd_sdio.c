@@ -26,6 +26,9 @@
 #include "hardware/clocks.h"
 #include "pico/time.h"
 #include "sdio_rp2350.h"
+#if SD_SLAVE_CACHE
+#include "sc_master.h"
+#endif
 
 int sdio_dma_a = -1, sdio_dma_b = -1;
 
@@ -76,6 +79,21 @@ void sdio_log(const char *txt, uint32_t arg1, uint32_t arg2)
  * channel behind it missed its lines) */
 #define BOUNCE_SECTORS 8
 static uint32_t bounce[BOUNCE_SECTORS * 512 / 4];
+
+/* murm386: the read-ahead. A sector the emulator asks for alone (the IDE
+ * disk reads its image through FatFs a sector at a time) costs the card
+ * ~0.75 ms however small, and the next seven in the same command nearly
+ * nothing more: its 8-sector group is read into the bounce buffer, which
+ * then answers for the rest of the group until something else uses it. */
+#ifndef SD_READAHEAD
+#define SD_READAHEAD 1
+#endif
+#ifndef LINK_GROUP_SECTORS
+#define LINK_GROUP_SECTORS 8u   /* (link_proto.h's, when there is no slave cache) */
+#endif
+static LBA_t ra_lba;            /* the group in bounce, from its first sector */
+static UINT ra_n;               /* how many of its sectors are valid there (0: none) */
+static uint32_t n_ra_hits, n_ra_fills, n_slave_hits;
 
 static bool in_sram(const void *p)
 {
@@ -149,6 +167,8 @@ static bool read_blocks(LBA_t sector, uint8_t *dst, UINT count)
 {
 	uint32_t reply;
 	bool multi = count > 1, direct = in_sram(dst);
+	if (!direct || dst == (uint8_t *)bounce)
+		ra_n = 0;
 	if (rp2350_sdio_command_u32(multi ? CMD18 : CMD17, address_of(sector), &reply, SDIO_FLAG_STOP_CLK) != SDIO_OK)
 		goto fail;
 	uint8_t *half[2] = { (uint8_t *)bounce, (uint8_t *)bounce + HALF_SECTORS * 512 };
@@ -189,6 +209,8 @@ static bool write_blocks(LBA_t sector, const uint8_t *src, UINT count)
 {
 	uint32_t reply;
 	bool multi = count > 1, direct = in_sram(src);
+	if (!direct)
+		ra_n = 0;
 	uint8_t *half[2] = { (uint8_t *)bounce, (uint8_t *)bounce + HALF_SECTORS * 512 };
 	UINT max = direct ? SDIO_MAX_BLOCKS_PER_REQ : HALF_SECTORS;
 	UINT done = 0, n = count < max ? count : max;
@@ -234,6 +256,7 @@ fail:
 static bool card_cmd6(uint32_t arg)
 {
 	uint32_t reply;
+	ra_n = 0;
 	if (rp2350_sdio_command_u32(CMD6, arg, &reply, SDIO_FLAG_STOP_CLK) != SDIO_OK) {
 		rp2350_sdio_stop();
 		return false;
@@ -438,6 +461,21 @@ DSTATUS disk_initialize(BYTE drv)
 	return Stat;
 }
 
+/* clk_sys changed under the bus (main.c, after config.ini's clocks): the
+ * dividers are chosen again, the fastest mode that still reads sector 0 */
+void sd_clock_changed(void)
+{
+#if SD_SPI_FALLBACK
+	if (use_spi)
+		return;
+#endif
+	if (Stat & STA_NOINIT)
+		return;
+	ra_n = 0;
+	mode_max = SDIO_HIGHSPEED_OVERCLOCK;
+	Stat = card_init() ? 0 : STA_NOINIT;
+}
+
 DSTATUS disk_status(BYTE drv)
 {
 	SPI_OR(disk_status(drv));
@@ -470,11 +508,50 @@ static bool transfer(bool write, LBA_t sector, uint8_t *buf, UINT count)
 	return false;
 }
 
+/* one sector through the read-ahead, and the slave's cache (link_proto.h)
+ * behind it: false when it has to go the ordinary way */
+static bool group_read(LBA_t sector, BYTE *buff)
+{
+	if (ra_n && sector - ra_lba < ra_n) {
+		memcpy(buff, (uint8_t *)bounce + (sector - ra_lba) * 512, 512);
+		n_ra_hits++;
+		return true;
+	}
+	LBA_t base = sector & ~(LBA_t)(LINK_GROUP_SECTORS - 1);
+	if (base + LINK_GROUP_SECTORS > sectors)
+		return false;
+	ra_n = 0;
+#if SD_SLAVE_CACHE
+	if (sc_get((uint32_t)(base / LINK_GROUP_SECTORS), (uint8_t *)bounce)) {
+		n_slave_hits++;
+		goto have;
+	}
+#endif
+	uint64_t t0 = time_us_64();
+	n_reads++;
+	n_blocks += LINK_GROUP_SECTORS;
+	if (!transfer(false, base, (uint8_t *)bounce, LINK_GROUP_SECTORS))
+		return false;
+	us_reads += time_us_64() - t0;
+	n_ra_fills++;
+#if SD_SLAVE_CACHE
+	sc_put((uint32_t)(base / LINK_GROUP_SECTORS), (uint8_t *)bounce);
+	goto have;
+have:
+#endif
+	ra_lba = base;
+	ra_n = LINK_GROUP_SECTORS;
+	memcpy(buff, (uint8_t *)bounce + (sector - base) * 512, 512);
+	return true;
+}
+
 DRESULT disk_read(BYTE drv, BYTE *buff, LBA_t sector, UINT count)
 {
 	SPI_OR(disk_read(drv, buff, sector, count));
 	if (drv || !count)
 		return RES_PARERR;
+	if (SD_READAHEAD && count == 1 && !(Stat & STA_NOINIT) && group_read(sector, buff))
+		return RES_OK;
 	if (count == 1) {
 		int i = scache_find(sector);
 #if SCACHE_N
@@ -510,6 +587,12 @@ DRESULT disk_write(BYTE drv, const BYTE *buff, LBA_t sector, UINT count)
 	for (UINT k = 0; k < count; k++)
 		if (scache_find(sector + k) >= 0)
 			scache_put(sector + k, buff + 512 * k);
+	if (ra_n && sector < ra_lba + ra_n && ra_lba < sector + count)
+		ra_n = 0;
+#if SD_SLAVE_CACHE
+	sc_drop((uint32_t)(sector / LINK_GROUP_SECTORS),
+		(uint32_t)((sector + count - 1) / LINK_GROUP_SECTORS - sector / LINK_GROUP_SECTORS + 1));
+#endif
 	uint64_t t0 = time_us_64();
 	n_writes++;
 	w_blocks += count;
@@ -548,6 +631,11 @@ void sd_stats_report(void)
 	       (unsigned long)n_writes, (unsigned long)w_blocks, us_writes / 1000, (unsigned long)n_retries,
 	       (unsigned long)n_errors);
 	printf("sd: sector cache %lu hits, %lu misses\n", (unsigned long)sd_scache_hits, (unsigned long)sd_scache_misses);
+	printf("sd: read-ahead %lu sectors from it, %lu groups read, %lu groups from the slave\n",
+	       (unsigned long)n_ra_hits, (unsigned long)n_ra_fills, (unsigned long)n_slave_hits);
+#if SD_SLAVE_CACHE
+	sc_report();
+#endif
 }
 
 /* "sdbench": reads and writes at the card's end (its last 2 MB: a file system

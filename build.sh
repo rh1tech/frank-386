@@ -9,6 +9,7 @@
 #   --vga            Force VGA output (instead of HDMI)
 #   --usb-hid        Enable USB HID keyboard (disables USB CDC)
 #   --usb-cdc        NX: USB CDC console on the master's port (no USB keyboard)
+#   --slave-cache    NX: SD sectors cached in the slave (slave: frank-386-sdcache)
 #   --debug          Enable debug output
 #   -clean           Clean build directory first
 #   -h, --help       Show this help
@@ -37,6 +38,7 @@ BBPROF="OFF"
 DISKCACHE="OFF"
 AUTOTYPE=""
 NX_USB_CDC="OFF"
+NX_SLAVE_CACHE="OFF"
 CLEAN=0
 
 # Parse arguments
@@ -102,6 +104,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         --usb-hid)
             USB_HID="ON"
+            shift
+            ;;
+        --slave-cache)
+            # NX: SD groups cached in the slave (flash slave/ frank-386-sdcache)
+            NX_SLAVE_CACHE="ON"
             shift
             ;;
         --usb-cdc)
@@ -220,6 +227,7 @@ CMAKE_ARGS+=("-DAUTOTYPE=$AUTOTYPE")
 
 CMAKE_ARGS+=("-DFORCE_HDMI=$HDMI")
 CMAKE_ARGS+=("-DNX_USB_CDC=$NX_USB_CDC")
+CMAKE_ARGS+=("-DNX_SLAVE_CACHE=$NX_SLAVE_CACHE")
 
 CMAKE_ARGS+=("-DFORCE_VGA=$VGA")
 

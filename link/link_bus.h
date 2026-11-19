@@ -63,7 +63,9 @@ typedef struct {
  * "slave refused divider" and lost replies. Control traffic is a
  * rounding error in time (128 bytes is ~4 us even here), so it buys
  * robustness for nothing. */
+#ifndef LINK_CTRL_CLKDIV          /* (frank-react: both chips at 504 MHz, so 4.0 there) */
 #define LINK_CTRL_CLKDIV 2.0f
+#endif
 
 /* Claim two SMs on `pio`, load both programs, configure the pins and
  * grab two DMA channels. Starts at clkdiv 1.0 (maximum rate). */

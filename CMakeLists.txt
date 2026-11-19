@@ -195,6 +195,27 @@ add_library(sdcard
 )
 target_include_directories(sdcard PUBLIC drivers/sdio drivers/sdcard drivers/fatfs src)
 target_compile_definitions(sdcard PRIVATE BOARD_${BOARD} RP2350_BUILD=1 SD_SPI_FALLBACK=1)
+# Single sectors read as their 8-sector group (sd_sdio.c). Reading an 11 MB
+# file twice through the emulated IDE disk: 14.1 / 15.0 s without, 5.5 / 5.5 s
+# with.
+option(NX_READAHEAD "NX: read single sectors as their 8-sector group" ON)
+if(NOT NX_READAHEAD)
+    target_compile_definitions(sdcard PRIVATE SD_READAHEAD=0)
+endif()
+# The slave as a cache of the card's groups (slave/sdcache, link/sc_master.c):
+# frank-react's link session over link_bus, PIO2. Off by default: a group back
+# from the slave cost what one from the card does (~0.9 ms: three control
+# frames, 4 KB over the link and its PSRAM copy against one 8-sector SDIO
+# command), and putting every group there made a cold read 30% slower
+# (7.2 / 5.7 s on the test above).
+option(NX_SLAVE_CACHE "NX: cache SD sectors in the slave's PSRAM" OFF)
+if(NX_SLAVE_CACHE)
+    target_sources(sdcard PRIVATE link/link_bus.c link/link_session.c link/link_proto.c link/sc_master.c)
+    target_include_directories(sdcard PUBLIC link)
+    target_compile_definitions(sdcard PUBLIC SD_SLAVE_CACHE=1 LINK_CTRL_CLKDIV=4.0f)
+    pico_generate_pio_header(sdcard ${CMAKE_CURRENT_LIST_DIR}/link/link_bus.pio)
+    target_link_libraries(sdcard hardware_gpio)
+endif()
 set_source_files_properties(drivers/sdcard/sdcard.c PROPERTIES COMPILE_DEFINITIONS
     "SDCARD_PIO=1;disk_initialize=spi_disk_initialize;disk_status=spi_disk_status;disk_read=spi_disk_read;disk_write=spi_disk_write;disk_ioctl=spi_disk_ioctl;get_fattime=spi_get_fattime")
 target_link_libraries(sdcard pico_stdlib hardware_pio hardware_dma hardware_clocks)

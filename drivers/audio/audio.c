@@ -41,6 +41,9 @@
 static uint8_t volume = 0; // 0 - MAX vol, 16 - silece (for i2s, for pwm - 12)
 
 #if HAS_AUDIO_I2S
+#ifndef I2S_PIO
+#define I2S_PIO pio2    /* RP2350 only */
+#endif
 /**
  * return the default i2s context used to store information about the setup
  */
@@ -50,7 +53,7 @@ i2s_config_t i2s_get_default_config(void) {
             .channel_count = 2,
     		.data_pin = I2S_DATA_PIN,
 	    	.clock_pin_base = I2S_CLOCK_PIN_BASE,
-            .pio = pio2, // RP2350 only
+            .pio = I2S_PIO,
             .sm = 0,
             .dma_channel = 0,
             .dma_buf = NULL,
