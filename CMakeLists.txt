@@ -14,8 +14,8 @@ endif()
 # ====================================================================================
 cmake_minimum_required(VERSION 3.13)
 
-# Board configuration variant (M1, M2, PC, Z2 or C2)
-set(BOARD "M2" CACHE STRING "Board variant: M1, M2, PC, Z2 or C2")
+# Board configuration variant (M1, M2, PC, Z2, C2 or NX)
+set(BOARD "M2" CACHE STRING "Board variant: M1, M2, PC, Z2, C2 or NX")
 # Alias for backwards compatibility
 if(DEFINED BOARD_VARIANT AND NOT DEFINED BOARD)
     set(BOARD ${BOARD_VARIANT})
@@ -40,6 +40,16 @@ elseif(BOARD STREQUAL "C2")
     # HDMI is the default video output; there is no analog VGA DAC to
     # auto-detect, so the pin probe is skipped either way. -DFORCE_VGA=ON
     # drives VGA timing out of GPIO12..19 instead, for bench debug.
+    if(NOT FORCE_VGA)
+        set(FORCE_HDMI ON CACHE BOOL "Force HDMI" FORCE)
+    endif()
+elseif(BOARD STREQUAL "NX")
+    # FRANK Next master: RP2350B like C2's, with the console on GPIO46/45
+    # (GPIO0/1 are the SDIO card's CMD and CLK). USB HID is the only input
+    # and HDMI the only output, as on C2.
+    set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards CACHE PATH "" FORCE)
+    set(PICO_BOARD "frank_next_master" CACHE STRING "Pico board type" FORCE)
+    set(USB_HID_ENABLED ON CACHE BOOL "USB HID host" FORCE)
     if(NOT FORCE_VGA)
         set(FORCE_HDMI ON CACHE BOOL "Force HDMI" FORCE)
     endif()
@@ -95,6 +105,8 @@ elseif(BOARD STREQUAL "Z2")
     SET(BUILD_NAME "z0p2-${BUILD_NAME}")
 elseif(BOARD STREQUAL "C2")
     SET(BUILD_NAME "c2p2-${BUILD_NAME}")
+elseif(BOARD STREQUAL "NX")
+    SET(BUILD_NAME "nxp2-${BUILD_NAME}")
 else()  # M2
     SET(BUILD_NAME "m2p2-${BUILD_NAME}")
 endif()
@@ -160,6 +172,26 @@ target_link_libraries(fatfs pico_stdlib)
 #=============================================================================
 # SD Card Driver
 #=============================================================================
+if(BOARD STREQUAL "NX")
+# FRANK Next: the card in 4-bit SDIO (rabbitholecomputing's SDIO_RP2350, MIT,
+# with frank-react's FatFs diskio). Same target name, so nothing else changes.
+# A card left in SPI mode (frank-test checks cards in SPI mode; only a power
+# cycle undoes it) falls back to drivers/sdcard's PIO SPI on the same pins,
+# its FatFs entry points renamed spi_disk_* (sd_sdio.c).
+add_library(sdcard
+    drivers/sdio/sdio_rp2350.cpp
+    drivers/sdio/sd_sdio.c
+    drivers/sdcard/sdcard.c
+    drivers/sdcard/pio_spi.c
+)
+target_include_directories(sdcard PUBLIC drivers/sdio drivers/sdcard drivers/fatfs src)
+target_compile_definitions(sdcard PRIVATE BOARD_${BOARD} RP2350_BUILD=1 SD_SPI_FALLBACK=1)
+set_source_files_properties(drivers/sdcard/sdcard.c PROPERTIES COMPILE_DEFINITIONS
+    "SDCARD_PIO=1;disk_initialize=spi_disk_initialize;disk_status=spi_disk_status;disk_read=spi_disk_read;disk_write=spi_disk_write;disk_ioctl=spi_disk_ioctl;get_fattime=spi_get_fattime")
+target_link_libraries(sdcard pico_stdlib hardware_pio hardware_dma hardware_clocks)
+pico_generate_pio_header(sdcard ${CMAKE_CURRENT_LIST_DIR}/drivers/sdio/sdio_rp2350.pio)
+pico_generate_pio_header(sdcard ${CMAKE_CURRENT_LIST_DIR}/drivers/sdcard/spi.pio)
+else()
 add_library(sdcard
     drivers/sdcard/sdcard.c
     drivers/sdcard/pio_spi.c
@@ -172,6 +204,7 @@ target_compile_definitions(sdcard PRIVATE
 )
 target_link_libraries(sdcard pico_stdlib hardware_spi hardware_pio hardware_dma)
 pico_generate_pio_header(sdcard ${CMAKE_CURRENT_LIST_DIR}/drivers/sdcard/spi.pio)
+endif()
 
 #=============================================================================
 # Unified PS/2 Driver (keyboard + mouse on shared PIO)
@@ -236,6 +269,7 @@ set_source_files_properties(drivers/hdmi/hdmi.c PROPERTIES COMPILE_OPTIONS "-fno
 #=============================================================================
 add_library(audio_driver
     drivers/audio/audio.c
+    $<$<STREQUAL:${BOARD},NX>:${CMAKE_CURRENT_LIST_DIR}/drivers/audio/tlv320.c>
 )
 target_include_directories(audio_driver PUBLIC drivers/audio src)
 target_compile_definitions(audio_driver PRIVATE
@@ -243,7 +277,7 @@ target_compile_definitions(audio_driver PRIVATE
     SOUND_FREQUENCY=44100
 )
 pico_generate_pio_header(audio_driver ${CMAKE_CURRENT_LIST_DIR}/drivers/audio/audio_i2s.pio)
-target_link_libraries(audio_driver pico_stdlib hardware_dma hardware_pio hardware_clocks hardware_sync hardware_irq hardware_pwm video_driver)
+target_link_libraries(audio_driver pico_stdlib hardware_dma hardware_pio hardware_clocks hardware_sync hardware_irq hardware_pwm hardware_i2c video_driver)
 
 #=============================================================================
 # USB HID Keyboard Driver (optional)
@@ -444,8 +478,8 @@ option(PC_SAMPLE "Sample core-0 PC to find interpreter hot spots" OFF)
 # Basic-block discovery and reuse profiling. Stage 1 of the JIT.
 # SD block cache in the slave RP2350's PSRAM (C2 only). See src/diskcache.h.
 # Inline the instruction-fetch fast path. Worth +5.6% but costs ~12 KB of
-# RAM, so it is on only for the board it was measured and boot-tested on.
-if(BOARD STREQUAL "C2")
+# RAM, so it is on only for the boards it was measured and boot-tested on.
+if(BOARD STREQUAL "C2" OR BOARD STREQUAL "NX")
     option(FAST_FETCH "Inline the instruction-fetch fast path" ON)
 else()
     option(FAST_FETCH "Inline the instruction-fetch fast path" OFF)
@@ -527,6 +561,10 @@ if(USB_HID_ENABLED)
         # and bring-up on a board whose slave cannot be reset by the
         # master is not something to attempt blind.
         message(STATUS "USB HID enabled: console on UART0 (J2, GPIO0/1)")
+        pico_enable_stdio_uart(${BUILD_NAME} 1)
+    elseif(BOARD STREQUAL "NX")
+        # FRANK Next: J2 (GPIO46 TX, GPIO45 RX, 115200), as C2's J2.
+        message(STATUS "USB HID enabled: console on UART0 (J2, GPIO46/45)")
         pico_enable_stdio_uart(${BUILD_NAME} 1)
     elseif(BOARD STREQUAL "Z2")
         # Z2's GPIO0/1 carry the PS/2 mouse, which board_config.h drops

@@ -34,6 +34,9 @@
 #endif
 #include <hardware/clocks.h>
 #include <hardware/gpio.h>
+#if I2S_CODEC_TLV320
+#include "tlv320.h"
+#endif
 
 static uint8_t volume = 0; // 0 - MAX vol, 16 - silece (for i2s, for pwm - 12)
 
@@ -245,6 +248,10 @@ void audio_init(void) {
         i2s_volume(&i2s_config, 0);
         i2s_init(&i2s_config);
         sleep_ms(100);
+#if I2S_CODEC_TLV320
+        /* the codec's PLL locks to BCLK: configured once the clocks run */
+        tlv320_init(CODEC_I2C_SDA_PIN, CODEC_I2C_SCL_PIN);
+#endif
         return;
     }
 #endif

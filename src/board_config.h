@@ -44,7 +44,7 @@
 
 // Default to M1 if no config specified
 #if !defined(BOARD_M1) && !defined(BOARD_M2) && !defined(BOARD_PC) && \
-    !defined(BOARD_Z2) && !defined(BOARD_C2)
+    !defined(BOARD_Z2) && !defined(BOARD_C2) && !defined(BOARD_NX)
 #define BOARD_M1
 #endif
 
@@ -58,7 +58,7 @@
  * adding a future PS/2-less board does not mean revisiting every call
  * site again.
  */
-#ifndef BOARD_C2
+#if !defined(BOARD_C2) && !defined(BOARD_NX)
 #define BOARD_HAS_PS2 1
 #endif
 /*
@@ -493,6 +493,61 @@ static inline uint get_psram_pin(void) {
 #endif // BOARD_C2
 
 //=============================================================================
+// FRANK Next Layout Configuration (dual RP2350)
+//=============================================================================
+/*
+ * NX is the master half (U3, RP2350B) of FRANK Next rev 1.00. Pins from
+ * frank-test's FRANK Next descriptor (core/board_table.c) and frank-react's
+ * boards/frank_next_rp2350b.h. HDMI and the inter-processor link (GPIO20..42)
+ * are the Core 2's; the rest moved:
+ *
+ *   - microSD in 4-bit SDIO: CMD 0, CLK 1, DAT0-3 4-7 (drivers/sdio, PIO0).
+ *     CLK on GPIO1 is not an SPI0 SCK pin, so the SPI driver cannot be used.
+ *   - console UART0 on J2: TX 46, RX 45 (boards/frank_next_master.h).
+ *   - TLV320DAC3100 codec: I2S BCLK 9, WCLK 10, DIN 11 (the TDA1387's order
+ *     reversed: data last), MCLK 8 not driven; I2C1 on SDA 2 / SCL 3.
+ *   - GPIO43 is the slave's RUN (on Core 2 it reaches only a pull-up).
+ *   - No PS/2, no NES pad, no VGA DAC: USB HID through the hub on the
+ *     master's USB port is the input, HDMI the output.
+ */
+#ifdef BOARD_NX
+
+#define HDMI_PIN_CLKN 12
+#define HDMI_PIN_CLKP 13
+#define HDMI_PIN_D0N  14
+#define HDMI_PIN_D0P  15
+#define HDMI_PIN_D1N  16
+#define HDMI_PIN_D1P  17
+#define HDMI_PIN_D2N  18
+#define HDMI_PIN_D2P  19
+
+#define HDMI_BASE_PIN HDMI_PIN_CLKN
+
+#define SDIO_PIN_CMD  0
+#define SDIO_PIN_CLK  1
+#define SDIO_PIN_D0   4   /* DAT0..DAT3 = GPIO4..7 */
+
+/* the same card in SPI mode (sd_sdio.c's fallback: drivers/sdcard, PIO SPI) */
+#define SDCARD_PIN_SPI0_SCK   1   /* CLK  */
+#define SDCARD_PIN_SPI0_MOSI  0   /* CMD  */
+#define SDCARD_PIN_SPI0_MISO  4   /* DAT0 */
+#define SDCARD_PIN_SPI0_CS    7   /* DAT3 */
+
+// TLV320DAC3100: DIN = GPIO11, BCLK = GPIO9, WCLK = GPIO10 (= BCLK + 1)
+#define I2S_DATA_PIN       11
+#define I2S_CLOCK_PIN_BASE 9
+#define I2S_CODEC_TLV320   1
+#define CODEC_I2C_SDA_PIN  2
+#define CODEC_I2C_SCL_PIN  3
+
+/* see BOARD_C2: every VGA use is behind SELECT_VGA, which FORCE_HDMI keeps false */
+#define VGA_BASE_PIN HDMI_BASE_PIN
+
+#define M_SLAVE_RUN_PIN      43
+
+#endif // BOARD_NX
+
+//=============================================================================
 // Common PIO Assignments
 //=============================================================================
 
@@ -579,6 +634,8 @@ static inline uint get_psram_pin(void) {
 #define CONFIG_PLATFORM_NAME "Z2"
 #elif defined(BOARD_C2)
 #define CONFIG_PLATFORM_NAME "C2"
+#elif defined(BOARD_NX)
+#define CONFIG_PLATFORM_NAME "NX"
 #else
 #error "Unknown BOARD_* configuration"
 #endif
@@ -622,7 +679,7 @@ static inline uint get_psram_pin(void) {
  * which are exactly the hardware SPI0 pins (RX/CSn/SCK/TX), so the
  * non-PIO path in sdcard.c drives it directly.
  */
-#if !defined(BOARD_C2) && !defined(BOARD_Z2)
+#if !defined(BOARD_C2) && !defined(BOARD_Z2) && !defined(BOARD_NX)
 #define SDCARD_PIO 1
 #endif
 

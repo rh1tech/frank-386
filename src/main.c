@@ -1050,10 +1050,23 @@ static bool init_hardware(void) {
     // Mount SD before video/audio so persistent output overrides can be read
     // before either backend claims its pins.
     DBG_PRINT("Initializing SD card...\n");
+#ifdef SDIO_PIN_CMD
+    DBG_PRINT("  SDIO 4-bit: CMD GPIO%d, CLK GPIO%d, DAT0-3 GPIO%d-%d\n",
+              SDIO_PIN_CMD, SDIO_PIN_CLK, SDIO_PIN_D0, SDIO_PIN_D0 + 3);
+#else
     DBG_PRINT("  SCK GPIO%d, MOSI GPIO%d, MISO GPIO%d, CS GPIO%d%s\n",
               SDCARD_PIN_SPI0_SCK, SDCARD_PIN_SPI0_MOSI, SDCARD_PIN_SPI0_MISO,
               SDCARD_PIN_SPI0_CS, board_is_rp2350pc() ? " (Olimex RP2350pc)" : "");
+#endif
     FRESULT res = f_mount(&fatfs, "", 1);
+#ifdef SDIO_PIN_CMD
+    /* frank-react's platform_mount_sd: a card can miss its first SDIO
+     * bring-up after a reset; it answers within a few retries. */
+    for (int attempt = 0; attempt < 6 && res != FR_OK; attempt++) {
+        sleep_ms(50 << attempt);
+        res = f_mount(&fatfs, "", 1);
+    }
+#endif
     if (res == FR_OK) {
         static FIL fp;  // static: shallow boot stack, see load_rom()
         if (f_open(&fp, VIDEO_MARKER_VGA, FA_READ) == FR_OK) {
@@ -1505,6 +1518,8 @@ static void show_welcome_screen(void) {
     osd_print_center(wy + 10, "Platform: RP2350-PiZero", OSD_ATTR(OSD_LIGHTGREEN, OSD_BLUE));
 #elif defined(BOARD_C2)
     osd_print_center(wy + 10, "Platform: FRANK Core 2", OSD_ATTR(OSD_LIGHTGREEN, OSD_BLUE));
+#elif defined(BOARD_NX)
+    osd_print_center(wy + 10, "Platform: FRANK Next", OSD_ATTR(OSD_LIGHTGREEN, OSD_BLUE));
 #else
     osd_print_center(wy + 10, "Platform: Unknown", OSD_ATTR(OSD_LIGHTGREEN, OSD_BLUE));
 #endif
@@ -1603,6 +1618,8 @@ int main(void) {
     DBG_PRINT("  Board: Z2 (Waveshare RP2350-PiZero)\n");
 #elif defined(BOARD_C2)
     DBG_PRINT("  Board: C2 (FRANK Core 2 master)\n");
+#elif defined(BOARD_NX)
+    DBG_PRINT("  Board: NX (FRANK Next master)\n");
 #else
     DBG_PRINT("  Board: Unknown\n");
 #endif

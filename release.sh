@@ -3,7 +3,7 @@
 #
 # release.sh - Build all release variants of frank-386
 #
-# Creates one UF2 per board (M1, M2, PC, Z2, C2). Audio output (I2S or
+# Creates one UF2 per board (M1, M2, PC, Z2, C2, NX). Audio output (I2S or
 # PWM) and VGA/HDMI are chosen at runtime (autodetect, or the settings
 # menu), so there are no per-audio variants any more.
 #
@@ -98,7 +98,7 @@ RELEASE_DIR="$SCRIPT_DIR/release"
 mkdir -p "$RELEASE_DIR"
 
 # Configuration
-BOARDS=("M1" "M2" "PC" "Z2" "C2")
+BOARDS=("M1" "M2" "PC" "Z2" "C2" "NX")
 CPU_SPEED="378"    # Stable overclock for releases
 PSRAM_SPEED="133"  # Stable PSRAM speed for releases
 

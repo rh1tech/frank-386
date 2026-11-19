@@ -89,7 +89,7 @@ fi
 if [ "${1:-}" = "--swd" ]; then
     TARGET="${2:-}"
     case "$TARGET" in
-        master) DEFAULT_GLOB="./build/c2p2-386*.elf" ;;
+        master) DEFAULT_GLOB="./build/c2p2-386*.elf ./build/nxp2-386*.elf" ;;
         slave)  DEFAULT_GLOB="./slave/build/*.elf" ;;
         *) echo "usage: $0 --swd master|slave [firmware.elf]" >&2; exit 1 ;;
     esac
@@ -101,7 +101,7 @@ if [ "${1:-}" = "--swd" ]; then
     if [ -z "$FIRMWARE" ] || [ ! -f "$FIRMWARE" ]; then
         echo "ERROR: no $TARGET firmware found (looked for $DEFAULT_GLOB)." >&2
         if [ "$TARGET" = "master" ]; then
-            echo "       Build it with: ./build.sh -C2" >&2
+            echo "       Build it with: ./build.sh -C2 (or -NX)" >&2
         else
             echo "       The murm386 slave firmware does not exist yet (plan phase 1+)." >&2
         fi
