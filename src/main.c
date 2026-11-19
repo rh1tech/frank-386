@@ -1395,14 +1395,82 @@ void __attribute__((noreturn)) platform_reboot(bool bootsel) {
     while (1) tight_loop_contents();
 }
 
+/* "~C put PATH SIZE~", then SIZE raw bytes: a file to the SD card, made
+ * with its directories (frank-ecat's console_put; tools/upload.py). The
+ * console may be a UART with no flow control and a 32-byte FIFO, so the
+ * sender waits for a "+" after every 512 bytes, while they are written. */
+static void console_put(const char *path, unsigned size) {
+    char dir[200];
+    strncpy(dir, path, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = 0;
+    for (char *p = dir + 1; *p; p++)
+        if (*p == '/') { *p = 0; f_mkdir(dir); *p = '/'; }
+    static FIL f;
+    if (f_open(&f, path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+        printf("PUT FAIL open %s\n", path);
+        return;
+    }
+    printf("PUT READY %u\n", size);
+    static uint8_t buf[512];
+    unsigned got = 0, n = 0;
+    uint32_t sum = 0;
+    bool ok = true;
+    while (got < size) {
+        int c = getchar_timeout_us(3000000);
+        if (c < 0) { ok = false; break; }
+        buf[n++] = (uint8_t)c;
+        sum = sum * 31 + (uint8_t)c;
+        got++;
+        if (n == sizeof(buf) || got == size) {
+            UINT w;
+            if (f_write(&f, buf, n, &w) != FR_OK || w != n) { ok = false; break; }
+            n = 0;
+            putchar('+');
+            stdio_flush();
+        }
+    }
+    f_close(&f);
+    printf(ok ? "\nPUT OK %u %08lx\n" : "\nPUT FAIL at %u %08lx\n", got, (unsigned long)sum);
+}
+
+/* "~C type TEXT~": TEXT typed into the guest (autotype's key map) */
+static void console_cmd(char *line) {
+    char path[200];
+    unsigned size;
+    if (sscanf(line, "put %199s %u", path, &size) == 2)
+        console_put(path, size);
+    else if (!strncmp(line, "type ", 5))
+        autotype_text(line + 5);
+    else
+        printf("? %s\n", line);
+}
+
 /* Console commands for the bench (bytes from stdio: the UART or USB CDC):
  * "~BOOT~" reboots into BOOTSEL (then picotool load -x), "~RST~" reboots,
- * "~STAT~" prints the HDMI output's counters. */
+ * "~STAT~" prints the HDMI output's counters, "~C ...~" console_cmd. */
 static void console_poll(void) {
     static const char *const cmds[] = {"~BOOT~", "~RST~", "~STAT~"};
     static unsigned pos[3];
+    static char cline[256];
+    static int cpos = -1;                /* in a "~C ...~": its length so far */
+    static int cprev;
     int ch;
     while ((ch = getchar_timeout_us(0)) >= 0) {
+        if (cpos >= 0) {
+            if (ch == '~') {
+                cline[cpos] = 0;
+                cpos = -1;
+                console_cmd(cline);
+            } else if (cpos < (int)sizeof(cline) - 1)
+                cline[cpos++] = (char)ch;
+            continue;
+        }
+        if (cprev == '~' && ch == 'C') {
+            cprev = 0;
+            if ((ch = getchar_timeout_us(100000)) == ' ') { cpos = 0; continue; }
+            if (ch < 0) continue;
+        }
+        cprev = ch;
         for (int c = 0; c < 3; c++) {
             const char *m = cmds[c];
             pos[c] = (ch == m[pos[c]]) ? pos[c] + 1 : (ch == m[0]);

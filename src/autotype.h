@@ -24,15 +24,11 @@
 #ifndef AUTOTYPE_H
 #define AUTOTYPE_H
 
-#ifdef AUTOTYPE_STR
-
 /* Call once per main-loop iteration; cheap and self-limiting. */
 void autotype_tick(void);
 
-#else
-
-static inline void autotype_tick(void) {}
-
-#endif
+/* Queue text to type into the guest (the console's "~C type TEXT~"), in the
+ * same key map; '~' is a 3-second pause, ':' is typed with Shift. */
+void autotype_text(const char *text);
 
 #endif /* AUTOTYPE_H */

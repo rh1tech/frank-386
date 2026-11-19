@@ -298,8 +298,10 @@ static bool card_init(void)
 	if (rp2350_sdio_command(CMD2, 0, cid, 16, SDIO_FLAG_NO_CRC | SDIO_FLAG_NO_CMD_TAG) != SDIO_OK ||
 	    rp2350_sdio_command_u32(CMD3, 0, &rca, 0) != SDIO_OK ||
 	    rp2350_sdio_command(CMD9, rca, csd, 16, SDIO_FLAG_NO_CRC | SDIO_FLAG_NO_CMD_TAG) != SDIO_OK ||
-	    rp2350_sdio_command_u32(CMD7, rca, &reply, 0) != SDIO_OK)
+	    rp2350_sdio_command_u32(CMD7, rca, &reply, 0) != SDIO_OK) {
+		printf("sdio: the card stopped answering after ACMD41 (CMD2/3/9/7)\n");
 		return false;
+	}
 	if ((csd[0] >> 6) == 1) {
 		uint32_t csize = csd[9] + ((uint32_t)csd[8] << 8) + ((uint32_t)(csd[7] & 63) << 16) + 1;
 		sectors = csize << 10;
@@ -311,12 +313,16 @@ static bool card_init(void)
 	/* the 4-bit bus; 512-byte blocks (an SDSC card's are not fixed) */
 	if (rp2350_sdio_command_u32(CMD55, rca, &reply, 0) != SDIO_OK ||
 	    rp2350_sdio_command_u32(ACMD6, 2, &reply, 0) != SDIO_OK ||
-	    rp2350_sdio_command_u32(CMD16, 512, &reply, 0) != SDIO_OK)
+	    rp2350_sdio_command_u32(CMD16, 512, &reply, 0) != SDIO_OK) {
+		printf("sdio: no 4-bit bus (ACMD6/CMD16)\n");
 		return false;
+	}
 	/* the fastest mode that reads sector 0 the same as the slow one did */
 	uint32_t *first = bounce + HALF_SECTORS * 128;   /* (the second half: read_blocks fills the first) */
-	if (!read_blocks(0, (uint8_t *)first, 1))
+	if (!read_blocks(0, (uint8_t *)first, 1)) {
+		printf("sdio: sector 0 unreadable at the initial clock\n");
 		return false;
+	}
 	uint32_t want = 0;
 	for (int i = 0; i < 128; i++)
 		want = want * 31 + first[i];
@@ -338,6 +344,7 @@ static bool card_init(void)
 		}
 		rp2350_sdio_init(rp2350_sdio_get_timing(SDIO_INITIALIZE));
 	}
+	printf("sdio: no clock reads sector 0 as the initial one did\n");
 	return false;
 }
 
@@ -425,6 +432,7 @@ DSTATUS disk_initialize(BYTE drv)
 			printf("sdio: the card answers in SPI mode only (a power cycle brings SDIO back): SPI\n");
 			return 0;
 		}
+		printf("sdio: no answer in SPI mode either\n");
 	}
 #endif
 	return Stat;

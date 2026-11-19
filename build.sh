@@ -8,6 +8,7 @@
 #   -c, --cpu        CPU speed in MHz: 378 (default), 504
 #   --vga            Force VGA output (instead of HDMI)
 #   --usb-hid        Enable USB HID keyboard (disables USB CDC)
+#   --usb-cdc        NX: USB CDC console on the master's port (no USB keyboard)
 #   --debug          Enable debug output
 #   -clean           Clean build directory first
 #   -h, --help       Show this help
@@ -35,6 +36,7 @@ PCSAMPLE="OFF"
 BBPROF="OFF"
 DISKCACHE="OFF"
 AUTOTYPE=""
+NX_USB_CDC="OFF"
 CLEAN=0
 
 # Parse arguments
@@ -100,6 +102,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         --usb-hid)
             USB_HID="ON"
+            shift
+            ;;
+        --usb-cdc)
+            # NX: the master's USB port as the console (bench builds)
+            NX_USB_CDC="ON"
             shift
             ;;
         --hdmi)
@@ -179,6 +186,7 @@ fi
 if [[ "$BOARD" == "C2" || "$BOARD" == "NX" ]]; then
     AUDIO="I2S"
     USB_HID="ON"
+    [[ "$NX_USB_CDC" == "ON" ]] && USB_HID="OFF"
     [[ "$VGA" != "ON" ]] && HDMI="ON"
 fi
 
@@ -211,6 +219,7 @@ CMAKE_ARGS+=("-DDISK_CACHE=$DISKCACHE")
 CMAKE_ARGS+=("-DAUTOTYPE=$AUTOTYPE")
 
 CMAKE_ARGS+=("-DFORCE_HDMI=$HDMI")
+CMAKE_ARGS+=("-DNX_USB_CDC=$NX_USB_CDC")
 
 CMAKE_ARGS+=("-DFORCE_VGA=$VGA")
 
