@@ -3,8 +3,6 @@
  */
 #include "autotype.h"
 
-#ifdef AUTOTYPE_STR
-
 #include <stdint.h>
 #include <stdbool.h>
 #include "pico/stdlib.h"
@@ -24,6 +22,10 @@ extern PC *pc;
 #define K_DOWN  108
 #define K_LEFT  105
 #define K_RIGHT 106
+#define K_SEMICOLON 39
+#define K_SLASH 53
+#define K_LSHIFT 42
+#define SHIFTED 0x100   /* ascii_to_key: the key with Shift held */
 
 static const uint8_t k_digit[10] = { 11, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
 
@@ -51,6 +53,8 @@ static int ascii_to_key(char c) {
     case '!': return K_DOWN;
     case '<': return K_LEFT;
     case '>': return K_RIGHT;
+    case ':': return SHIFTED | K_SEMICOLON;     /* "h:" for the SD drive */
+    case '/': return K_SLASH;
     default:   return -1;   /* skip rather than mistype */
     }
 }
@@ -63,43 +67,70 @@ static int ascii_to_key(char c) {
 #define AT_START_DELAY_US  15000000u   /* let BIOS, DOS and the shell settle */
 #define AT_KEY_PERIOD_US      90000u   /* ~11 keys/sec */
 
-void autotype_tick(void) {
-    static const char script[] = AUTOTYPE_STR;
-    static uint32_t idx;
-    static uint64_t next_us;
-    static bool down_sent;
-    static bool done;
+/* What is still to type: the build's AUTOTYPE_STR once DOS has settled,
+ * then whatever the console's "~C type TEXT~" queues (autotype_text). */
+static char queue[512];
+static uint32_t q_head, q_tail;          /* free-running; index & (size - 1) */
 
-    if (done || !pc || !pc->kbd) return;
+void autotype_text(const char *text) {
+    for (; *text; text++) {
+        if (q_tail - q_head >= sizeof(queue)) return;      /* full: dropped */
+        queue[q_tail++ & (sizeof(queue) - 1)] = *text;
+    }
+}
+
+void autotype_tick(void) {
+    static uint64_t next_us;
+    static int phase;                    /* 0 shift, 1 down, 2 up, 3 unshift */
+    static int key;
+
+    if (!pc || !pc->kbd) return;
 
     const uint64_t now = time_us_64();
-    if (next_us == 0) { next_us = now + AT_START_DELAY_US; return; }
-    if (now < next_us) return;
+#ifdef AUTOTYPE_STR
+    static bool seeded;
+    if (!seeded) {
+        if (next_us == 0) { next_us = now + AT_START_DELAY_US; return; }
+        if (now < next_us) return;
+        autotype_text(AUTOTYPE_STR);
+        seeded = true;
+    }
+#endif
+    if (now < next_us || q_head == q_tail) return;
 
-    if (idx >= sizeof(script) - 1) { done = true; return; }
-
+    const char c = queue[q_head & (sizeof(queue) - 1)];
     /* '~' is a pause, not a keystroke. Loading a game takes seconds and
      * the keys that follow it would otherwise all be typed into a
      * program that is not listening yet. */
-    if (script[idx] == '~') {
-        idx++;
+    if (phase == 0 && c == '~') {
+        q_head++;
         next_us = now + 3000000u;
         return;
     }
-
-    const int key = ascii_to_key(script[idx]);
-    if (key < 0) { idx++; return; }
-
-    if (!down_sent) {
-        ps2_put_keycode(pc->kbd, 1, key);
-        down_sent = true;
+    if (phase == 0) {
+        key = ascii_to_key(c);
+        if (key < 0) { q_head++; return; }
+        phase = 1;
+        if (key & SHIFTED) {
+            ps2_put_keycode(pc->kbd, 1, K_LSHIFT);
+            next_us = now + 20000u;
+            return;
+        }
+    }
+    if (phase == 1) {
+        ps2_put_keycode(pc->kbd, 1, key & 0xff);
+        phase = 2;
         next_us = now + 20000u;          /* hold briefly */
+    } else if (phase == 2) {
+        ps2_put_keycode(pc->kbd, 0, key & 0xff);
+        phase = (key & SHIFTED) ? 3 : 0;
+        if (!phase) { q_head++; next_us = now + AT_KEY_PERIOD_US; }
+        else next_us = now + 20000u;
     } else {
-        ps2_put_keycode(pc->kbd, 0, key);
-        down_sent = false;
-        idx++;
+        ps2_put_keycode(pc->kbd, 0, K_LSHIFT);
+        phase = 0;
+        q_head++;
         next_us = now + AT_KEY_PERIOD_US;
     }
 }
 
-#endif /* AUTOTYPE_STR */

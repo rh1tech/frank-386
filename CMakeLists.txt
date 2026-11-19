@@ -49,7 +49,16 @@ elseif(BOARD STREQUAL "NX")
     # and HDMI the only output, as on C2.
     set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards CACHE PATH "" FORCE)
     set(PICO_BOARD "frank_next_master" CACHE STRING "Pico board type" FORCE)
-    set(USB_HID_ENABLED ON CACHE BOOL "USB HID host" FORCE)
+    # NX_USB_CDC: a bench build, the master's USB port the CDC console (and
+    # ~BOOT~ for picotool) instead of the keyboard host. J2's RX does not
+    # reach the RP on the bench board (GPIO45 stays high), so the UART
+    # console is output only there.
+    option(NX_USB_CDC "NX: USB CDC console instead of the USB HID host" OFF)
+    if(NX_USB_CDC)
+        set(USB_HID_ENABLED OFF CACHE BOOL "USB HID host" FORCE)
+    else()
+        set(USB_HID_ENABLED ON CACHE BOOL "USB HID host" FORCE)
+    endif()
     if(NOT FORCE_VGA)
         set(FORCE_HDMI ON CACHE BOOL "Force HDMI" FORCE)
     endif()
@@ -587,7 +596,11 @@ if(USB_HID_ENABLED)
 else()
     # USB Serial console (when USB HID is disabled)
     pico_enable_stdio_usb(${BUILD_NAME} 1)
-    pico_enable_stdio_uart(${BUILD_NAME} 0)
+    if(BOARD STREQUAL "NX")
+        pico_enable_stdio_uart(${BUILD_NAME} 1)     # J2 as well (output)
+    else()
+        pico_enable_stdio_uart(${BUILD_NAME} 0)
+    endif()
 endif()
 
 #=============================================================================
