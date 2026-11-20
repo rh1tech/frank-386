@@ -570,6 +570,12 @@ if(CPU_EXEC1_SRAM)
 else()
     target_compile_definitions(${BUILD_NAME} PRIVATE CPU_EXEC1_SRAM=0 FX_SRAM=1)
 endif()
+# The real-mode JIT (src/jit16.inc): blocks of 16-bit code as calls to
+# per-instruction helpers, from a code cache in SRAM. Needs cpu_exec1 in SRAM.
+option(CPU_JIT16 "real-mode JIT (src/jit16.inc)" OFF)
+if(CPU_JIT16 AND CPU_EXEC1_SRAM)
+    target_compile_definitions(${BUILD_NAME} PRIVATE JIT16=1)
+endif()
 # The i386 core's fast loop (fastloop.inc) and its Thumb-2 kernel
 # (fastloop_m33.S), from frank-react. -DFX_KERNEL=OFF: the C fast loop alone.
 option(FX_KERNEL "the fast loop's Thumb-2 kernel" ON)

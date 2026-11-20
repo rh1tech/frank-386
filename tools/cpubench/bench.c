@@ -12,6 +12,7 @@
  * Two cores (the reference, frozen from git, and the working one) give two
  * binaries; run.sh compares their fuzz output line by line. */
 #include "i386.h"
+#include "jit16.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,6 +186,7 @@ static void imm(int size) { if (size == 1) b(rnd()); else if (size == 2) d16(rnd
 static int kmode;        /* fuzzk: what fastloop_m33.S takes (no prefixes, strings, misc) */
 static int rm16;         /* FZMODE 3: real mode, 16-bit code (66h/67h switch to 32 bits) */
 static char jsz[64];     /* each branch field's size: 1, 2 or 4 bytes */
+static int jmode;        /* FZJIT (with FZMODE 3): only what the JIT takes */
 static uint8_t *jfix[64];
 static char jabs[64];        /* an absolute target (CODE_LIN based), not rel */
 static int jfix_insn[64];   /* the instruction each belongs to */
@@ -196,6 +198,12 @@ static void gen_insn(void)
 	bool o16 = rn(6) == 0, a16 = rn(16) == 0;
 	int seg = rn(10);
 	int k = rn(100);
+	if (rm16 && jmode) {    /* FZJIT: what jit16.inc compiles (no 66h/67h, 0F, strings, BCD) */
+		o16 = a16 = false;
+		static const uint8_t ks[] = { 0, 5, 10, 15, 21, 22, 24, 26, 30, 34, 36, 38, 40, 42, 44, 46, 47, 48, 49,
+					      50, 52, 54, 56, 60, 63, 74, 76, 78, 79, 94, 95 };
+		k = ks[rn(sizeof ks)];
+	}
 	if (kmode) {
 		o16 = a16 = false;
 		seg = 9;
@@ -366,6 +374,31 @@ static void fuzz_setup(void)
 		w32(PD_ADDR + i * 4, (i == (CODE_LIN >> 22) ? PT_ADDR + 4096 : PT_ADDR) | 7);
 }
 
+/* ---- bench16: a 16-bit real-mode image at 2000:0000, to its HLT --------- */
+
+static int bench16(const char *name, const uint8_t *img, unsigned size)
+{
+	memset(mem, 0, 0x100000);
+	memcpy(mem + 0x20000, img, size);
+	jit_note_write(0x20000, size);
+	CPUI386 *cpu = new_cpu(0);
+	cpui386_reset(cpu);
+	cpui386_flush_tlb(cpu);
+	cpu->seg[1].sel = 0x2000;
+	cpu->seg[1].base = 0x20000;
+	cpu->next_ip = 0;
+	uint64_t t0 = now_ns();
+	run(cpu, ~0ull);
+	uint64_t t = now_ns() - t0;
+	long n = cpui386_get_cycle(cpu);
+	uint32_t h = fnv(2166136261u, cpu->gprx, 32);
+	h = fnv(h, mem + 0x30000, 0x10000);
+	printf("%-10s %10ld insns %10lu us  %6.1f ns/insn  state=%08x%s\n", name, n, (unsigned long)(t / 1000),
+	       n ? (double)t / n : 0.0, (unsigned)h, g_exc >= 0 ? "  FAULT" : "");
+	cpui386_delete(cpu);
+	return g_exc >= 0;
+}
+
 static int fzmode;
 static int fuzz(uint64_t seed, unsigned start, unsigned count, int verbose)
 {
@@ -381,6 +414,11 @@ static int fuzz(uint64_t seed, unsigned start, unsigned count, int verbose)
 		cpui386_flush_tlb(cpu);
 	}
 	rm16 = fzmode == 3;
+#ifdef FZJIT_FIXED
+	jmode = FZJIT_FIXED;
+#else
+	jmode = getenv("FZJIT") ? atoi(getenv("FZJIT")) : 0;
+#endif
 	if (rm16) {             /* real mode: CS 2000h, data segments in 30000h..4FFFFh */
 		cpui386_reset(cpu);
 		cpui386_flush_tlb(cpu);
@@ -437,6 +475,8 @@ static int fuzz(uint64_t seed, unsigned start, unsigned count, int verbose)
 		else
 			for (uint32_t i = 0; i < POOL_PAGES * 4096; i += 4)
 				w32(POOL_ADDR + i, rn(4) ? rnd() ^ (rnd() << 16) : rval());
+		/* (the new code was written behind the CPU's back, as a DMA would) */
+		jit_note_write(code_phys, 8192);
 		cpui386_ctx_restore(cpu, ctx0);
 		/* (the page tables never change: a TLB kept warm across cases lets
 		 * the fast paths, which need its tags, run most accesses) */
@@ -650,6 +690,16 @@ int main(int argc, char **argv)
 		}
 		return bad;
 	}
+	if (argc >= 3 && !strcmp(argv[1], "bench16")) {
+		int bad = 0;
+		for (int i = 2; i < argc; i++) {
+			unsigned size;
+			uint8_t *img = read_file(argv[i], &size);
+			bad |= bench16(argv[i], img, size);
+			free(img);
+		}
+		return bad;
+	}
 	if (argc >= 4 && !strcmp(argv[1], "fuzz"))
 		return fuzz(strtoull(argv[2], NULL, 0), 0, strtoul(argv[3], NULL, 0), argc > 4);
 	if (argc >= 4 && !strcmp(argv[1], "fuzzk")) {
@@ -677,13 +727,34 @@ int main(void)
 	kmode = 1;
 #endif
 	mem_slack_clear();
-	return fuzz(ARM_FUZZ, 0, ARM_FUZZ_N, 0);
+	int r = fuzz(ARM_FUZZ, 0, ARM_FUZZ_N, 0);
+#if JIT16
+	{
+		extern uint32_t jit_stat_runs, jit_stat_insns, jit_stat_blocks, jit_stat_flushes, jit_stat_bails;
+		printf("J runs %lu insns %lu blocks %lu flushes %lu bails %lu\n", (unsigned long)jit_stat_runs,
+		       (unsigned long)jit_stat_insns, (unsigned long)jit_stat_blocks, (unsigned long)jit_stat_flushes,
+		       (unsigned long)jit_stat_bails);
+	}
+#endif
+	return r;
 #endif
 	for (int i = 0; arm_bench_names[i]; i++) {
 		unsigned size;
 		const unsigned char *img = arm_image(arm_bench_names[i], &size);
+#ifdef ARM_BENCH16
+		bad |= bench16(arm_bench_names[i], img, size);
+#else
 		bad |= bench(arm_bench_names[i], img, size, 0);
+#endif
 	}
+#if JIT16
+	{
+		extern uint32_t jit_stat_runs, jit_stat_insns, jit_stat_blocks, jit_stat_flushes, jit_stat_bails;
+		printf("J runs %lu insns %lu blocks %lu flushes %lu bails %lu\n", (unsigned long)jit_stat_runs,
+		       (unsigned long)jit_stat_insns, (unsigned long)jit_stat_blocks, (unsigned long)jit_stat_flushes,
+		       (unsigned long)jit_stat_bails);
+	}
+#endif
 	extern void arm_prof_dump(void);
 	arm_prof_dump();
 #ifdef FX_KSTATS

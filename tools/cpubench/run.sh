@@ -22,7 +22,7 @@ FZMODE=${FZMODE:-0}
 export FZMODE
 mkdir -p "$OUT/guest" "$OUT/ref"
 CFLAGS_CORE="${CFLAGS_CORE:--O2 -w}"
-CORE_FILES="i386.c i386.h fpu.c fpu.h fastloop.inc fastloop_m33.S i386ins.def simd.inc remote_mem.h codeprofile.h bbprofile.h cpu_port.h"
+CORE_FILES="i386.c i386.h fpu.c fpu.h fastloop.inc fastloop_m33.S i386ins.def simd.inc remote_mem.h codeprofile.h bbprofile.h cpu_port.h exec1.inc exec1_cold.h jit16.inc jit16.h"
 
 # the reference core, from git
 REFSHA=$(git rev-parse "$REF")
@@ -34,6 +34,17 @@ if [ ! -f "$OUT/ref/.sha" ] || [ "$(cat "$OUT/ref/.sha")" != "$REFSHA" ]; then
 	cp src/cpu_port.h "$OUT/ref/src/cpu_port.h"
 	echo "$REFSHA" > "$OUT/ref/.sha"
 fi
+# (bench.c's jit_note_write: no-ops without JIT16, for a reference older than it)
+[ -s "$OUT/ref/src/jit16.h" ] || cp src/jit16.h "$OUT/ref/src/jit16.h"
+
+guests16() {
+	mkdir -p "$OUT/guest16"
+	for f in tools/cpubench/guest16/*.S; do
+		n=$(basename "$f" .S)
+		i686-elf-as --32 -o "$OUT/guest16/$n.o" "$f"
+		i686-elf-ld -m elf_i386 -T tools/cpubench/guest16/link16.ld --oformat binary -o "$OUT/guest16/$n.bin" "$OUT/guest16/$n.o"
+	done
+}
 
 guests() {
 	for f in tools/cpubench/guest/*.c; do
@@ -89,14 +100,27 @@ case)
 	"$OUT/x-ref" fuzzone "$2" "$3" vv
 	"$OUT/x-cur" fuzzone "$2" "$3" vv
 	;;
-arm|armfuzz)
+bench16)
+	guests16
+	host cur src
+	host ref "$OUT/ref/src"
+	echo "== ref"; "$OUT/x-ref" bench16 "$OUT"/guest16/*.bin
+	echo "== cur"; "$OUT/x-cur" bench16 "$OUT"/guest16/*.bin
+	;;
+arm|armfuzz|arm16)
 	guests
+	GDIR=guest
+	if [ "$1" = arm16 ]; then
+		guests16
+		GDIR=guest16
+		ARM_FLAGS="$ARM_FLAGS -DARM_BENCH16"
+	fi
 	SRC=src
-	[ "$1" = arm ] && [ "$2" = ref ] && SRC="$OUT/ref/src"
+	{ [ "$1" = arm ] || [ "$1" = arm16 ]; } && [ "$2" = ref ] && SRC="$OUT/ref/src"
 	EXTRA=
 	if [ "$1" = armfuzz ]; then
 		SEED=${2:-1}; N=${3:-3000}; MODE=${4:-fuzz}
-		EXTRA="-DARM_FUZZ=$SEED -DARM_FUZZ_N=$N -DFZMODE_FIXED=$FZMODE"
+		EXTRA="-DARM_FUZZ=$SEED -DARM_FUZZ_N=$N -DFZMODE_FIXED=$FZMODE -DFZJIT_FIXED=${FZJIT:-0}"
 		[ "$MODE" = fuzzk ] && EXTRA="$EXTRA -DARM_FUZZ_K"
 		host ref "$OUT/ref/src" $REF_FLAGS
 		"$OUT/x-ref" $MODE "$SEED" "$N" > "$OUT/armfuzz-ref.txt"
@@ -105,7 +129,7 @@ arm|armfuzz)
 	{
 		echo '#include <stddef.h>'
 		names=""
-		for f in "$OUT"/guest/*.bin; do
+		for f in "$OUT"/$GDIR/*.bin; do
 			n=$(basename "$f" .bin)
 			echo "__asm__(\".section .rodata\\n.balign 4\\n.global img_$n\\nimg_$n:\\n.incbin \\\"$f\\\"\\n.global img_${n}_end\\nimg_${n}_end:\\n.text\");"
 			echo "extern const unsigned char img_$n[], img_${n}_end[];"
