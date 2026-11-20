@@ -201,9 +201,15 @@ target_compile_definitions(sdcard PRIVATE BOARD_${BOARD} RP2350_BUILD=1 SD_SPI_F
 # Single sectors read as their 8-sector group (sd_sdio.c). Reading an 11 MB
 # file twice through the emulated IDE disk: 14.1 / 15.0 s without, 5.5 / 5.5 s
 # with.
+# The OPL2 synth on core 1 (adlib.c: adlib_core1_poll) instead of a 1 kHz
+# timer on core 0, where it was ~18% of the emulation in Doom with music.
+option(NX_ADLIB_CORE1 "NX: render AdLib music on core 1" ON)
 option(NX_READAHEAD "NX: read single sectors as their 8-sector group" ON)
 if(NOT NX_READAHEAD)
     target_compile_definitions(sdcard PRIVATE SD_READAHEAD=0)
+endif()
+if(NX_ADLIB_CORE1)
+    set(ADLIB_CORE1_DEF ADLIB_CORE1=1)
 endif()
 # The slave as a cache of the card's groups (slave/sdcache, link/sc_master.c):
 # frank-react's link session over link_bus, PIO2. Off by default: a group back
@@ -465,6 +471,10 @@ target_compile_definitions(${BUILD_NAME} PRIVATE
     EMU8950_NO_PERCUSSION_MODE=1
     EMU8950_LINEAR=1
 )
+
+if(ADLIB_CORE1_DEF)
+    target_compile_definitions(${BUILD_NAME} PRIVATE ${ADLIB_CORE1_DEF})
+endif()
 
 # Add DEBUG_ENABLED if enabled
 if(DEBUG_ENABLED)
