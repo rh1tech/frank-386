@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "ems.h"
+#include "jit16.h"
 
 extern uint8_t *guest_phys_mem;
 extern unsigned long guest_phys_mem_size;
@@ -42,8 +43,10 @@ static inline void guest_store8(uint32_t addr, uint8_t val)
         return;
     }
 #endif
-    if (addr < guest_phys_mem_size)
+    if (addr < guest_phys_mem_size) {
         guest_phys_mem[addr] = val;
+        jit_note_write(addr, 1);
+    }
 }
 
 static inline void guest_read_block(uint32_t src, void *dst, size_t len)

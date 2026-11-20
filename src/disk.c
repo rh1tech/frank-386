@@ -2,6 +2,7 @@
  * Disk management for RP2350 - adapted from pico-286
  * Uses FatFS for SD card access
  */
+#include "jit16.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -58,6 +59,7 @@ static inline void disk_copy_to_guest(uint8_t *phys_mem, uint32_t guest,
         return;
     }
     ems_copy_to_guest(phys_mem, guest, buf, len);
+    jit_note_write(guest, len);
 }
 
 /* Copy from guest memory, routing VGA IOMEM through vga_mem_read */

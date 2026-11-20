@@ -1,0 +1,337 @@
+/*
+ * cpu_exec1's body (i386.c includes it twice; see EXEC1_HOT there).
+ *
+ * EXEC1_NAME the function, EXEC1_ATTR its placement, EXEC1_TAB_ATTR its
+ * prefix table's. EXEC1_HOT 1: the SRAM copy, in which every opcode of the
+ * COLD set (exec1_cold.h) goes to the stub at the loop's end, which runs that
+ * one instruction in the flash copy (EXEC1_HOT 0, every opcode). Nothing has
+ * changed when a handler starts (prefixes only set locals), so the flash copy
+ * runs the instruction from its first byte.
+ */
+static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
+{
+#ifndef I386_OPT2
+#define eswitch(b) switch(b)
+#define ecase(a)   case a
+#define ebreak     break
+#define edefault   default
+#define default_ud cpu_debug(cpu); THROW0(EX_UD)
+#undef CX
+#define CX(_1) case _1:
+#else
+#define eswitch(b)
+#define ecase(a)   f ## a
+#define ebreak     continue
+#define edefault   f0xf1
+#define default_ud THROW0(EX_UD)
+#undef CX
+#define CX(_1) f ## _1:
+#endif
+
+	u8 b1;
+	u8 modrm;
+	OptAddr meml;
+	uword addr;
+#if EXEC1_HOT && JIT16
+	uword jit_last = cpu->next_ip - 16;     /* (a lookup at the slice's start) */
+#endif
+	for (; stepcount > 0; stepcount--) {
+	bool code16 = cpu->code16;
+	uword sp_mask = cpu->sp_mask;
+
+	if (code16) cpu->next_ip &= 0xffff;
+#if EXEC1_HOT && JIT16
+	/* a loop head (IP back, or on by more than an instruction): a compiled
+	 * block there runs instead (jit16.inc) */
+	if (unlikely(cpu->next_ip - jit_last > 15u)) {
+		bool bailed;
+		int jn = jit_enter(cpu, stepcount, &bailed);
+		if (jn > 0) {
+			cpu->cycle += jn;
+			stepcount -= jn - 1;
+			/* (where it went: another lookup, unless a block gave it back) */
+			jit_last = bailed ? cpu->next_ip : cpu->next_ip - 16;
+			continue;
+		}
+	}
+	jit_last = cpu->next_ip;
+#endif
+	cpu->ip = cpu->next_ip;
+	uintptr_t fbase = fetch_base(cpu);
+#if CPU_IP_RING
+	cpu_ip_ring[cpu_ip_ring_pos++ & (CPU_IP_RING_N - 1)] = cpu->ip;
+#endif
+#if BB_PROFILE
+	{ static uint32_t bb_prev; bb_note(cpu->ip, bb_prev); bb_prev = cpu->ip; }
+#endif
+	TRY(fetch8(cpu, &b1));
+#if DEBUG_CPU
+	opcode = b1;
+#endif
+	cpu->cycle++;
+
+#ifndef I386_OPT1
+	if (verbose) {
+		cpu_debug(cpu);
+	}
+#endif
+	// prefix
+	bool opsz16 = code16;
+	bool adsz16 = code16;
+	int rep = 0;
+	/*bool lock = false;*/
+	int curr_seg = -1;
+#ifndef I386_OPT2
+	for (;;) {
+#define HANDLE_PREFIX(C, STMT) \
+		if (b1 == C) { \
+			STMT; \
+			TRY(fetch8(cpu, &b1)); \
+			continue; \
+		}
+		HANDLE_PREFIX(0x26, curr_seg = SEG_ES)
+		HANDLE_PREFIX(0x2e, curr_seg = SEG_CS)
+		HANDLE_PREFIX(0x36, curr_seg = SEG_SS)
+		HANDLE_PREFIX(0x3e, curr_seg = SEG_DS)
+		HANDLE_PREFIX(0x64, curr_seg = SEG_FS)
+		HANDLE_PREFIX(0x65, curr_seg = SEG_GS)
+		HANDLE_PREFIX(0x66, opsz16 = !code16)
+		HANDLE_PREFIX(0x67, adsz16 = !code16)
+		HANDLE_PREFIX(0xf3, rep = 1) // REP
+		HANDLE_PREFIX(0xf2, rep = 2) // REPNE
+		HANDLE_PREFIX(0xf0, /*lock = true*/)
+#undef HANDLE_PREFIX
+		break;
+	}
+#else
+	static const void *const pfxlabel[] EXEC1_TAB_ATTR = {
+/* 0x00 */	&&f0x00, &&f0x01, &&f0x02, &&f0x03, &&f0x04, &&f0x05, &&f0x06, &&f0x07,
+/* 0x08 */	&&f0x08, &&f0x09, &&f0x0a, &&f0x0b, &&f0x0c, &&f0x0d, &&f0x0e, &&f0x0f,
+/* 0x10 */	&&f0x10, &&f0x11, &&f0x12, &&f0x13, &&f0x14, &&f0x15, &&f0x16, &&f0x17,
+/* 0x18 */	&&f0x18, &&f0x19, &&f0x1a, &&f0x1b, &&f0x1c, &&f0x1d, &&f0x1e, &&f0x1f,
+/* 0x20 */	&&f0x20, &&f0x21, &&f0x22, &&f0x23, &&f0x24, &&f0x25, &&pfx26, &&f0x27,
+/* 0x28 */	&&f0x28, &&f0x29, &&f0x2a, &&f0x2b, &&f0x2c, &&f0x2d, &&pfx2e, &&f0x2f,
+/* 0x30 */	&&f0x30, &&f0x31, &&f0x32, &&f0x33, &&f0x34, &&f0x35, &&pfx36, &&f0x37,
+/* 0x38 */	&&f0x38, &&f0x39, &&f0x3a, &&f0x3b, &&f0x3c, &&f0x3d, &&pfx3e, &&f0x3f,
+/* 0x40 */	&&f0x40, &&f0x41, &&f0x42, &&f0x43, &&f0x44, &&f0x45, &&f0x46, &&f0x47,
+/* 0x48 */	&&f0x48, &&f0x49, &&f0x4a, &&f0x4b, &&f0x4c, &&f0x4d, &&f0x4e, &&f0x4f,
+/* 0x50 */	&&f0x50, &&f0x51, &&f0x52, &&f0x53, &&f0x54, &&f0x55, &&f0x56, &&f0x57,
+/* 0x58 */	&&f0x58, &&f0x59, &&f0x5a, &&f0x5b, &&f0x5c, &&f0x5d, &&f0x5e, &&f0x5f,
+/* 0x60 */	&&f0x60, &&f0x61, &&f0x62, &&f0x63, &&pfx64, &&pfx65, &&pfx66, &&pfx67,
+/* 0x68 */	&&f0x68, &&f0x69, &&f0x6a, &&f0x6b, &&f0x6c, &&f0x6d, &&f0x6e, &&f0x6f,
+/* 0x70 */	&&f0x70, &&f0x71, &&f0x72, &&f0x73, &&f0x74, &&f0x75, &&f0x76, &&f0x77,
+/* 0x78 */	&&f0x78, &&f0x79, &&f0x7a, &&f0x7b, &&f0x7c, &&f0x7d, &&f0x7e, &&f0x7f,
+/* 0x80 */	&&f0x80, &&f0x81, &&f0x82, &&f0x83, &&f0x84, &&f0x85, &&f0x86, &&f0x87,
+/* 0x88 */	&&f0x88, &&f0x89, &&f0x8a, &&f0x8b, &&f0x8c, &&f0x8d, &&f0x8e, &&f0x8f,
+/* 0x90 */	&&f0x90, &&f0x91, &&f0x92, &&f0x93, &&f0x94, &&f0x95, &&f0x96, &&f0x97,
+/* 0x98 */	&&f0x98, &&f0x99, &&f0x9a, &&f0x9b, &&f0x9c, &&f0x9d, &&f0x9e, &&f0x9f,
+/* 0xa0 */	&&f0xa0, &&f0xa1, &&f0xa2, &&f0xa3, &&f0xa4, &&f0xa5, &&f0xa6, &&f0xa7,
+/* 0xa8 */	&&f0xa8, &&f0xa9, &&f0xaa, &&f0xab, &&f0xac, &&f0xad, &&f0xae, &&f0xaf,
+/* 0xb0 */	&&f0xb0, &&f0xb1, &&f0xb2, &&f0xb3, &&f0xb4, &&f0xb5, &&f0xb6, &&f0xb7,
+/* 0xb8 */	&&f0xb8, &&f0xb9, &&f0xba, &&f0xbb, &&f0xbc, &&f0xbd, &&f0xbe, &&f0xbf,
+/* 0xc0 */	&&f0xc0, &&f0xc1, &&f0xc2, &&f0xc3, &&f0xc4, &&f0xc5, &&f0xc6, &&f0xc7,
+/* 0xc8 */	&&f0xc8, &&f0xc9, &&f0xca, &&f0xcb, &&f0xcc, &&f0xcd, &&f0xce, &&f0xcf,
+/* 0xd0 */	&&f0xd0, &&f0xd1, &&f0xd2, &&f0xd3, &&f0xd4, &&f0xd5, &&f0xd6, &&f0xd7,
+/* 0xd8 */	&&f0xd8, &&f0xd9, &&f0xda, &&f0xdb, &&f0xdc, &&f0xdd, &&f0xde, &&f0xdf,
+/* 0xe0 */	&&f0xe0, &&f0xe1, &&f0xe2, &&f0xe3, &&f0xe4, &&f0xe5, &&f0xe6, &&f0xe7,
+/* 0xe8 */	&&f0xe8, &&f0xe9, &&f0xea, &&f0xeb, &&f0xec, &&f0xed, &&f0xee, &&f0xef,
+/* 0xf0 */	&&pfxf0, &&f0xf1, &&pfxf2, &&pfxf3, &&f0xf4, &&f0xf5, &&f0xf6, &&f0xf7,
+/* 0xf8 */	&&f0xf8, &&f0xf9, &&f0xfa, &&f0xfb, &&f0xfc, &&f0xfd, &&f0xfe, &&f0xff,
+	};
+	goto *pfxlabel[b1];
+#define HANDLE_PREFIX(C, STMT) \
+		pfx ## C: { \
+			STMT; \
+			TRY(fetch8(cpu, &b1)); \
+			goto *pfxlabel[b1]; \
+		}
+		HANDLE_PREFIX(26, curr_seg = SEG_ES)
+		HANDLE_PREFIX(2e, curr_seg = SEG_CS)
+		HANDLE_PREFIX(36, curr_seg = SEG_SS)
+		HANDLE_PREFIX(3e, curr_seg = SEG_DS)
+		HANDLE_PREFIX(64, curr_seg = SEG_FS)
+		HANDLE_PREFIX(65, curr_seg = SEG_GS)
+		HANDLE_PREFIX(66, opsz16 = !code16)
+		HANDLE_PREFIX(67, adsz16 = !code16)
+		HANDLE_PREFIX(f3, rep = 1) // REP
+		HANDLE_PREFIX(f2, rep = 2) // REPNE
+		HANDLE_PREFIX(f0, /*lock = true*/)
+#undef HANDLE_PREFIX
+#endif
+	eswitch(b1) {
+#define I(_case, _rm, _rwm, _op) _case { EXEC1_COLD_GUARD(_op) _rm(_rwm, _op); ebreak; }
+#include "i386ins.def"
+#undef I
+
+#undef CX
+#define CX(_1) case _1:
+#define GRPBEG TRY(peek8(cpu, &modrm)); switch((modrm >> 3) & 7) {
+#define GRPCASE(_case, _rm, _rwm, _op) _case { EXEC1_COLD_GUARD(_op) _rm(_rwm, _op); ebreak; }
+#define GRPEND default: default_ud; } ebreak;
+
+	ecase(0x80): ecase(0x82): { // G1b
+GRPBEG
+#define IG1b GRPCASE
+#include "i386ins.def"
+#undef IG1b
+GRPEND
+	}
+
+	ecase(0x81): { // G1v
+GRPBEG
+#define IG1v GRPCASE
+#include "i386ins.def"
+#undef IG1v
+GRPEND
+	}
+
+	ecase(0x83): { // G1vIb
+GRPBEG
+#define IG1vIb GRPCASE
+#include "i386ins.def"
+#undef IG1vIb
+GRPEND
+	}
+
+	ecase(0xc0): { // G2b
+GRPBEG
+#define IG2b GRPCASE
+#include "i386ins.def"
+#undef IG2b
+GRPEND
+	}
+
+	ecase(0xc1): { // G2v
+GRPBEG
+#define IG2v GRPCASE
+#include "i386ins.def"
+#undef IG2v
+GRPEND
+	}
+
+	ecase(0xd0): { // G2b1
+GRPBEG
+#define IG2b1 GRPCASE
+#include "i386ins.def"
+#undef IG2b1
+GRPEND
+	}
+
+	ecase(0xd1): { // G2v1
+GRPBEG
+#define IG2v1 GRPCASE
+#include "i386ins.def"
+#undef IG2v1
+GRPEND
+	}
+
+	ecase(0xd2): { // G2bC
+GRPBEG
+#define IG2bC GRPCASE
+#include "i386ins.def"
+#undef IG2bC
+GRPEND
+	}
+
+	ecase(0xd3): { // G2v1
+GRPBEG
+#define IG2vC GRPCASE
+#include "i386ins.def"
+#undef IG2vC
+GRPEND
+	}
+
+	ecase(0xf6): { // G3b
+GRPBEG
+#define IG3b GRPCASE
+#include "i386ins.def"
+#undef IG3b
+GRPEND
+	}
+
+	ecase(0xf7): { // G3v
+GRPBEG
+#define IG3v GRPCASE
+#include "i386ins.def"
+#undef IG3v
+GRPEND
+	}
+
+	ecase(0xfe): { // G4
+GRPBEG
+#define IG4 GRPCASE
+#include "i386ins.def"
+#undef IG4
+GRPEND
+	}
+
+	ecase(0xff): { // G5
+GRPBEG
+#define IG5 GRPCASE
+#include "i386ins.def"
+#undef IG5
+GRPEND
+	}
+
+	ecase(0x0f): { // two byte
+		TRY(fetch8(cpu, &b1));
+		switch(b1) {
+#define I2(_case, _rm, _rwm, _op) _case { EXEC1_COLD_GUARD(_op) _rm(_rwm, _op); ebreak; }
+#include "i386ins.def"
+#undef I2
+
+		case 0x00: { // G6
+GRPBEG
+#define IG6 GRPCASE
+#include "i386ins.def"
+#undef IG6
+GRPEND
+		}
+
+		case 0x01: { // G7
+GRPBEG
+#define IG7 GRPCASE
+#include "i386ins.def"
+#undef IG7
+GRPEND
+		}
+
+		case 0xba: { // G8
+GRPBEG
+#define IG8 GRPCASE
+#include "i386ins.def"
+#undef IG8
+GRPEND
+		}
+
+		case 0xc7: { // G9
+GRPBEG
+#define IG9 GRPCASE
+#include "i386ins.def"
+#undef IG9
+GRPEND
+		}
+		default: default_ud;
+		}
+		ebreak;
+	}
+
+	edefault: default_ud;
+	}
+#if EXEC1_HOT
+	if (0) {
+	exec1_cold:
+		/* this instruction in the full copy (which counts it once more) */
+		cpu->next_ip = cpu->ip;
+		cpu->cycle--;
+		if (!cpu_exec1_cold(cpu, 1))
+			return false;
+		/* the early returns of cpu_exec1's handlers: HLT, an interrupt let in */
+		if (cpu->halt || cpu->stop || (cpu->intr && (cpu->flags & IF)))
+			return true;
+		continue;
+	}
+#endif
+	}
+	return true;
+}
