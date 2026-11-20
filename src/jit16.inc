@@ -57,7 +57,14 @@ static inline bool jit_page_marked(uword page)
 
 static void jit_flush(void)
 {
-	memset(jit_tab, 0, sizeof jit_tab);
+	/* a block that had code is compiled again at its next entry: a full
+	 * cache would otherwise send every hot block back to the interpreter
+	 * for JIT_THRESH entries */
+	for (unsigned i = 0; i < JIT_TAB_N; i++) {
+		struct jit_ent *e = &jit_tab[i];
+		e->count = e->off && e->off != JIT_NO_CODE ? JIT_THRESH - 1 : 0;
+		e->off = 0;
+	}
 	memset(jit_pages, 0, sizeof jit_pages);
 	jit_used = 0;
 	jit_dirty = 0;
@@ -952,7 +959,7 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 		return 0;
 	const u8 *base = cpu->phys_mem + (lin & ~0xfffu);
 	uword off = lin & 0xfff;
-	if (jit_used + 64 + JIT_MAX_INSNS * 20 > JIT_CACHE_BYTES / 2)
+	if (jit_used + 64 + JIT_MAX_INSNS * 32 > JIT_CACHE_BYTES / 2)
 		jit_flush();
 	jit_pos = jit_used;
 	jit_full = false;
