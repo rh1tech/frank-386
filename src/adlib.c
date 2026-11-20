@@ -92,6 +92,10 @@ struct AdlibState {
 
     repeating_timer_t timer;
     uint32_t underrun_count;
+#if ADLIB_CORE1
+    uint8_t  fill_buf;          /* Core 1: the buffer being rendered */
+    uint32_t fill_pos;          /* Core 1: samples in it so far */
+#endif
 };
 
 /*
@@ -204,6 +208,11 @@ AdlibState *adlib_new()
         return NULL;
     }
 
+#if ADLIB_CORE1
+    /* core 1's audio loop renders (adlib_core1_poll): no timer on core 0 */
+    (void)adlib_timer_callback;
+    return s;
+#endif
     /*
      * Run end-to-start, not start-to-start. OPL rendering happens inside this
      * IRQ and may exceed 1 ms; a negative period would then keep scheduling
@@ -248,37 +257,38 @@ int16_t __not_in_flash_func(adlib_getsample)(AdlibState *s) {
  * 1 ms, so a single refill per tick is enough to recover a consumed buffer
  * without spending a long 256-sample burst in IRQ context.
  */
-static void __not_in_flash_func(adlib_service)(AdlibState *s)
+/* the reset adlib_queue_command() asks for when the consumer stalled */
+static void __not_in_flash_func(adlib_service_reset)(AdlibState *s)
 {
-    if (!s->opl)
-        return;
+    /*
+     * Publish all currently queued slots as free first, then reset the OPL
+     * and discard already-rendered PCM. Commands published by core0 after
+     * this head snapshot remain in the queue and are consumed below,
+     * rebuilding the music state.
+     */
+    __dmb();
+    uint16_t reset_head = s->cmd_head;
+    s->cmd_tail = reset_head;
 
-    if (s->reset_requested) {
-        /*
-         * Recovery is intentionally core1-only. Publish all currently queued
-         * slots as free first, then reset the OPL and discard already-rendered
-         * PCM. Commands published by core0 after this head snapshot remain in
-         * the queue and are consumed below, rebuilding the music state.
-         */
-        __dmb();
-        uint16_t reset_head = s->cmd_head;
-        s->cmd_tail = reset_head;
+    OPL_reset(s->opl);
+    s->started = 0;
 
-        OPL_reset(s->opl);
-        s->started = 0;
+    /* Drop PCM generated from the pre-reset OPL state. */
+    s->ready[0] = 0;
+    s->ready[1] = 0;
+    s->play_buf = 0;
+    s->read_pos = 0;
 
-        /* Drop PCM generated from the pre-reset OPL state. */
-        s->ready[0] = 0;
-        s->ready[1] = 0;
-        s->play_buf = 0;
-        s->read_pos = 0;
+    __dmb();
+    s->reset_requested = 0;
+}
 
-        __dmb();
-        s->reset_requested = 0;
-    }
-
+/* every queued register write into the OPL */
+static void __not_in_flash_func(adlib_drain)(AdlibState *s)
+{
     uint16_t tail = s->cmd_tail;
     uint16_t head = s->cmd_head;
+    __dmb();    /* the payloads published before head (another core with ADLIB_CORE1) */
 
     while (tail != head) {
         AdlibCommand command = s->cmd[tail];
@@ -286,7 +296,19 @@ static void __not_in_flash_func(adlib_service)(AdlibState *s)
         OPL_writeReg(s->opl, command.reg, command.value);
         s->started = 1;
     }
+    __dmb();
     s->cmd_tail = tail;
+}
+
+static void __not_in_flash_func(adlib_service)(AdlibState *s)
+{
+    if (!s->opl)
+        return;
+
+    if (s->reset_requested)
+        adlib_service_reset(s);
+
+    adlib_drain(s);
 
     /*
      * Before the first guest command there is no FM state worth advancing.
@@ -334,6 +356,58 @@ static bool __not_in_flash_func(adlib_timer_callback)(repeating_timer_t *rt)
     adlib_service(s);
     return true;
 }
+
+#if ADLIB_CORE1
+/*
+ * The synth on core 1 (FRANK Next): in Doom with music it was ~18% of core 0
+ * in the 1 kHz timer, while core 1 spent ~70% waiting for room in the I2S
+ * FIFO. Core 1's loop calls this between its FIFO refills, so a slice must
+ * stay well inside the FIFO's 8 samples (180 us): 16 samples, ~65 us.
+ * The commands still come from core 0 through the SPSC queue.
+ */
+#define ADLIB_CORE1_SLICE 16u
+
+void __not_in_flash_func(adlib_core1_poll)(AdlibState *s)
+{
+    if (!s || !s->opl || !pc || !pc->adlib_enabled)
+        return;
+    if (s->reset_requested) {
+        adlib_service_reset(s);
+        s->fill_pos = 0;
+    }
+    adlib_drain(s);
+    if (!s->started)
+        return;
+    if (s->fill_pos == 0) {
+        /* the next free buffer: the one not playing first */
+        uint8_t b = (uint8_t)(s->play_buf ^ 1u);
+        if (s->ready[b]) {
+            b = s->play_buf;
+            if (s->ready[b])
+                return;         /* both full */
+        }
+        s->fill_buf = b;
+    }
+    uint32_t count = ADLIB_BATCH_SIZE - s->fill_pos;
+    if (count > ADLIB_CORE1_SLICE)
+        count = ADLIB_CORE1_SLICE;
+    OPL_calc_buffer_linear(s->opl, adlib_render_scratch, count);
+    for (uint32_t j = 0; j < count; ++j) {
+        int32_t sample = adlib_render_scratch[j] * 4;
+        if (sample > 32767)
+            sample = 32767;
+        else if (sample < -32768)
+            sample = -32768;
+        s->buf[s->fill_buf][s->fill_pos + j] = (int16_t)sample;
+    }
+    s->fill_pos += count;
+    if (s->fill_pos >= ADLIB_BATCH_SIZE) {
+        __dmb();
+        s->ready[s->fill_buf] = 1;
+        s->fill_pos = 0;
+    }
+}
+#endif
 
 uint32_t adlib_underruns(AdlibState *s) {
     uint32_t u = s->underrun_count;

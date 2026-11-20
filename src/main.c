@@ -62,6 +62,7 @@
 #include "codeprofile.h"
 #include "pcsample.h"
 #include "autotype.h"
+#include "adlib.h"
 #if SD_SLAVE_CACHE
 #include "sc_master.h"
 #endif
@@ -1581,6 +1582,9 @@ static void __not_in_flash_func(core1_entry)(void) {
 	add_repeating_timer_us(-MIXER_TICK_US, timer_callback0, pc, &m_timer);
     while(1) {
         repeat_me_often();
+#if ADLIB_CORE1
+        adlib_core1_poll(pc->adlib);    /* between FIFO refills: 16 samples a call */
+#endif
         if (!SELECT_VGA) hdmi_watchdog();
         sleep_us(1);
     }
