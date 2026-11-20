@@ -62,6 +62,7 @@
 #include "codeprofile.h"
 #include "pcsample.h"
 #include "autotype.h"
+#include "disk.h"
 #include "adlib.h"
 #if SD_SLAVE_CACHE
 #include "sc_master.h"
@@ -1458,6 +1459,12 @@ static void console_cmd(char *line) {
         console_put(path, size);
     else if (!strncmp(line, "type ", 5))
         autotype_text(line + 5);
+    else if (sscanf(line, "insert %c %199s", &(char){0}, path) == 2 &&
+             (line[7] == 'a' || line[7] == 'b' || line[7] == 'A' || line[7] == 'B')) {
+        /* a floppy image from the card's 386/ into A: or B: (the disk UI's insertdisk) */
+        int drive = (line[7] | 0x20) - 'a';
+        printf("insert %c: %s: %s\n", 'A' + drive, path, insertdisk(drive, true, false, path) ? "ok" : "failed");
+    }
     else if (!strcmp(line, "mem")) {           /* the SRAM heap's room (platform_rp2350.c) */
         extern void heap_report(void);
         heap_report();
