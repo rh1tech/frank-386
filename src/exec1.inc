@@ -363,6 +363,99 @@ GRPEND
 
 #endif
 
+#if EXEC1_HOT && EXEC1_SPLIT
+	/* groups 3, 4, 5 compactly, as group 2 (far CALL/JMP: the flash copy's) */
+#define GX_LB(a) ((u8)v)
+#define GX_LW(a) ((u16)v)
+#define GX_LD(a) ((u32)v)
+#define GX_SB(a, x) (v = (u8)(x), wr = true)
+#define GX_SW(a, x) (v = (u16)(x), wr = true)
+#define GX_SD(a, x) (v = (u32)(x), wr = true)
+#define GX_LOAD(rwm) \
+		if (mod == 3) \
+			v = bits == 8 ? lreg8(rm) : bits == 16 ? lreg16(rm) : lreg32(rm); \
+		else if (bits == 8) { TRY(translate8(cpu, &meml, rwm, curr_seg, addr)); v = laddr8(&meml); } \
+		else if (bits == 16) { TRY(translate16(cpu, &meml, rwm, curr_seg, addr)); v = laddr16(&meml); } \
+		else { TRY(translate32(cpu, &meml, rwm, curr_seg, addr)); v = laddr32(&meml); }
+#define GX_STORE \
+		if (wr) { \
+			if (mod == 3) { \
+				if (bits == 8) sreg8(rm, v); else if (bits == 16) sreg16(rm, v); else sreg32(rm, v); \
+			} else if (bits == 8) saddr8(&meml, v); \
+			else if (bits == 16) saddr16(&meml, v); \
+			else saddr32(&meml, v); \
+		}
+	ecase(0xf6): ecase(0xf7): {
+		TRY(fetch8(cpu, &modrm));
+		int mod = modrm >> 6, rm = modrm & 7, op = (modrm >> 3) & 7;
+		int bits = !(b1 & 1) ? 8 : opsz16 ? 16 : 32;
+		if (mod != 3)
+			TRY(modsib(cpu, adsz16, mod, rm, &addr, &curr_seg));
+		uword imm = 0;
+		if (op < 2) {
+			if (bits == 8) { u8 i; TRY(fetch8(cpu, &i)); imm = i; }
+			else if (bits == 16) { u16 i; TRY(fetch16(cpu, &i)); imm = i; }
+			else { u32 i; TRY(fetch32(cpu, &i)); imm = i; }
+		}
+		uword v;
+		bool wr = false;
+		GX_LOAD(op == 2 || op == 3 ? 3 : 1)
+#define G3(BW, la, sa) \
+		switch (op) { \
+		case 0: case 1: { TEST ## BW(0, imm, la, sa, limm, 0) break; } \
+		case 2: { NOT ## BW(0, la, sa) break; } \
+		case 3: { NEG ## BW(0, la, sa) break; } \
+		case 4: { MUL ## BW(0, la, sa) break; } \
+		case 5: { IMUL ## BW(0, la, sa) break; } \
+		case 6: { DIV ## BW(0, la, sa) break; } \
+		default: { IDIV ## BW(0, la, sa) break; } \
+		}
+		if (bits == 8) { G3(b, GX_LB, GX_SB) } else if (bits == 16) { G3(w, GX_LW, GX_SW) } else { G3(d, GX_LD, GX_SD) }
+#undef G3
+		GX_STORE
+		ebreak;
+	}
+
+	ecase(0xfe): ecase(0xff): {
+		TRY(peek8(cpu, &modrm));
+		int op = (modrm >> 3) & 7;
+		if (op == 7 || (b1 == 0xfe && op > 1)) {
+			default_ud;
+		}
+		if (op == 3 || op == 5)
+			goto exec1_cold;
+		TRY(fetch8(cpu, &modrm));
+		int mod = modrm >> 6, rm = modrm & 7;
+		int bits = b1 == 0xfe ? 8 : opsz16 ? 16 : 32;
+		if (mod != 3)
+			TRY(modsib(cpu, adsz16, mod, rm, &addr, &curr_seg));
+		uword v;
+		bool wr = false;
+		GX_LOAD(op <= 1 ? 3 : 1)
+#define G5(BW, la, sa) \
+		switch (op) { \
+		case 0: { INC ## BW(0, la, sa) break; } \
+		case 1: { DEC ## BW(0, la, sa) break; } \
+		case 2: { CALLABS ## BW(0, la, sa) break; } \
+		case 4: { JMPABS ## BW(0, la, sa) break; } \
+		default: { PUSH ## BW(0, la, sa) break; } \
+		}
+		if (bits == 8) {
+			if (op == 0) { INCb(0, GX_LB, GX_SB) } else { DECb(0, GX_LB, GX_SB) }
+		} else if (bits == 16) { G5(w, GX_LW, GX_SW) } else { G5(d, GX_LD, GX_SD) }
+#undef G5
+		GX_STORE
+		ebreak;
+	}
+#undef GX_LOAD
+#undef GX_STORE
+#undef GX_LB
+#undef GX_LW
+#undef GX_LD
+#undef GX_SB
+#undef GX_SW
+#undef GX_SD
+#else
 	ecase(0xf6): { // G3b
 GRPBEG
 #define IG3b GRPCASE
@@ -394,6 +487,8 @@ GRPBEG
 #undef IG5
 GRPEND
 	}
+
+#endif
 
 	ecase(0x0f): { // two byte
 		TRY(fetch8(cpu, &b1));
