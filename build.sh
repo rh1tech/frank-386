@@ -202,12 +202,18 @@ if [[ "$BOARD" == "C2" || "$BOARD" == "NX" ]]; then
     [[ "$NX_USB_CDC" == "ON" ]] && USB_HID="OFF"
     [[ "$VGA" != "ON" ]] && HDMI="ON"
 fi
+# Flash (XIP) clock: FRANK Next's part holds 84 MHz (504/6; 100.8 fails even
+# with the longest read delay); CheckIt's Whetstones +8% over 63 MHz. Other
+# boards keep the default. config.ini's flash_freq still overrides it.
+FLASH="66"
+[[ "$BOARD" == "NX" ]] && FLASH="84"
 
 # Build cmake arguments
 CMAKE_ARGS=(-DPICO_BOARD=pico2 -DCMAKE_BUILD_TYPE=MinSizeRel)
 CMAKE_ARGS+=("-DBOARD=${BOARD}")
 CMAKE_ARGS+=("-DCPU_SPEED=$CPU")
 CMAKE_ARGS+=("-DPSRAM_SPEED=$PSRAM")
+CMAKE_ARGS+=("-DFLASH_SPEED=$FLASH")
 CMAKE_ARGS+=("-DAUDIO_TYPE=$AUDIO")
 
 CMAKE_ARGS+=("-DUSB_HID_ENABLED=$USB_HID")
