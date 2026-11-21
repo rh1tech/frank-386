@@ -4225,6 +4225,39 @@ static bool verbose;
  * handlers no longer take is the JIT's code cache.
  */
 #include "exec1_cold.h"
+
+/* The SRAM copy's compact group 1 (80..83): x OP y, op as the reg field, on
+ * 8/16/32-bit values (bits), the lazy flags as AOP_helper / LOP_helper /
+ * ACOP_helper set them (the flash copy keeps those expansions). Out of line:
+ * the group's 8 operations x 3 widths x register/memory had been ~17 KB of
+ * cpu_exec1. The result, sign-extended. */
+static uword __not_in_flash_func(alu_grp1)(CPUI386 *cpu, int op, uword x, uword y, int bits)
+{
+	sword a = bits == 8 ? (s8)x : bits == 16 ? (s16)x : (s32)x;
+	sword c = bits == 8 ? (s8)y : bits == 16 ? (s16)y : (s32)y;
+	sword r;
+	switch (op) {
+	case 1: r = a | c; cpu->cc.op = CC_OR; goto logic;
+	case 4: r = a & c; cpu->cc.op = CC_AND; goto logic;
+	case 6: r = a ^ c; cpu->cc.op = CC_XOR; goto logic;
+	case 0: r = a + c; cpu->cc.op = CC_ADD; break;
+	case 2: { int cf = get_CF(cpu); r = a + c + cf; cpu->cc.op = cf ? CC_ADC : CC_ADD; break; }
+	case 3: { int cf = get_CF(cpu); r = a - c - cf; cpu->cc.op = cf ? CC_SBB : CC_SUB; break; }
+	default: r = a - c; cpu->cc.op = CC_SUB; break;
+	}
+	r = bits == 8 ? (s8)r : bits == 16 ? (s16)r : (s32)r;
+	cpu->cc.src1 = a;
+	cpu->cc.src2 = c;
+	cpu->cc.dst = r;
+	cpu->cc.mask = CF | PF | AF | ZF | SF | OF;
+	return r;
+logic:
+	r = bits == 8 ? (s8)r : bits == 16 ? (s16)r : (s32)r;
+	cpu->cc.dst = r;
+	cpu->cc.mask = CF | PF | ZF | SF | OF;
+	return r;
+}
+
 #ifndef EXEC1_SPLIT
 #define EXEC1_SPLIT CPU_EXEC1_SRAM
 #endif
