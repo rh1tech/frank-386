@@ -83,7 +83,8 @@ static struct jit_ent jit_tab[JIT_TAB_N] JIT_DATA(jit_tab);
 uint32_t jit_pages[(JIT_PAGES + 31) / 32];
 static uint32_t jit_chunks[(JIT_LIN_END >> JIT_CHUNK_SH) / 32];
 #if JIT_PROF
-uint32_t jit_prof_pfx[3][256];          /* after 66, 67, 26: the opcode (0F xx as xx) */
+uint32_t jit_prof_pfx[JIT_PROF_PFX ? 3 : 1][256];          /* after 66, 67, 26: the opcode (0F xx as xx) */
+uint32_t jit_prof_lin[256], jit_prof_lpos; bool jit_prof_instep;
 uint32_t jit_prof_op[256];              /* the interpreter's real-mode instructions by first byte (over SWD) */
 #endif
 uint32_t jit_stat_runs, jit_stat_insns, jit_stat_blocks, jit_stat_flushes, jit_stat_bails, jit_stat_invals, jit_stat_evicts,
@@ -1754,8 +1755,14 @@ static int JIT_RAM(jit_step_c)(CPUI386 *cpu, uint32_t packed)
 	long cyc = cpu->cycle;
 	cpu->next_ip = ip;
 	jit_stepping = true;
+#if JIT_PROF
+	jit_prof_instep = true;
+#endif
 	bool ok = cpu_exec1(cpu, 1);
 	jit_stepping = false;
+#if JIT_PROF
+	jit_prof_instep = false;
+#endif
 	cpu->cycle = cyc;                       /* (the block counts it) */
 	if (!ok) {
 		cpu->next_ip = ip;
@@ -2283,6 +2290,13 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 		return 0;
 	const u8 *base = cpu->phys_mem + (lin & ~0xfffu);
 	uword off = lin & 0xfff;
+	/* into the next page too when it is plain memory (real mode's is
+	 * contiguous): a block that stopped short of the page's end left the
+	 * instructions there to the interpreter on every pass */
+	uword lim = 0x1000;
+	if (off > 0x1000 - JIT_MAX_BYTES && (lin & ~0xfffu) + 0x2000 <= JIT_LIN_END &&
+	    plain_page(cpu, (lin & ~0xfffu) + 0x1000))
+		lim = 0x2000;
 	jit_make_room(64 + JIT_MAX_INSNS * 32);
 	jit_pos = jit_used;
 	jit_full = false;
@@ -2294,7 +2308,7 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 	bool ended = false;
 	jit_cck = JCC_NONE;
 	uword off0 = off;
-	while (k < JIT_MAX_INSNS && off <= 0x1000 - 16 && ((ip + 15) & 0xffff) > ip && off - off0 <= JIT_MAX_BYTES - 15) {
+	while (k < JIT_MAX_INSNS && off <= lim - 16 && ((ip + 15) & 0xffff) > ip && off - off0 <= JIT_MAX_BYTES - 15) {
 		bool ends = false;
 		/* (an instruction given up after some of its code: none of it stays) */
 		uint32_t pos0 = jit_pos;
@@ -2347,13 +2361,13 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 	}
 	jit_pos = save;
 	jit_used = (jit_pos + 1) & ~1u;         /* (blocks start word-aligned) */
-	/* the page's code is compiled: stores to it go the slow way */
-	uword page = lin >> 12, end = (lin & ~0xfffu) + off;
+	/* the pages' code is compiled: stores to them go the slow way */
+	uword end = (lin & ~0xfffu) + off;
 	*len = end - lin;
 	for (uword c = lin >> JIT_CHUNK_SH; c <= (end - 1) >> JIT_CHUNK_SH; c++)
 		jit_chunks[c >> 5] |= 1u << (c & 31);
 	memset(jit_safe, 0, sizeof jit_safe);
-	{
+	for (uword page = lin >> 12; page <= (end - 1) >> 12; page++) {
 		jit_pages[page >> 5] |= 1u << (page & 31);
 		struct tlb_entry *e = &cpu->tlb.tab[page % tlb_size];
 		if (e->wtag == page)
@@ -2370,7 +2384,7 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
  * if none ran. cpu->next_ip is where to go on; *stop: it is an instruction a
  * block gave back or stopped before, for the interpreter, with a block
  * likely right after it. */
-static int JIT_RAM(jit_enter)(CPUI386 *cpu, int budget, bool *stop)
+static int JIT_RAM(jit_enter)(CPUI386 *cpu, int budget, bool add, bool *stop)
 {
 	if (jit_stepping)
 		return *stop = false, 0;
@@ -2388,8 +2402,22 @@ static int JIT_RAM(jit_enter)(CPUI386 *cpu, int budget, bool *stop)
 		if ((csb & 15) || csb > 0xffff0)
 			break;
 		uint32_t key = csb << 12 | ip;
-		struct jit_ent *e = &jit_tab[(lin ^ (lin >> 9)) & (JIT_TAB_N - 1)];
-		if (e->key != key) {
+		/* sets of two, the last entered first (two hot blocks on one
+		 * entry threw each other out before JIT_THRESH) */
+		uword h = (lin ^ (lin >> 8)) & (JIT_TAB_N / 2 - 1);
+		struct jit_ent *e = &jit_tab[2 * h], *e2 = e + 1;
+		if (e->key != key && e2->key == key) {
+			struct jit_ent t = *e;
+			*e = *e2;
+			*e2 = t;
+		} else if (e->key != key) {
+			/* (the slice's first IP, add false, is anywhere in the code: an
+			 * entry for each made straight-line loops' every instruction a
+			 * key of its own, and their blocks' entries never got to
+			 * JIT_THRESH, CheckIt's from VC -20%) */
+			if (!add)
+				break;
+			*e2 = *e;
 			jit_stat_rekeys++;
 			e->key = key;
 			e->count = 0;
@@ -2427,6 +2455,7 @@ static int JIT_RAM(jit_enter)(CPUI386 *cpu, int budget, bool *stop)
 			return total;
 		}
 		total += n;
+		add = true;
 		falls = e->count & JIT_FALLS;
 		/* (a stepped HLT, STI, POPF, mode switch: back to the interpreter's loop) */
 		if (unlikely(jit_step_end)) {

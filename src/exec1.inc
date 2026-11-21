@@ -36,7 +36,7 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	uword addr;
 #if EXEC1_JIT
 	uword jit_last = cpu->next_ip - 16;     /* (a lookup at the slice's start) */
-	bool jit_resume = false;
+	bool jit_resume = false, jit_new = false;
 #endif
 	for (; stepcount > 0; stepcount--) {
 	bool code16 = cpu->code16;
@@ -48,7 +48,8 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	 * block there runs instead (jit16.inc) */
 	if (unlikely(cpu->next_ip - jit_last > 15u)) {
 		bool stop;
-		int jn = jit_enter(cpu, stepcount, &stop);
+		int jn = jit_enter(cpu, stepcount, jit_new, &stop);
+		jit_new = true;
 		jit_resume = stop;
 		if (jn > 0) {
 			cpu->cycle += jn;
@@ -66,6 +67,7 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	}
 	jit_last = jit_resume ? cpu->next_ip - 16 : cpu->next_ip;
 	jit_resume = false;
+	jit_new = true;
 #endif
 	cpu->ip = cpu->next_ip;
 	uintptr_t fbase = fetch_base(cpu);
@@ -78,11 +80,15 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	TRY(fetch8(cpu, &b1));
 #if EXEC1_JIT && JIT_PROF
 	{
-		extern uint32_t jit_prof_op[256], jit_prof_pfx[3][256];
+		extern uint32_t jit_prof_op[256], jit_prof_pfx[JIT_PROF_PFX ? 3 : 1][256];
 		if (!(cpu->cr0 & 1)) {
 			jit_prof_op[b1]++;
+			{	/* (where: a ring of linear addresses, bit 31 inside a block's step) */
+				extern uint32_t jit_prof_lin[256], jit_prof_lpos; extern bool jit_prof_instep;
+				jit_prof_lin[jit_prof_lpos++ & 255] = (cpu->seg[SEG_CS].base + cpu->ip) | (uint32_t)jit_prof_instep << 31;
+			}
 			/* (after a 66, 67 or 26 prefix: the bytes after all the prefixes) */
-			int t = b1 == 0x66 ? 0 : b1 == 0x67 ? 1 : b1 == 0x26 ? 2 : -1;
+			int t = JIT_PROF_PFX ? (b1 == 0x66 ? 0 : b1 == 0x67 ? 1 : b1 == 0x26 ? 2 : -1) : -1;
 			if (t >= 0) {
 				const u8 *q = cpu->phys_mem + cpu->seg[SEG_CS].base + cpu->ip;
 				int i = 1;

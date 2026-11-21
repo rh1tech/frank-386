@@ -15,4 +15,8 @@ void jit_note_write(uint32_t addr, uint32_t len);
 #else
 static inline void jit_note_write(uint32_t addr, uint32_t len) { (void)addr; (void)len; }
 #endif
+#ifndef JIT_PROF_PFX
+#define JIT_PROF_PFX 0  /* (JIT_PROF: the opcodes after 66/67/26 too; 3 KB the heap lacks with its address ring) */
+#endif
+
 #endif
