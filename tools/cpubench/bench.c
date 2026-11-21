@@ -417,6 +417,7 @@ static int bench16(const char *name, const uint8_t *img, unsigned size)
 }
 
 static int fzmode;
+static long fz_limit;
 static int fuzz(uint64_t seed, unsigned start, unsigned count, int verbose)
 {
 #ifdef FZMODE_FIXED
@@ -539,7 +540,18 @@ static int fuzz(uint64_t seed, unsigned start, unsigned count, int verbose)
 			printf("\n");
 			fflush(stdout);
 		}
-		run(cpu, 20000);
+#ifdef FZLIMIT_FIXED
+		fz_limit = FZLIMIT_FIXED;
+#else
+		if (getenv("FZLIMIT")) fz_limit = atol(getenv("FZLIMIT"));
+#endif
+		if (fz_limit) {         /* (bisecting a case: exactly fz_limit instructions) */
+			g_exc = -1;
+			long c0 = cpui386_get_cycle(cpu);
+			while (!cpu->halt && g_exc < 0 && cpui386_get_cycle(cpu) - c0 < fz_limit)
+				cpui386_step(cpu, 1);
+		} else
+			run(cpu, 20000);
 		uint32_t st[16];
 		for (int i = 0; i < 8; i++) st[i] = cpu->gprx[i].r32;
 		st[8] = cpu_getflags(cpu);

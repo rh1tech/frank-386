@@ -38,18 +38,23 @@
 #ifndef JIT_THRESH
 #define JIT_THRESH      8u
 #endif
+#ifndef JIT_MAX_INSNS
 #define JIT_MAX_INSNS   32u
+#endif
 #define JIT_NO_CODE     0xFFFFu
 #define JIT_LIN_END     0x110000u        /* real mode's reach: 1 MB + the HMA */
 #define JIT_PAGES       (JIT_LIN_END >> 12)
 #define JIT_CHUNK_SH    7
 #define JIT_DROPPED     0x80u
 #define JIT_FALLS       0x40u   /* (count, compiled) it ends before an instruction it doesn't take */
+#define JIT_NINSNS      0x3fu   /* (count, compiled) its instructions at most */
+_Static_assert(JIT_MAX_INSNS <= JIT_NINSNS, "count's low bits");
 #define JIT_MAX_BYTES   240u    /* (len is a byte) */
 
 struct jit_ent {
 	uint32_t key;           /* the block's CS base >> 4 << 16 | IP (its code has IPs in it) */
-	uint8_t count;          /* entries until compiled; JIT_DROPPED: a store hit its code */
+	uint8_t count;          /* entries until compiled, then its instructions (JIT_NINSNS);
+				 * JIT_DROPPED: a store hit its code; JIT_FALLS */
 	uint8_t len;            /* the guest bytes it covers */
 	uint16_t off;           /* halfword offset + 1 into jit_code; 0 none; JIT_NO_CODE: can't */
 };
@@ -289,13 +294,15 @@ static bool __not_in_flash_func(jit_mem_slow)(CPUI386 *cpu, OptAddr *res, int rw
 		_ok = jit_mem_slow(cpu, (m), RWM, sg, addr, SIZE); \
 	_ok; })
 
-/* the E operand's memory (desc, x) into meml for width w; bails */
+/* the E operand's memory (desc, x): meml, its host address, for width w
+ * (RWM & 2: to be stored); bails */
 #define JIT_EM(RWM, w) \
-	OptAddr meml; \
+	uintptr_t meml; \
 	{ \
 		int seg; \
 		uword addr = jit_ea(cpu, d, x, &seg); \
-		if (!JIT_AT(&meml, RWM, seg, addr, 1 << (w))) \
+		meml = JIT_HP(seg, addr, 1 << (w), ((RWM) & 2) != 0); \
+		if (!meml) \
 			return 0; \
 	}
 
@@ -327,18 +334,19 @@ static inline __attribute__((always_inline)) int32_t jit_sx(uint32_t v, int w)
 #define JIT_E_GET(w, st) \
 	int rm = D_RM(d); \
 	bool mem = D_MOD(d) != 3; \
-	OptAddr meml; \
+	uintptr_t meml = 0; \
 	uint32_t v; \
 	if (mem) { \
 		int seg; \
 		uword addr = jit_ea(cpu, d, x, &seg); \
-		if (!JIT_AT(&meml, (st) ? 3 : 1, seg, addr, 1 << (w))) \
+		meml = JIT_HP(seg, addr, 1 << (w), (st) != 0); \
+		if (!meml) \
 			return 0; \
-		v = jit_lm(cpu, &meml, w); \
+		v = jit_rdh(meml, w); \
 	} else \
 		v = jit_lr(cpu, rm, w);
 #define JIT_E_PUT(w) do { \
-	if (mem) jit_sm(cpu, &meml, w, v); \
+	if (mem) jit_wrh(meml, w, v); \
 	else jit_sr(cpu, rm, w, v); \
 } while (0)
 #define lvb(a) ((u8)v)
@@ -347,6 +355,26 @@ static inline __attribute__((always_inline)) int32_t jit_sx(uint32_t v, int w)
 #define svw(a, x) (v = (u16)(x))
 #define lvd(a) ((u32)v)
 #define svd(a, x) (v = (u32)(x))
+
+#define JIT_SEGOFF(sg, f) (offsetof(CPUI386, seg) + (sg) * sizeof(((CPUI386 *)0)->seg[0]) + \
+			   offsetof(__typeof__(((CPUI386 *)0)->seg[0]), f))
+/* desc (r2) of a memory operand: [7:0] the offset of its segment's base in
+ * CPUI386, [10:8] size - 1, [14:12] the segment, bit 15 a store */
+#define JIT_MDESC(sg, size, wr) (JIT_SEGOFF(sg, base) | ((size) - 1) << 8 | (sg) << 12 | (wr) << 15)
+
+static uintptr_t jit_mem_c(CPUI386 *cpu, uword off, uint32_t desc);
+
+/* the host address of size bytes at sg:off (wr: to be stored), 0 when the
+ * slow path can't (the helper then bails); and access through it */
+#define JIT_HP(sg, off, size, wr) jit_mem_c(cpu, (off), JIT_MDESC(sg, size, wr))
+static inline __attribute__((always_inline)) uint32_t jit_rdh(uintptr_t h, int w)
+{
+	return w == 0 ? *(u8 *)h : w == 1 ? *(u16 *)h : *(u32 *)h;
+}
+static inline __attribute__((always_inline)) void jit_wrh(uintptr_t h, int w, uint32_t v)
+{
+	if (w == 0) *(u8 *)h = v; else if (w == 1) *(u16 *)h = v; else *(u32 *)h = v;
+}
 
 #define JH static int __not_in_flash_func
 /* the rarer helpers, in flash (SRAM is short): called through a register */
@@ -382,7 +410,7 @@ logic:
 /* ALU and TEST, every form: aux [3:0] the operation (8 TEST), bit 5 into G
  * (Gb,Eb / Gv,Ev), bit 6 the source is the immediate x (the accumulator
  * forms: desc mod 3, rm 0) */
-JH(jh_alu)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
+JHF jh_alu(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	int op = aux & 15, rm = D_RM(d), reg = D_REG(d), w = D_W(d);
 	bool tog = aux & 32;
@@ -397,7 +425,7 @@ JH(jh_alu)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 	}
 	bool st = !tog && op < 7;
 	JIT_EM(st ? 3 : 1, w)
-	uint32_t m = jit_lm(cpu, &meml, w);
+	uint32_t m = jit_rdh(meml, w);
 	if (tog) {
 		uint32_t r = jit_alu_core(cpu, op, y, m, w);
 		if (op < 7)
@@ -406,7 +434,7 @@ JH(jh_alu)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 	}
 	uint32_t r = jit_alu_core(cpu, op, m, y, w);
 	if (st)
-		jit_sm(cpu, &meml, w, r);
+		jit_wrh(meml, w, r);
 	return 1;
 }
 
@@ -421,12 +449,12 @@ JHF jh_mov(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 	}
 	if (aux == 1) {
 		JIT_EM(1, w)
-		jit_sr(cpu, reg, w, jit_lm(cpu, &meml, w));
+		jit_sr(cpu, reg, w, jit_rdh(meml, w));
 		return 1;
 	}
 	uint32_t v = aux == 2 ? x : jit_lr(cpu, reg, w);
 	JIT_EM(2, w)
-	jit_sm(cpu, &meml, w, v);
+	jit_wrh(meml, w, v);
 	return 1;
 }
 
@@ -439,7 +467,7 @@ JH(jh_movx)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 		v = jit_lr(cpu, D_RM(d), sw);
 	else {
 		JIT_EM(1, sw)
-		v = jit_lm(cpu, &meml, sw);
+		v = jit_rdh(meml, sw);
 	}
 	if (aux & 2)
 		v = jit_sx(v, sw);
@@ -463,13 +491,13 @@ JH(jh_incdec)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 }
 
 /* the stack (real mode: SS's B bit is clear, SP wraps at 64K); w 1 or 2 */
-static inline __attribute__((always_inline)) int jit_push(CPUI386 *cpu, uint32_t v, int w)
+static int __not_in_flash_func(jit_push)(CPUI386 *cpu, uint32_t v, int w)
 {
 	uword sp = (lreg16(4) - (1u << w)) & 0xffff;
-	OptAddr m;
-	if (!JIT_AT(&m, 2, SEG_SS, sp, 1 << w))
+	uintptr_t h = JIT_HP(SEG_SS, sp, 1 << w, 1);
+	if (!h)
 		return 0;
-	jit_sm(cpu, &m, w, v);
+	jit_wrh(h, w, v);
 	sreg16(4, sp);
 	return 1;
 }
@@ -486,10 +514,10 @@ JH(jh_pop)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 	(void)x;
 	int w = D_W(d);
 	uword sp = lreg16(4);
-	OptAddr m;
-	if (!JIT_AT(&m, 1, SEG_SS, sp, 1 << w))
+	uintptr_t h = JIT_HP(SEG_SS, sp, 1 << w, 0);
+	if (!h)
 		return 0;
-	uint32_t v = jit_lm(cpu, &m, w);
+	uint32_t v = jit_rdh(h, w);
 	sreg16(4, (sp + (1u << w)) & 0xffff);
 	jit_sr(cpu, aux & 7, w, v);     /* (POP SP: the popped value, as cpu_exec1) */
 	return 1;
@@ -579,7 +607,7 @@ JHF jh_sreg(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 			v = lreg16(D_RM(d));
 		else {
 			JIT_EM(1, 1)
-			v = laddr16(&meml);
+			v = *(u16 *)meml;
 		}
 		return set_seg(cpu, D_REG(d), v);
 	}
@@ -588,17 +616,17 @@ JHF jh_sreg(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 			sreg16(D_RM(d), cpu->seg[D_REG(d)].sel);
 		else {
 			JIT_EM(2, 1)
-			saddr16(&meml, cpu->seg[D_REG(d)].sel);
+			*(u16 *)meml = cpu->seg[D_REG(d)].sel;
 		}
 		return 1;
 	case 2:
 		return jit_push(cpu, cpu->seg[sg].sel, w);
 	case 3: {
 		uword sp = lreg16(4);
-		OptAddr m;
-		if (!JIT_AT(&m, 1, SEG_SS, sp, 1 << w))
+		uintptr_t h = JIT_HP(SEG_SS, sp, 1 << w, 0);
+		if (!h)
 			return 0;
-		uint32_t v = jit_lm(cpu, &m, w);
+		uint32_t v = jit_rdh(h, w);
 		if (!set_seg(cpu, sg, v))
 			return 0;
 		sreg16(4, (sp + (1u << w)) & 0xffff);
@@ -607,11 +635,11 @@ JHF jh_sreg(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 	default: {                              /* LES LDS LFS LGS */
 		int seg;
 		uword addr = jit_ea(cpu, d, x, &seg);
-		OptAddr mo, ms;
-		if (!JIT_AT(&mo, 1, seg, addr, 1 << w) || !JIT_AT(&ms, 1, seg, addr + (1u << w), 2))
+		uintptr_t h = JIT_HP(seg, addr, (1 << w) + 2, 0);
+		if (!h)
 			return 0;
-		uint32_t off = jit_lm(cpu, &mo, w);
-		if (!set_seg(cpu, sg, laddr16(&ms)))
+		uint32_t off = jit_rdh(h, w);
+		if (!set_seg(cpu, sg, *(u16 *)(h + (1 << w))))
 			return 0;
 		jit_sr(cpu, D_REG(d), w, off);
 		return 1;
@@ -621,16 +649,16 @@ JHF jh_sreg(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 
 /* CALL ptr16:16|32: aux = the selector | the IP after it << 16, x = the
  * offset, width D_W; the stack's slots checked first, as CALLFAR */
-JHF jh_callf(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
+JH(jh_callf)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	int w = D_W(d), sz = 1 << w;
 	uword sp = lreg16(4);
-	OptAddr m1, m2;
-	if (!JIT_AT(&m1, 2, SEG_SS, (sp - sz) & 0xffff, sz) || !JIT_AT(&m2, 2, SEG_SS, (sp - 2 * sz) & 0xffff, sz))
+	uintptr_t h1 = JIT_HP(SEG_SS, (sp - sz) & 0xffff, sz, 1), h2 = JIT_HP(SEG_SS, (sp - 2 * sz) & 0xffff, sz, 1);
+	if (!h1 || !h2)
 		return 0;
 	sreg16(4, (sp - 2 * sz) & 0xffff);
-	jit_sm(cpu, &m1, w, cpu->seg[SEG_CS].sel);
-	jit_sm(cpu, &m2, w, aux >> 16);
+	jit_wrh(h1, w, cpu->seg[SEG_CS].sel);
+	jit_wrh(h2, w, aux >> 16);
 	if (!set_seg(cpu, SEG_CS, aux & 0xffff))
 		return 0;
 	cpu->next_ip = x & 0xffff;
@@ -638,16 +666,16 @@ JHF jh_callf(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 }
 
 /* RETF [imm16] (aux = imm16), width D_W, as RETFARw */
-JHF jh_retf(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
+JH(jh_retf)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	(void)x;
 	int w = D_W(d), sz = 1 << w;
 	uword sp = lreg16(4);
-	OptAddr m1, m2;
-	if (!JIT_AT(&m1, 1, SEG_SS, sp, sz) || !JIT_AT(&m2, 1, SEG_SS, (sp + sz) & 0xffff, sz))
+	uintptr_t h1 = JIT_HP(SEG_SS, sp, sz, 0), h2 = JIT_HP(SEG_SS, (sp + sz) & 0xffff, sz, 0);
+	if (!h1 || !h2)
 		return 0;
-	uword ip = jit_lm(cpu, &m1, w);
-	if (!set_seg(cpu, SEG_CS, jit_lm(cpu, &m2, w)))
+	uword ip = jit_rdh(h1, w);
+	if (!set_seg(cpu, SEG_CS, jit_rdh(h2, w)))
 		return 0;
 	sreg16(4, (sp + 2 * sz + aux) & 0xffff);
 	cpu->next_ip = ip & 0xffff;
@@ -659,48 +687,38 @@ JHF jh_retf(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 JH(jh_ff)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	int op = D_REG(d), w = D_W(d), sz = 1 << w;
+	bool far = op == 3 || op == 5;
 	uint32_t v, sel = 0;
 	if (D_MOD(d) == 3) {
-		if (op == 3 || op == 5)
+		if (far)
 			return 0;
 		v = jit_lr(cpu, D_RM(d), w);
 	} else {
 		int seg;
 		uword addr = jit_ea(cpu, d, x, &seg);
-		OptAddr m, ms;
-		if (!JIT_AT(&m, 1, seg, addr, sz))
+		uintptr_t h = JIT_HP(seg, addr, far ? sz + 2 : sz, 0);
+		if (!h)
 			return 0;
-		if ((op == 3 || op == 5) && !JIT_AT(&ms, 1, seg, addr + sz, 2))
-			return 0;
-		v = jit_lm(cpu, &m, w);
-		if (op == 3 || op == 5)
-			sel = laddr16(&ms);
+		v = jit_rdh(h, w);
+		if (far)
+			sel = *(u16 *)(h + sz);
 	}
-	uword sp = lreg16(4);
-	OptAddr m1, m2;
-	switch (op) {
-	case 6:                                 /* PUSH */
+	if (op == 6)
 		return jit_push(cpu, v, w);
-	case 2:                                 /* CALL near */
-		if (!jit_push(cpu, aux, w))
-			return 0;
-		/* fall through */
-	case 4:                                 /* JMP near */
-		cpu->next_ip = v & 0xffff;
-		return 1;
-	case 3:                                 /* CALL far */
-		if (!JIT_AT(&m1, 2, SEG_SS, (sp - sz) & 0xffff, sz) || !JIT_AT(&m2, 2, SEG_SS, (sp - 2 * sz) & 0xffff, sz))
+	if (op == 3) {                          /* CALL far: CS, IP */
+		uword sp = lreg16(4);
+		uintptr_t h1 = JIT_HP(SEG_SS, (sp - sz) & 0xffff, sz, 1), h2 = JIT_HP(SEG_SS, (sp - 2 * sz) & 0xffff, sz, 1);
+		if (!h1 || !h2)
 			return 0;
 		sreg16(4, (sp - 2 * sz) & 0xffff);
-		jit_sm(cpu, &m1, w, cpu->seg[SEG_CS].sel);
-		jit_sm(cpu, &m2, w, aux);
-		/* fall through */
-	default:                                /* JMP far */
-		if (!set_seg(cpu, SEG_CS, sel))
-			return 0;
-		cpu->next_ip = v & 0xffff;
-		return 1;
-	}
+		jit_wrh(h1, w, cpu->seg[SEG_CS].sel);
+		jit_wrh(h2, w, aux);
+	} else if (op == 2 && !jit_push(cpu, aux, w))
+		return 0;
+	if (far && !set_seg(cpu, SEG_CS, sel))
+		return 0;
+	cpu->next_ip = v & 0xffff;
+	return 1;
 }
 
 /* x87, D8..DF (aux = the opcode - D8): fpu.c's, as cpu_exec1's ESC(); a
@@ -774,10 +792,10 @@ JH(jh_ret)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	int w = D_W(d) == 2 ? 2 : 1;
 	uword sp = lreg16(4);
-	OptAddr m;
-	if (!JIT_AT(&m, 1, SEG_SS, sp, 1 << w))
+	uintptr_t h = JIT_HP(SEG_SS, sp, 1 << w, 0);
+	if (!h)
 		return 0;
-	cpu->next_ip = jit_lm(cpu, &m, w) & 0xffff;
+	cpu->next_ip = jit_rdh(h, w) & 0xffff;
 	sreg16(4, (sp + (1u << w) + aux) & 0xffff);
 	return 1;
 }
@@ -975,9 +993,18 @@ static int jit_cck_of(int op)
  * ADC/SBB (they read CF) are left to the helper */
 static int jit_nat_alu_ops(int op, int w);
 
+/* can ADC/SBB be native here (CF from the known kind of the last flag setter)? */
+static inline bool jit_cf_known(void)
+{
+#ifdef JIT_NO_NATADC
+	return false;
+#endif
+	return jit_cck == JCC_LOGIC || jit_cck == JCC_SUB || jit_cck == JCC_ADD || jit_cck == JCC_INCDEC;
+}
+
 static bool jit_nat_alu(int op, int w, int dst, int src, bool imm, uint32_t ival)
 {
-	if (op == 2 || op == 3)
+	if ((op == 2 || op == 3) && !jit_cf_known())
 		return false;
 	jit_ldg(0, dst, w, true);
 	if (imm)
@@ -995,6 +1022,42 @@ static bool jit_nat_alu(int op, int w, int dst, int src, bool imm, uint32_t ival
 static int jit_nat_alu_ops(int op, int w)
 {
 	int res, cc;
+	if (op == 2 || op == 3) {
+		/* ADC/SBB (ACOP_helper): r2 = CF as get_CF makes it (jit_cf_known) */
+		const uint32_t fl = offsetof(CPUI386, flags);
+		switch (jit_cck) {
+		case JCC_LOGIC:
+			jit_h(0x2200);                          /* movs r2, #0 */
+			break;
+		case JCC_INCDEC:
+			jit_h(0x6800 | (fl >> 2) << 6 | 4 << 3 | 2);    /* ldr r2, [r4, #flags] */
+			jit_h(0xF002); jit_h(0x0201);           /* and r2, r2, #CF */
+			break;
+		default:                                /* SUB: src1 < src2; ADD: dst < src2 */
+			jit_ldr(2, jit_cck == JCC_SUB ? offsetof(CPUI386, cc.src1) : offsetof(CPUI386, cc.dst));
+			jit_ldr(3, offsetof(CPUI386, cc.src2));
+			jit_h(0x429A);                          /* cmp r2, r3 */
+			jit_h(0xBF34);                          /* ite lo */
+			jit_h(0x2201);                          /* movlo r2, #1 */
+			jit_h(0x2200);                          /* movhs r2, #0 */
+			break;
+		}
+		jit_h(op == 2 ? 0x1843 : 0x1A43);       /* adds / subs r3, r0, r1 */
+		jit_h(op == 2 ? 0x189B : 0x1A9B);       /* adds / subs r3, r3, r2 */
+		if (w < 2)
+			jit_h(w == 0 ? 0xB25B : 0xB21B);        /* sxtb / sxth r3, r3 */
+		jit_str(0, offsetof(CPUI386, cc.src1));
+		jit_str(1, offsetof(CPUI386, cc.src2));
+		jit_str(3, offsetof(CPUI386, cc.dst));
+		/* cc.op: CF ? CC_ADC : CC_ADD, CF ? CC_SBB : CC_SUB */
+		_Static_assert(CC_ADD == CC_ADC + 1 && CC_SUB == CC_SBB + 1, "rsb");
+		jit_h(0xF1C2); jit_h(0x0200 | (op == 2 ? CC_ADD : CC_SUB));    /* rsb r2, r2, #op */
+		jit_str(2, offsetof(CPUI386, cc.op));
+		jit_movw(2, CF | PF | AF | ZF | SF | OF, false);
+		jit_str(2, offsetof(CPUI386, cc.mask));
+		jit_cck = JCC_DST;
+		return 3;
+	}
 	uint32_t mask;
 	switch (op) {
 	case 1: jit_h(0x4308); res = 0; cc = CC_OR; break;      /* orrs r0, r1 */
@@ -1024,12 +1087,60 @@ static void jit_nat_mem_begin(uint32_t d, uint32_t x, int size, bool wr, unsigne
 static void jit_ld12(int rt, int w, bool sx);
 static void jit_st12(int rt, int w);
 
+/* SHL/SHR/SAR (group 2 /4 /5 /7) of register r, or of memory (mem: as
+ * jit_nat_incdec), by a constant y, 1..31 (SHL: y <= the width): SHL_helper,
+ * SHR_helper, SAR_helper. false: the helper. */
+static bool jit_nat_shift(int op, int y, int r, int w, bool mem, uint32_t d, uint32_t x, unsigned k, uword ip)
+{
+	int bits = 8 << w;
+#ifdef JIT_NO_NATSHIFT
+	return false;
+#endif
+	if (y < 1 || y > 31 || (op != 4 && op != 5 && op != 7) || (op == 4 && y > bits))
+		return false;
+	if (mem) {
+		jit_nat_mem_begin(d, x, 1 << w, true, k, ip);
+		jit_ld12(0, w, op == 7);
+	} else
+		jit_ldg(0, r, w, op == 7);
+	int lsb = op == 4 ? bits - y : y - 1;
+	jit_h(0xF3C0); jit_h((lsb >> 2) << 12 | 2 << 8 | (lsb & 3) << 6);      /* ubfx r2, r0, #lsb, #1 */
+	if (op == 4) {
+		jit_h(0x0000 | y << 6 | 0 << 3 | 1);           /* lsls r1, r0, #y */
+		if (w < 2)
+			jit_h(w == 0 ? 0xB249 : 0xB209);        /* sxtb / sxth r1, r1 */
+	} else if (op == 5) {
+		if (w < 2) {
+			jit_h(w == 0 ? 0xB243 : 0xB203);        /* sxtb / sxth r3, r0 */
+			jit_str(3, offsetof(CPUI386, cc.src1));
+		} else
+			jit_str(0, offsetof(CPUI386, cc.src1));
+		jit_h(0x0800 | y << 6 | 0 << 3 | 1);           /* lsrs r1, r0, #y */
+	} else
+		jit_h(0x1000 | y << 6 | 0 << 3 | 1);           /* asrs r1, r0, #y */
+	jit_str(1, offsetof(CPUI386, cc.dst));
+	jit_str(2, offsetof(CPUI386, cc.dst2));
+	jit_h(0x2300 | (op == 4 ? CC_SHL : op == 5 ? CC_SHR : CC_SAR));
+	jit_str(3, offsetof(CPUI386, cc.op));
+	jit_movw(3, CF | PF | ZF | SF | OF, false);
+	jit_str(3, offsetof(CPUI386, cc.mask));
+	if (mem)
+		jit_st12(1, w);
+	else
+		jit_stg(1, r, w);
+	jit_cck = JCC_NONE;
+	return true;
+}
+
 /* INC/DEC (INCDEC_helper) of register r, or of memory (mem: desc d, disp x;
  * k, ip as jit_nat_mem_begin's), width w, when the kind of what set the
  * flags last is known (jit_cck): CF is saved into cpu->flags as get_CF would
  * make it; false: the helper */
 static bool jit_nat_incdec(int r, bool dec, int w, bool mem, uint32_t d, uint32_t x, unsigned k, uword ip)
 {
+#ifdef JIT_NO_CCK
+	jit_cck = JCC_NONE;
+#endif
 	const uint32_t fl = offsetof(CPUI386, flags);
 	if (jit_cck != JCC_INCDEC && jit_cck != JCC_LOGIC && jit_cck != JCC_SUB && jit_cck != JCC_ADD)
 		return false;
@@ -1097,6 +1208,9 @@ static void jit_nat_take_if(int c)
 /* Jcc on the flags kind jit_cck, x86 condition cc: false if it can't */
 static bool jit_nat_jcc(int cc, unsigned k, uword next, uword to)
 {
+#ifdef JIT_NO_CCK
+	jit_cck = JCC_NONE;
+#endif
 	static const int8_t sub[16] = { -1, -1, 3, 2, 0, 1, 9, 8, 4, 5, -1, -1, 11, 10, 13, 12 };
 	/* (CF = 0: B never, AE always; BE = E; A = NE) */
 	static const int8_t logic[16] = { -1, -1, 16, 17, 0, 1, 0, 1, 4, 5, -1, -1, 11, 10, 13, 12 };
@@ -1143,8 +1257,6 @@ static void jit_nat_loop(bool jcxz, unsigned k, uword next, uword to)
  * (push {r4, lr} at its start) and returns to jit_enter with r0 = the
  * instructions done; next_ip is set. */
 
-#define JIT_SEGOFF(sg, f) (offsetof(CPUI386, seg) + (sg) * sizeof(((CPUI386 *)0)->seg[0]) + \
-			   offsetof(__typeof__(((CPUI386 *)0)->seg[0]), f))
 
 /* (the TLB entry's size: tlb_entry's pad, i386.h) */
 #if UINTPTR_MAX == 0xffffffffu && (FX_KERNEL || !defined(PICO_ON_DEVICE))
@@ -1155,9 +1267,6 @@ _Static_assert(sizeof(struct tlb_entry) == 32, "jit_mem_rd's index");
 _Static_assert(sizeof(struct tlb_entry) == 28, "jit_mem_rd's index");
 #endif
 
-/* desc (r2) of a memory operand: [7:0] the offset of its segment's base in
- * CPUI386, [10:8] size - 1, [14:12] the segment, bit 15 a store */
-#define JIT_MDESC(sg, size, wr) (JIT_SEGOFF(sg, base) | ((size) - 1) << 8 | (sg) << 12 | (wr) << 15)
 
 /* the host address of a memory operand (r1 = offset, r2 = desc), or 0: the
  * slow path couldn't (an I/O page, across pages, a store into compiled code,
@@ -1599,7 +1708,7 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		if (D_MOD(d) == 3 && jit_nat_alu(op, w, (b & 2) ? D_REG(d) : D_RM(d),
 						 (b & 2) ? D_RM(d) : D_REG(d), false, 0))
 			NATIVE();
-		if (D_MOD(d) != 3 && op != 2 && op != 3) {
+		if (D_MOD(d) != 3 && ((op != 2 && op != 3) || jit_cf_known())) {
 			bool tog = b & 2;
 			jit_nat_mem_begin(d, x, 1 << w, !tog && op < 7, k, ip);
 			if (tog) { jit_ldg(0, D_REG(d), w, true); jit_ld12(1, w, true); }
@@ -1724,7 +1833,7 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		if (D_MOD(d) == 3 && jit_nat_alu(D_REG(d), w, D_RM(d), 0, true, i))
 			NATIVE();
 		int op = D_REG(d);
-		if (D_MOD(d) != 3 && op != 2 && op != 3)
+		if (D_MOD(d) != 3 && ((op != 2 && op != 3) || jit_cf_known()))
 			MEM_ALU_IMM(op, i);
 		SETX(i);
 		CALL(jh_alu, D_REG(d) | 64, false);
@@ -1805,12 +1914,22 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 	if (b >= 0xb0 && b <= 0xb7) { jit_nat_mov_ri(b & 7, IMM(0), 0); NATIVE(); }
 	if (b >= 0xb8 && b <= 0xbf) { jit_nat_mov_ri(b & 7, IMM(wv), wv); NATIVE(); }
 	if (b == 0xc0 || b == 0xc1) {
-		W(b & 1 ? wv : 0);
+		int w = b & 1 ? wv : 0;
+		W(w);
 		MODRM();
 		u8 i = p[n++];
+		if (jit_nat_shift(D_REG(d), i & 0x1f, D_RM(d), w, D_MOD(d) != 3, d, x, k, ip))
+			NATIVE();
 		CALL(jh_shift, 2 | (uint32_t)i << 8, false);
 	}
-	if (b >= 0xd0 && b <= 0xd3) { W(b & 1 ? wv : 0); MODRM(); CALL(jh_shift, (b >> 1) & 1, false); }
+	if (b >= 0xd0 && b <= 0xd3) {
+		int w = b & 1 ? wv : 0;
+		W(w);
+		MODRM();
+		if (b <= 0xd1 && jit_nat_shift(D_REG(d), 1, D_RM(d), w, D_MOD(d) != 3, d, x, k, ip))
+			NATIVE();
+		CALL(jh_shift, (b >> 1) & 1, false);
+	}
 	if (b == 0xc2 || b == 0xc3) {
 		W(wv);
 		uint32_t i = b == 0xc2 ? IMM(1) : 0;
@@ -1962,7 +2081,8 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 }
 
 /* compile the block at CS:IP (linear lin); its halfword offset + 1, or 0 */
-static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, uword ip, uint8_t *len, bool *falls)
+static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, uword ip, uint8_t *len, bool *falls,
+						   unsigned *ninsns)
 {
 	if (lin + 0x1000 > JIT_LIN_END)
 		return 0;
@@ -2004,6 +2124,7 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 		}
 	}
 	*falls = !ended;
+	*ninsns = k;
 	if (!k || jit_full) {
 		jit_pos = start;
 		return 0;
@@ -2081,13 +2202,17 @@ static int __not_in_flash_func(jit_enter)(CPUI386 *cpu, int budget, bool *stop)
 			if ((++e->count & ~JIT_DROPPED) < JIT_THRESH)
 				break;
 			bool f = false;
-			uint32_t o = jit_compile(cpu, lin, ip, &e->len, &f);
+			unsigned ni = 0;
+			uint32_t o = jit_compile(cpu, lin, ip, &e->len, &f, &ni);
 			e->off = o ? o : JIT_NO_CODE;
 			if (!o)
 				break;
-			e->count = (e->count & JIT_DROPPED) | (f ? JIT_FALLS : 0);
+			e->count = (e->count & JIT_DROPPED) | (f ? JIT_FALLS : 0) | ni;
 		}
 		if (e->off == JIT_NO_CODE)
+			break;
+		/* (the slice's count exactly, as the interpreter's: the rest is its) */
+		if ((int)(e->count & JIT_NINSNS) > budget - total)
 			break;
 		jit_block fn = (jit_block)(jit_addr(e->off - 1) | 1);
 		uint32_t n = fn(cpu);
