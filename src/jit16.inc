@@ -36,7 +36,7 @@
 #endif
 #define JIT_TAB_N       512u
 #ifndef JIT_THRESH
-#define JIT_THRESH      8u
+#define JIT_THRESH      32u
 #endif
 #ifndef JIT_MAX_INSNS
 #define JIT_MAX_INSNS   32u
@@ -410,7 +410,7 @@ logic:
 /* ALU and TEST, every form: aux [3:0] the operation (8 TEST), bit 5 into G
  * (Gb,Eb / Gv,Ev), bit 6 the source is the immediate x (the accumulator
  * forms: desc mod 3, rm 0) */
-JHF jh_alu(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
+JH(jh_alu)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	int op = aux & 15, rm = D_RM(d), reg = D_REG(d), w = D_W(d);
 	bool tog = aux & 32;
