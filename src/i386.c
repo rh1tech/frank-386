@@ -2931,6 +2931,11 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 #define xdir16 int dir = (cpu->flags & DF) ? -2 : 2;
 #define xdir32 int dir = (cpu->flags & DF) ? -4 : 4;
 
+/* (a string instruction's stores to one page, written past translate: the
+ * JIT's code there is dropped by the whole range, jit16.inc) */
+#define JIT_NOTE_STR(addr1, count, dir) \
+	jit_note_write((dir) > 0 ? (addr1) : (addr1) + ((count) - 1) * (dir), (count) * ((dir) > 0 ? (dir) : -(dir)))
+
 #define STOS_helper2(BIT, ABIT) \
 	OptAddr memld; \
 	uword cx = lreg ## ABIT(1); \
@@ -2950,6 +2955,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 		else countd = 1 + (memld.addr1 & 4095) / (BIT / 8); \
 		if (countd < count) \
 			count = countd; \
+		JIT_NOTE_STR(memld.addr1, count, dir); \
 		for (uword i = 0; i <= count - 1; i++) { \
 			saddr ## BIT(&memld, ax); \
 			memld.addr1 += dir; \
@@ -3073,6 +3079,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 				continue; \
 			} \
 		} \
+		JIT_NOTE_STR(memld.addr1, count, dir); \
 		for (uword i = 0; i <= count - 1; i++) { \
 			store ## BIT(cpu, &memld, load ## BIT(cpu, &memls)); \
 			memld.addr1 += dir; \
@@ -3177,6 +3184,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 				memld.addr1, BIT / 8, count); \
 			if (count1 > 0) { \
 				count = count1; \
+				JIT_NOTE_STR(memld.addr1, count, dir); \
 				sreg ## ABIT(7, lreg ## ABIT(7) + count * dir); \
 				sreg ## ABIT(1, cx - count); \
 				cx = lreg ## ABIT(1); \

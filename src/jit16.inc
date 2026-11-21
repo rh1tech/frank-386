@@ -736,7 +736,7 @@ JH(jh_esc)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 }
 
 /* the one-byte flag and conversion instructions: aux = the opcode */
-JHF jh_misc(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
+JH(jh_misc)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	(void)x;
 	bool o32 = D_W(d) == 2;
@@ -752,6 +752,10 @@ JHF jh_misc(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 	case 0xf5: { int cf = get_CF(cpu); SET_BIT(cpu->flags, !cf, CF); cpu->cc.mask &= ~CF; break; }  /* CMC */
 	case 0xfc: cpu->flags &= ~DF; break;                             /* CLD */
 	case 0xfd: cpu->flags |= DF; break;                              /* STD */
+	case 0x9b:                                                       /* WAIT: #NM, as WAIT() */
+		if ((cpu->cr0 & 0xa) == 0xa)
+			return 0;
+		break;
 	default: break;                                                  /* NOP */
 	}
 	return 1;
@@ -1906,7 +1910,20 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		if (D_MOD(d) == 3) return 0;
 		CALL(jh_lea, 0, false);
 	}
-	if (b == 0x90 || b == 0x98 || b == 0x99 || b == 0xf5 || (b >= 0xf8 && b <= 0xf9) || b == 0xfc || b == 0xfd) {
+	if (b == 0x90)                                       /* NOP */
+		NATIVE();
+	if (b == 0x98) {                                     /* CBW, CWDE */
+		jit_ldg(0, 0, wv - 1, true);
+		jit_stg(0, 0, wv);
+		NATIVE();
+	}
+	if (b == 0x99) {                                     /* CWD, CDQ */
+		jit_ldg(0, 0, wv, true);
+		jit_h(0x1000 | (wv == 2 ? 31 : 15) << 6 | 0 << 3 | 0);         /* asrs r0, r0, #15|31 */
+		jit_stg(0, 2, wv);
+		NATIVE();
+	}
+	if (b == 0x9b || b == 0xf5 || (b >= 0xf8 && b <= 0xf9) || b == 0xfc || b == 0xfd) {
 		W(wv);
 		CALL(jh_misc, b, false);
 	}
