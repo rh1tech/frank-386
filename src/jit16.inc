@@ -1254,13 +1254,50 @@ static void jit_st12(int rt, int w)
 /* an instruction's native memory operand: r12 = its host address (k: the
  * instructions before it, ip its own; a miss the slow path can't take ends
  * the block before it, in jit_mem_tramp) */
-static void jit_nat_mem_begin(uint32_t d, uint32_t x, int size, bool wr, unsigned k, uword ip)
+static void jit_nat_addr(int sg, int size, bool wr, unsigned k, uword ip)
 {
-	jit_nat_off(d, x);
-	jit_movw(2, jit_ea_seg(d) | (wr ? 8 : 0) | (size == 4 ? 2 : size == 2 ? 1 : 0) << 4, false);
+	jit_movw(2, sg | (wr ? 8 : 0) | (size == 4 ? 2 : size == 2 ? 1 : 0) << 4, false);
 	jit_imm(3, ip | k << 16);
 	jit_bl((uintptr_t)jit_mem_tramp);
 	jit_h(0x4684);                          /* mov r12, r0 */
+}
+
+static void jit_nat_mem_begin(uint32_t d, uint32_t x, int size, bool wr, unsigned k, uword ip)
+{
+	jit_nat_off(d, x);
+	jit_nat_addr(jit_ea_seg(d), size, wr, k, ip);
+}
+
+/* r12 = SS:SP - size (push) or SS:SP (pop), SP unchanged yet */
+static void jit_nat_stack(bool push, int size, unsigned k, uword ip)
+{
+	jit_h(0x8800 | (4 * 2) << 6 | 4 << 3 | 1);             /* ldrh r1, [r4, #SP] */
+	if (push) {
+		jit_h(0x3900 | size);                           /* subs r1, #size */
+		jit_h(0xB289);                                  /* uxth r1, r1 */
+	}
+	jit_nat_addr(SEG_SS, size, push, k, ip);
+}
+
+/* SP += delta (16 bits) */
+static void jit_nat_sp(int delta)
+{
+	jit_h(0x8800 | (4 * 2) << 6 | 4 << 3 | 1);             /* ldrh r1, [r4, #SP] */
+	jit_h(delta < 0 ? 0x3900 | -delta : 0x3100 | delta);   /* subs / adds r1, #|delta| */
+	jit_h(0x8000 | (4 * 2) << 6 | 4 << 3 | 1);             /* strh r1, [r4, #SP] */
+}
+
+/* segment register sg (not CS, SS) = r0, as set_seg in real mode */
+static void jit_nat_setseg(int sg)
+{
+	jit_h(0xB280);                                          /* uxth r0, r0 */
+	jit_str(0, JIT_SEGOFF(sg, sel));
+	jit_h(0x0101);                                          /* lsls r1, r0, #4 */
+	jit_str(1, JIT_SEGOFF(sg, base));
+	jit_movw(2, 0xffff, false);
+	jit_str(2, JIT_SEGOFF(sg, limit));
+	jit_h(0x2300);                                          /* movs r3, #0 */
+	jit_str(3, JIT_SEGOFF(sg, flags));
 }
 
 /* ---- the instructions the compiler doesn't take: one cpu_exec1 step each ---- */
@@ -1489,10 +1526,28 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 			NATIVE();
 		CALL(jh_incdec, (b & 7) | (b & 8) | 32, false);
 	}
-	if (b >= 0x50 && b <= 0x57) { W(wv); CALL(jh_push, b & 7, false); }
-	if (b >= 0x58 && b <= 0x5f) { W(wv); CALL(jh_pop, b & 7, false); }
-	if (b == 0x68) { W(wv); SETX(IMM(wv)); CALL(jh_push, 0x100, false); }
-	if (b == 0x6a) { W(wv); SETX((uint32_t)(int32_t)(s8)p[n]); n++; CALL(jh_push, 0x100, false); }
+	if (b >= 0x50 && b <= 0x57) {                        /* PUSH r */
+		jit_nat_stack(true, 1 << wv, k, ip);
+		jit_ldg(0, b & 7, wv, false);
+		jit_st12(0, wv);
+		jit_nat_sp(-(1 << wv));
+		NATIVE();
+	}
+	if (b >= 0x58 && b <= 0x5f) {                        /* POP r (POP SP: the popped value) */
+		jit_nat_stack(false, 1 << wv, k, ip);
+		jit_ld12(0, wv, false);
+		jit_nat_sp(1 << wv);
+		jit_stg(0, b & 7, wv);
+		NATIVE();
+	}
+	if (b == 0x68 || b == 0x6a) {                        /* PUSH imm */
+		uint32_t i = b == 0x68 ? IMM(wv) : (uint32_t)(int32_t)(s8)p[n++];
+		jit_nat_stack(true, 1 << wv, k, ip);
+		jit_imm(0, i);
+		jit_st12(0, wv);
+		jit_nat_sp(-(1 << wv));
+		NATIVE();
+	}
 	if ((b >= 0x70 && b <= 0x7f) || b == 0xeb || (b >= 0xe0 && b <= 0xe3)) {
 		if (o32 || a32)
 			return 0;
@@ -1660,14 +1715,51 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		int sg = D_REG(d);
 		if (sg > SEG_GS || (b == 0x8e && (sg == SEG_CS || sg == SEG_SS)))
 			return 0;
-		CALL(jh_sreg, b == 0x8e ? 0 : 1, false);
+		if (b == 0x8e) {
+			if (D_MOD(d) == 3)
+				jit_ldg(0, D_RM(d), 1, false);
+			else {
+				jit_nat_mem_begin(d, x, 2, false, k, ip);
+				jit_ld12(0, 1, false);
+			}
+			jit_nat_setseg(sg);
+		} else {
+			if (D_MOD(d) != 3)
+				jit_nat_mem_begin(d, x, 2, true, k, ip);
+			jit_ldr(0, JIT_SEGOFF(sg, sel));
+			if (D_MOD(d) == 3)
+				jit_stg(0, D_RM(d), 1);
+			else
+				jit_st12(0, 1);
+		}
+		NATIVE();
 	}
-	if (b == 0x06 || b == 0x0e || b == 0x16 || b == 0x1e) { W(wv); CALL(jh_sreg, 2 | (b >> 3) << 8, false); }
-	if (b == 0x07 || b == 0x1f) { W(wv); CALL(jh_sreg, 3 | (b >> 3) << 8, false); }
+	if (b == 0x06 || b == 0x0e || b == 0x16 || b == 0x1e) {     /* PUSH Sreg */
+		jit_nat_stack(true, 1 << wv, k, ip);
+		jit_ldr(0, JIT_SEGOFF(b >> 3, sel));
+		jit_st12(0, wv);
+		jit_nat_sp(-(1 << wv));
+		NATIVE();
+	}
+	if (b == 0x07 || b == 0x1f) {                        /* POP ES, DS */
+		jit_nat_stack(false, 1 << wv, k, ip);
+		jit_ld12(0, wv, false);
+		jit_nat_sp(1 << wv);
+		jit_nat_setseg(b >> 3);
+		NATIVE();
+	}
 	if (b == 0xc4 || b == 0xc5) {                        /* LES, LDS */
 		W(wv);
 		MODRM();
 		if (D_MOD(d) == 3) return 0;
+		if (!o32) {                             /* (one 4-byte read: offset, selector) */
+			jit_nat_mem_begin(d, x, 4, false, k, ip);
+			jit_h(0xF8BC); jit_h(0 << 12 | 2);      /* ldrh.w r0, [r12, #2] */
+			jit_nat_setseg(b == 0xc4 ? SEG_ES : SEG_DS);
+			jit_ld12(0, 1, false);
+			jit_stg(0, D_REG(d), 1);
+			NATIVE();
+		}
 		CALL(jh_sreg, 4 | (b == 0xc4 ? SEG_ES : SEG_DS) << 8, false);
 	}
 	if (b == 0xc6 || b == 0xc7) {
