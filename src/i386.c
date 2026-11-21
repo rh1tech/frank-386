@@ -689,7 +689,7 @@ static inline bool __attribute__((always_inline)) plain_page(CPUI386 *cpu, uword
 static inline bool jit_page_marked(uword page);
 static void jit_flush(void) __attribute__((unused));
 static void jit_inval(uword lin, uword len);
-static int jit_enter(CPUI386 *cpu, int budget, bool *stop);
+static int jit_enter(CPUI386 *cpu, int budget, bool add, bool *stop);
 #endif
 
 static inline void tlb_tag_identity(CPUI386 *cpu, uword laddr)
