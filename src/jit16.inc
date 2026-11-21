@@ -32,9 +32,16 @@
  */
 
 #ifndef JIT_CACHE_BYTES
-#define JIT_CACHE_BYTES (24 * 1024)
+#define JIT_CACHE_BYTES (28 * 1024)
 #endif
 #define JIT_TAB_N       512u
+#ifndef JIT_STATS                       /* (per block run: off on the board unless profiling) */
+#if defined(PICO_ON_DEVICE) && !JIT_PROF
+#define JIT_STATS 0
+#else
+#define JIT_STATS 1
+#endif
+#endif
 #ifndef JIT_THRESH
 #define JIT_THRESH      32u
 #endif
@@ -1209,9 +1216,12 @@ static void jit_nat_take_if(int c)
 	jit_h(0x4661);                          /* mov r1, r12 */
 }
 
-/* Jcc on the flags kind jit_cck, x86 condition cc: false if it can't */
-static bool jit_nat_jcc(int cc, unsigned k, uword next, uword to)
+/* Jcc on the flags kind jit_cck, x86 condition cc: 1 native, the block goes
+ * on (the taken path leaves it); 2 native, the block ends (always taken); 0
+ * the helper's */
+static int jit_nat_jcc(int cc, unsigned k, uword next, uword to)
 {
+	(void)next;
 #ifdef JIT_NO_CCK
 	jit_cck = JCC_NONE;
 #endif
@@ -1222,13 +1232,14 @@ static bool jit_nat_jcc(int cc, unsigned k, uword next, uword to)
 	int c = jit_cck == JCC_SUB ? sub[cc] : jit_cck == JCC_LOGIC ? logic[cc] :
 		jit_cck == JCC_DST || jit_cck == JCC_ADD || jit_cck == JCC_INCDEC ? dst[cc] : -1;
 	if (c < 0)
-		return false;
-	if (c >= 16) {
+		return 0;
+	if (c == 16)                            /* never taken: the block goes on */
+		return 1;
+	if (c == 17) {                          /* always: a jump */
 		jit_h(0x2000 | (k + 1));
-		jit_movw(1, c == 16 ? next : to, false);
-		return true;
+		jit_movw(1, to, false);
+		return 2;
 	}
-	jit_nat_go(k, next, to);
 	if (jit_cck == JCC_SUB && c != 4 && c != 5) {
 		jit_ldr(2, offsetof(CPUI386, cc.src1));
 		jit_ldr(3, offsetof(CPUI386, cc.src2));
@@ -1237,8 +1248,16 @@ static bool jit_nat_jcc(int cc, unsigned k, uword next, uword to)
 		jit_ldr(2, offsetof(CPUI386, cc.dst));
 		jit_h(0x2A00);                  /* cmp r2, #0 */
 	}
-	jit_nat_take_if(c);
-	return true;
+	/* not taken: on in the block; taken: out of it to the target */
+	uint32_t bcc = jit_pos;
+	jit_h(0xD000 | (c ^ 1) << 8);           /* b<!c> on (patched) */
+	jit_h(0x2000 | (k + 1));                /* movs r0, #k + 1 */
+	jit_movw(1, to, false);
+	jit_exits[jit_nexits++] = jit_pos;
+	jit_h(0);                               /* b.w exit (patched) */
+	jit_h(0);
+	jit_code[bcc] |= (jit_pos - bcc - 2) & 0xff;
+	return 1;
 }
 
 /* LOOP (e2), JCXZ (e3) */
@@ -1770,7 +1789,10 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		uword to = (next + rel) & 0xffff;
 		d = b;
 		if (b <= 0x7f) {
-			if (jit_nat_jcc(b & 15, k, next, to))
+			int r = jit_nat_jcc(b & 15, k, next, to);
+			if (r == 1)
+				NATIVE();
+			if (r == 2)
 				NATIVE_END();
 			CALL(jh_jcc, aux, true);
 		}
@@ -1800,7 +1822,10 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 			next = (ip + n) & 0xffff;
 			uword to = (next + rel) & 0xffff;
 			d = 0x70 | (b2 & 15);
-			if (jit_nat_jcc(b2 & 15, k, next, to))
+			int r = jit_nat_jcc(b2 & 15, k, next, to);
+			if (r == 1)
+				NATIVE();
+			if (r == 2)
 				NATIVE_END();
 			CALL(jh_jcc, next | (uint32_t)rel << 16, true);
 		}
@@ -2233,8 +2258,10 @@ static int __not_in_flash_func(jit_enter)(CPUI386 *cpu, int budget, bool *stop)
 			break;
 		jit_block fn = (jit_block)(jit_addr(e->off - 1) | 1);
 		uint32_t n = fn(cpu);
+#if JIT_STATS
 		jit_stat_runs++;
 		jit_stat_insns += n;
+#endif
 		if (!n) {
 			jit_stat_bails++;
 			*stop = true;
