@@ -31,6 +31,15 @@
  * Only real mode (CR0.PE 0): blocks are flushed when protected mode is seen.
  */
 
+/* SRAM code and data: the overlay's JIT variant (i386.c, EXEC1_OVERLAY) */
+#if EXEC1_OVERLAY
+#define JIT_RAM(name) __attribute__((section(".ovl_jit." #name), noinline)) name
+#define JIT_DATA(name) __attribute__((section(".ovl_jit." #name)))
+#else
+#define JIT_RAM(name) __not_in_flash_func(name)
+#define JIT_DATA(name)
+#endif
+
 #ifndef JIT_CACHE_BYTES
 #define JIT_CACHE_BYTES (28 * 1024)
 #endif
@@ -67,10 +76,10 @@ struct jit_ent {
 	uint16_t off;           /* halfword offset + 1 into jit_code; 0 none; JIT_NO_CODE: can't */
 };
 
-static uint16_t jit_code[JIT_CACHE_BYTES / 2] __attribute__((aligned(4)));
+static uint16_t jit_code[JIT_CACHE_BYTES / 2] __attribute__((aligned(4))) JIT_DATA(jit_code);
 static uint32_t jit_used;               /* halfwords: where the next block goes */
 static uint32_t jit_free_end = JIT_CACHE_BYTES / 2;    /* [jit_used, jit_free_end): no live block's code */
-static struct jit_ent jit_tab[JIT_TAB_N];
+static struct jit_ent jit_tab[JIT_TAB_N] JIT_DATA(jit_tab);
 uint32_t jit_pages[(JIT_PAGES + 31) / 32];
 static uint32_t jit_chunks[(JIT_LIN_END >> JIT_CHUNK_SH) / 32];
 #if JIT_PROF
@@ -270,7 +279,7 @@ static inline __attribute__((always_inline)) bool jit_wr_ok(CPUI386 *cpu, int se
  * the read tag: an identity entry (tlb_tag_identity) has a write tag exactly
  * when it has a read tag but for the JIT, so it is the store a build without
  * the JIT makes. (Tiny-model code keeps its data in the code's pages.) */
-static bool __not_in_flash_func(jit_mem_slow)(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr, int size)
+static bool JIT_RAM(jit_mem_slow)(CPUI386 *cpu, OptAddr *res, int rwm, int seg, uword addr, int size)
 {
 	if ((rwm & 2) && !jit_wr_ok(cpu, seg, addr, size))
 		return false;
@@ -385,7 +394,7 @@ static inline __attribute__((always_inline)) void jit_wrh(uintptr_t h, int w, ui
 	if (w == 0) *(u8 *)h = v; else if (w == 1) *(u16 *)h = v; else *(u32 *)h = v;
 }
 
-#define JH static int __not_in_flash_func
+#define JH static int JIT_RAM
 /* the rarer helpers, in flash (SRAM is short): called through a register */
 #define JHF static int __attribute__((noinline))
 
@@ -500,7 +509,7 @@ JH(jh_incdec)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 }
 
 /* the stack (real mode: SS's B bit is clear, SP wraps at 64K); w 1 or 2 */
-static int __not_in_flash_func(jit_push)(CPUI386 *cpu, uint32_t v, int w)
+static int JIT_RAM(jit_push)(CPUI386 *cpu, uint32_t v, int w)
 {
 	uword sp = (lreg16(4) - (1u << w)) & 0xffff;
 	uintptr_t h = JIT_HP(SEG_SS, sp, 1 << w, 1);
@@ -1296,7 +1305,7 @@ _Static_assert(sizeof(struct tlb_entry) == 28, "jit_mem_rd's index");
 /* the host address of a memory operand (r1 = offset, r2 = desc), or 0: the
  * slow path couldn't (an I/O page, across pages, a store into compiled code,
  * an exception to come) */
-static uintptr_t __not_in_flash_func(jit_mem_c)(CPUI386 *cpu, uword off, uint32_t desc)
+static uintptr_t JIT_RAM(jit_mem_c)(CPUI386 *cpu, uword off, uint32_t desc)
 {
 	int sg = (desc >> 12) & 7, size = ((desc >> 8) & 7) + 1;
 	bool wr = desc >> 15;
@@ -1321,7 +1330,7 @@ static int jit_step_c(CPUI386 *cpu, uint32_t packed);
  * code), unless the step ends it; resume 0: the block ends before it (k
  * done, next_ip = IP). */
 #define JIT_MEM_TRAMP(name, tag) \
-__attribute__((naked, noinline)) static void __not_in_flash_func(name)(void) \
+__attribute__((naked, noinline)) static void JIT_RAM(name)(void) \
 { \
 	__asm volatile( \
 		"push {r1, r2, r3, lr}\n\t" \
@@ -1404,7 +1413,7 @@ static int jit_step_c(CPUI386 *cpu, uint32_t packed);
 
 /* r1 = IP | length << 16 | k << 24: the instruction by cpu_exec1 (jh_step);
  * back into the block, or the block ends (k + 1 done, or k if undone) */
-__attribute__((naked, noinline)) static void __not_in_flash_func(jit_step_tramp)(void)
+__attribute__((naked, noinline)) static void JIT_RAM(jit_step_tramp)(void)
 {
 	__asm volatile(
 		"push {r1, lr}\n\t"
@@ -1672,7 +1681,7 @@ static bool jit_step_end;               /* a step ended its block: jit_enter che
  * branched, faulted into a handler, changed CS or the mode, let an interrupt
  * in or halted, or dropped compiled code); 0 it raised an exception: undone
  * (next_ip back at it), the interpreter runs it again and takes it */
-static int __not_in_flash_func(jit_step_c)(CPUI386 *cpu, uint32_t packed)
+static int JIT_RAM(jit_step_c)(CPUI386 *cpu, uint32_t packed)
 {
 	uword ip = packed & 0xffff, len = (packed >> 16) & 0xff;
 	uword csb = cpu->seg[SEG_CS].base;
@@ -2281,7 +2290,7 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
  * if none ran. cpu->next_ip is where to go on; *stop: it is an instruction a
  * block gave back or stopped before, for the interpreter, with a block
  * likely right after it. */
-static int __not_in_flash_func(jit_enter)(CPUI386 *cpu, int budget, bool *stop)
+static int JIT_RAM(jit_enter)(CPUI386 *cpu, int budget, bool *stop)
 {
 	if (jit_stepping)
 		return *stop = false, 0;

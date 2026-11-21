@@ -243,4 +243,7 @@ void i386_profile_dump(void);
 void i386_profile_reset(void);
 #endif
 
+/* the CPU's SRAM variant (NX with the JIT: an overlay, i386.c), once, before it runs */
+void cpui386_select_core(bool jit);
+
 #endif /* I386_H */
