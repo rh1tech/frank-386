@@ -18,41 +18,73 @@
  * how many instructions it has done and the interpreter runs that one. A
  * branch, CALL or RET ends a block; its helper sets next_ip.
  *
- * Self-modifying code: a page whose code is compiled is marked (jit_pages);
- * it gets no write tag in the TLB, so a guest store to it takes translate's
- * slow path, which flushes the cache (translate_laddr). The JIT's own stores
- * bail for a marked page (jit_wr_ok). DMA, the IDE and INT 13h disks and the
- * H: redirector write guest memory without the CPU: they call
- * jit_note_write(), and a hit flushes before the next block runs.
+ * Self-modifying code: a page whose code is compiled is marked (jit_pages),
+ * and so is each 128-byte chunk of it a block covers (jit_chunks). The page
+ * gets no write tag in the TLB, so a guest store to it takes translate's
+ * slow path (translate_laddr), and one into a marked chunk drops the blocks
+ * it overlaps (jit_inval). Real-mode code and its data share pages: a whole
+ * cache flush per store there emptied it thousands of times a second. The
+ * JIT's own stores bail for a marked chunk (jit_wr_ok). DMA, the IDE and
+ * INT 13h disks and the H: redirector write guest memory without the CPU:
+ * they call jit_note_write().
  *
  * Only real mode (CR0.PE 0): blocks are flushed when protected mode is seen.
  */
 
+#ifndef JIT_CACHE_BYTES
 #define JIT_CACHE_BYTES (24 * 1024)
+#endif
 #define JIT_TAB_N       512u
 #ifndef JIT_THRESH
 #define JIT_THRESH      8u
 #endif
 #define JIT_MAX_INSNS   32u
 #define JIT_NO_CODE     0xFFFFu
-#define JIT_PAGES       (8u * 1024 * 1024 / 4096)
+#define JIT_LIN_END     0x110000u        /* real mode's reach: 1 MB + the HMA */
+#define JIT_PAGES       (JIT_LIN_END >> 12)
+#define JIT_CHUNK_SH    7
+#define JIT_DROPPED     0x80u
+#define JIT_FALLS       0x40u   /* (count, compiled) it ends before an instruction it doesn't take */
+#define JIT_MAX_BYTES   240u    /* (len is a byte) */
 
 struct jit_ent {
 	uint32_t key;           /* the block's CS base >> 4 << 16 | IP (its code has IPs in it) */
-	uint16_t count;         /* entries until compiled */
+	uint8_t count;          /* entries until compiled; JIT_DROPPED: a store hit its code */
+	uint8_t len;            /* the guest bytes it covers */
 	uint16_t off;           /* halfword offset + 1 into jit_code; 0 none; JIT_NO_CODE: can't */
 };
 
 static uint16_t jit_code[JIT_CACHE_BYTES / 2] __attribute__((aligned(4)));
-static uint32_t jit_used;               /* halfwords */
+static uint32_t jit_used;               /* halfwords: where the next block goes */
+static uint32_t jit_free_end = JIT_CACHE_BYTES / 2;    /* [jit_used, jit_free_end): no live block's code */
 static struct jit_ent jit_tab[JIT_TAB_N];
-uint32_t jit_pages[JIT_PAGES / 32];
-volatile uint8_t jit_dirty;
-uint32_t jit_stat_runs, jit_stat_insns, jit_stat_blocks, jit_stat_flushes, jit_stat_bails;
+uint32_t jit_pages[(JIT_PAGES + 31) / 32];
+static uint32_t jit_chunks[(JIT_LIN_END >> JIT_CHUNK_SH) / 32];
+#if JIT_PROF
+uint32_t jit_prof_pfx[3][256];          /* after 66, 67, 26: the opcode (0F xx as xx) */
+uint32_t jit_prof_op[256];              /* the interpreter's real-mode instructions by first byte (over SWD) */
+#endif
+uint32_t jit_stat_runs, jit_stat_insns, jit_stat_blocks, jit_stat_flushes, jit_stat_bails, jit_stat_invals, jit_stat_evicts;
 
 static inline bool jit_page_marked(uword page)
 {
 	return page < JIT_PAGES && (jit_pages[page >> 5] >> (page & 31) & 1);
+}
+
+/* stores already found to miss every block (lin << 3 | len): data next to
+ * code in a chunk, written again and again. Emptied when a block is made. */
+#define JIT_SAFE_N 16u
+static uint32_t jit_safe[JIT_SAFE_N];
+
+static inline bool jit_chunk_hit(uword lin, uword len)
+{
+	if (lin >= JIT_LIN_END)
+		return false;
+	uword last = lin + len - 1 < JIT_LIN_END ? lin + len - 1 : JIT_LIN_END - 1;
+	for (uword c = lin >> JIT_CHUNK_SH; c <= last >> JIT_CHUNK_SH; c++)
+		if (jit_chunks[c >> 5] >> (c & 31) & 1)
+			return true;
+	return false;
 }
 
 static void jit_flush(void)
@@ -66,65 +98,153 @@ static void jit_flush(void)
 		e->off = 0;
 	}
 	memset(jit_pages, 0, sizeof jit_pages);
+	memset(jit_chunks, 0, sizeof jit_chunks);
+	memset(jit_safe, 0, sizeof jit_safe);
 	jit_used = 0;
-	jit_dirty = 0;
+	jit_free_end = JIT_CACHE_BYTES / 2;
 	jit_stat_flushes++;
+}
+
+/* Room for need halfwords at jit_used: the cache is a ring, and the oldest
+ * blocks after jit_used are dropped JIT_EVICT halfwords at a time (to be
+ * compiled again at their next entry). A full flush made every hot block
+ * start over whenever Wolf3D's working set overflowed the cache. */
+#define JIT_EVICT 1024u
+static void jit_make_room(uint32_t need)
+{
+	if (jit_used + need > JIT_CACHE_BYTES / 2) {
+		jit_used = 0;
+		jit_free_end = 0;
+	}
+	while (jit_free_end < jit_used + need) {
+		uint32_t lo = jit_free_end, hi = lo + JIT_EVICT;
+		for (unsigned i = 0; i < JIT_TAB_N; i++) {
+			struct jit_ent *e = &jit_tab[i];
+			if (e->off && e->off != JIT_NO_CODE && e->off - 1u >= lo && e->off - 1u < hi) {
+				e->off = 0;
+				e->count = (e->count & JIT_DROPPED) | (JIT_THRESH - 1);
+			}
+		}
+		jit_free_end = hi;
+		jit_stat_evicts++;
+	}
+}
+
+/* lin..lin+len-1 is written: the blocks it overlaps are dropped (their code
+ * stays in the cache, unreachable, until it is flushed), and its chunks are
+ * unmarked when no block left has code in them. */
+static void jit_inval(uword lin, uword len)
+{
+	if (!len || !jit_chunk_hit(lin, len))
+		return;
+	uint32_t *safe = &jit_safe[(lin >> 1) & (JIT_SAFE_N - 1)];
+	if (len <= 4 && *safe >> 3 == lin && (*safe & 7) >= len)
+		return;
+	bool dropped = false;
+	uword c0 = lin >> JIT_CHUNK_SH, c1 = (lin + len - 1) >> JIT_CHUNK_SH;
+	uword lo = c0 << JIT_CHUNK_SH, hi = (c1 + 1) << JIT_CHUNK_SH;
+	bool keep = false;
+	for (unsigned i = 0; i < JIT_TAB_N; i++) {
+		struct jit_ent *e = &jit_tab[i];
+		if (!e->off || e->off == JIT_NO_CODE)
+			continue;
+		uword b = (e->key >> 16 << 4) + (e->key & 0xffff);
+		if (!(lo < b + e->len && b < hi))
+			continue;
+		if (!(lin < b + e->len && b < lin + len)) {
+			keep = true;
+			continue;
+		}
+		{
+			/* the second time: code rewritten as it runs, left to the interpreter */
+			e->off = e->count & JIT_DROPPED ? JIT_NO_CODE : 0;
+			e->count = JIT_DROPPED;
+			dropped = true;
+		}
+	}
+	if (!dropped && len <= 4)
+		*safe = lin << 3 | len;
+	if (!keep && c1 < (JIT_LIN_END >> JIT_CHUNK_SH))
+		for (uword c = c0; c <= c1; c++)
+			jit_chunks[c >> 5] &= ~(1u << (c & 31));
+	jit_stat_invals++;
 }
 
 /* (guest_mem.h, disk.c, netredirect.c: memory written without the CPU) */
 void jit_note_write(uint32_t addr, uint32_t len)
 {
-	if (!len)
-		return;
-	for (uint32_t p = addr >> 12; p <= (addr + len - 1) >> 12; p++)
-		if (jit_page_marked(p)) {
-			jit_dirty = 1;
-			return;
-		}
+	jit_inval(addr, len);
 }
 
 /* ---- operands ---- */
 
 /* desc: [2:0] rm, [5:3] reg, [7:6] mod, [10:8] segment (7: the default),
- * [31:16] displacement (sign-extended disp8, or disp16) */
+ * bit 11 32-bit addressing (67h), [13:12] the operand width (0 byte, 1 word,
+ * 2 dword: 66h), bit 14 the displacement is the helper's x;
+ * [31:16] the displacement (16-bit addressing: disp8 sign-extended, or
+ * disp16), or [23:16] the SIB byte (32-bit addressing).
+ * x (r3): the immediate, or the 32-bit displacement (D_XDISP). */
 #define D_RM(d)  ((d) & 7)
 #define D_REG(d) (((d) >> 3) & 7)
 #define D_MOD(d) (((d) >> 6) & 3)
 #define D_SEG(d) (((d) >> 8) & 7)
+#define D_A32    (1u << 11)
+#define D_W(d)   (((d) >> 12) & 3)
+#define D_XDISP  (1u << 14)
 #define D_DISP(d) ((d) >> 16)
+#define D_SIB(d) (((d) >> 16) & 0xff)
 
-static inline __attribute__((always_inline)) uword jit_ea16(CPUI386 *cpu, uint32_t d, int *seg)
+static inline __attribute__((always_inline)) uword jit_ea(CPUI386 *cpu, uint32_t d, uint32_t x, int *seg)
 {
-	int rm = D_RM(d), mod = D_MOD(d);
+	int rm = D_RM(d), mod = D_MOD(d), s = D_SEG(d);
 	uword a;
-	if (rm == 6 && mod == 0)
-		a = D_DISP(d);
-	else {
-		switch (rm) {
-		case 0: a = REGi(3) + REGi(6); break;
-		case 1: a = REGi(3) + REGi(7); break;
-		case 2: a = REGi(5) + REGi(6); break;
-		case 3: a = REGi(5) + REGi(7); break;
-		case 4: a = REGi(6); break;
-		case 5: a = REGi(7); break;
-		case 6: a = REGi(5); break;
-		default: a = REGi(3); break;
+	bool ss;
+	if (!(d & D_A32)) {
+		if (rm == 6 && mod == 0)
+			a = D_DISP(d);
+		else {
+			switch (rm) {
+			case 0: a = REGi(3) + REGi(6); break;
+			case 1: a = REGi(3) + REGi(7); break;
+			case 2: a = REGi(5) + REGi(6); break;
+			case 3: a = REGi(5) + REGi(7); break;
+			case 4: a = REGi(6); break;
+			case 5: a = REGi(7); break;
+			case 6: a = REGi(5); break;
+			default: a = REGi(3); break;
+			}
+			a += D_DISP(d);
 		}
-		a += D_DISP(d);
+		a &= 0xffff;
+		ss = rm == 2 || rm == 3 || (mod != 0 && rm == 6);
+	} else {
+		uword disp = d & D_XDISP ? x : 0;
+		if (rm == 4) {
+			int sib = D_SIB(d), base = sib & 7, idx = (sib >> 3) & 7;
+			a = idx == 4 ? 0 : REGi(idx) << (sib >> 6);
+			if (base == 5 && mod == 0)
+				ss = false;
+			else {
+				a += REGi(base);
+				ss = base == 4 || base == 5;
+			}
+		} else if (rm == 5 && mod == 0) {
+			a = 0;
+			ss = false;
+		} else {
+			a = REGi(rm);
+			ss = rm == 5;
+		}
+		a += disp;
 	}
-	a &= 0xffff;
-	int s = D_SEG(d);
-	if (s == 7)
-		s = (rm == 2 || rm == 3 || (mod != 0 && rm == 6)) ? SEG_SS : SEG_DS;
-	*seg = s;
+	*seg = s != 7 ? s : ss ? SEG_SS : SEG_DS;
 	return a;
 }
 
 /* may this store go ahead (not into compiled code)? */
 static inline __attribute__((always_inline)) bool jit_wr_ok(CPUI386 *cpu, int seg, uword addr, int size)
 {
-	uword lin = cpu->seg[seg].base + addr;
-	return !jit_page_marked(lin >> 12) && !jit_page_marked((lin + size - 1) >> 12);
+	return !jit_chunk_hit(cpu->seg[seg].base + addr, size);
 }
 
 /* the TLB missed: the full translation, but never a store into compiled code */
@@ -137,60 +257,89 @@ static bool __not_in_flash_func(jit_mem_slow)(CPUI386 *cpu, OptAddr *res, int rw
 
 /* seg:addr for SIZE bytes into m; false = bail. The TLB's hit inline: a page
  * holding compiled code never has a write tag, so a write hit needs no other
- * check (jit_compile clears it, tlb_tag_identity doesn't set it). */
+ * check (jit_compile clears it, tlb_tag_identity doesn't set it). Past the
+ * segment's limit (a word at FFFFh, a 67h offset above it): the slow path. */
 #define JIT_AT(m, RWM, sg, addr, SIZE) ({ \
-	uword _lin = cpu->seg[sg].base + (addr); \
+	uword _lin = cpu->seg[sg].base + (addr), _lim = cpu->seg[sg].limit; \
 	struct tlb_entry *_e = &cpu->tlb.tab[(_lin >> 12) % tlb_size]; \
 	bool _ok = true; \
 	if (likely((((RWM) & 2) ? _e->wtag : _e->rtag) == (_lin >> 12) && \
-		   (_lin & 0xfff) <= 0x1000u - (SIZE) && cpu->seg[sg].limit)) { \
+		   (_lin & 0xfff) <= 0x1000u - (SIZE) && (addr) <= _lim && _lim - (addr) >= (uword)(SIZE) - 1)) { \
 		(m)->res = ADDR_OK1; \
 		(m)->addr1 = _e->xaddr ^ _lin; \
 	} else \
 		_ok = jit_mem_slow(cpu, (m), RWM, sg, addr, SIZE); \
 	_ok; })
 
-/* an E operand that is memory: false = bail */
-#define JIT_MEM(BITS, RWM) \
-	int seg; \
-	uword addr = jit_ea16(cpu, d, &seg); \
+/* the E operand's memory (desc, x) into meml for width w; bails */
+#define JIT_EM(RWM, w) \
 	OptAddr meml; \
-	if (!JIT_AT(&meml, RWM, seg, addr, BITS / 8)) \
-		return 0;
+	{ \
+		int seg; \
+		uword addr = jit_ea(cpu, d, x, &seg); \
+		if (!JIT_AT(&meml, RWM, seg, addr, 1 << (w))) \
+			return 0; \
+	}
+
+/* by width (0 byte, 1 word, 2 dword) */
+static inline __attribute__((always_inline)) uint32_t jit_lr(CPUI386 *cpu, int r, int w)
+{
+	return w == 0 ? lreg8(r) : w == 1 ? lreg16(r) : lreg32(r);
+}
+static inline __attribute__((always_inline)) void jit_sr(CPUI386 *cpu, int r, int w, uint32_t v)
+{
+	if (w == 0) sreg8(r, v); else if (w == 1) sreg16(r, v); else sreg32(r, v);
+}
+static inline __attribute__((always_inline)) uint32_t jit_lm(CPUI386 *cpu, OptAddr *m, int w)
+{
+	return w == 0 ? laddr8(m) : w == 1 ? laddr16(m) : laddr32(m);
+}
+static inline __attribute__((always_inline)) void jit_sm(CPUI386 *cpu, OptAddr *m, int w, uint32_t v)
+{
+	if (w == 0) saddr8(m, v); else if (w == 1) saddr16(m, v); else saddr32(m, v);
+}
+static inline __attribute__((always_inline)) int32_t jit_sx(uint32_t v, int w)
+{
+	return w == 0 ? (s8)v : w == 1 ? (s16)v : (s32)v;
+}
 
 /* E as a local: v loaded from the register or memory (rwm 3 when st),
- * operated on by cpu_exec1's macros through lvb/svb, lvw/svw, stored back
- * by JIT_E_PUT */
-#define JIT_E_GET(b8, st) \
+ * operated on by cpu_exec1's macros through lvb/svb, lvw/svw, lvd/svd,
+ * stored back by JIT_E_PUT */
+#define JIT_E_GET(w, st) \
 	int rm = D_RM(d); \
 	bool mem = D_MOD(d) != 3; \
 	OptAddr meml; \
 	uint32_t v; \
 	if (mem) { \
 		int seg; \
-		uword addr = jit_ea16(cpu, d, &seg); \
-		if (!JIT_AT(&meml, (st) ? 3 : 1, seg, addr, (b8) ? 1 : 2)) \
+		uword addr = jit_ea(cpu, d, x, &seg); \
+		if (!JIT_AT(&meml, (st) ? 3 : 1, seg, addr, 1 << (w))) \
 			return 0; \
-		v = (b8) ? laddr8(&meml) : laddr16(&meml); \
+		v = jit_lm(cpu, &meml, w); \
 	} else \
-		v = (b8) ? lreg8(rm) : lreg16(rm);
-#define JIT_E_PUT(b8) do { \
-	if (mem) { if (b8) saddr8(&meml, v); else saddr16(&meml, v); } \
-	else { if (b8) sreg8(rm, v); else sreg16(rm, v); } \
+		v = jit_lr(cpu, rm, w);
+#define JIT_E_PUT(w) do { \
+	if (mem) jit_sm(cpu, &meml, w, v); \
+	else jit_sr(cpu, rm, w, v); \
 } while (0)
 #define lvb(a) ((u8)v)
 #define svb(a, x) (v = (u8)(x))
 #define lvw(a) ((u16)v)
 #define svw(a, x) (v = (u16)(x))
+#define lvd(a) ((u32)v)
+#define svd(a, x) (v = (u32)(x))
 
 #define JH static int __not_in_flash_func
+/* the rarer helpers, in flash (SRAM is short): called through a register */
+#define JHF static int __attribute__((noinline))
 
 /* x OP y, the 8 ALU operations of 00..3F and group 1 by index (8: TEST),
- * on 8- or 16-bit values; the lazy flags as cpu_exec1's AOP/LOP/ACOP
- * helpers set them. The result (sign-extended). */
-static inline __attribute__((always_inline)) uint32_t jit_alu_core(CPUI386 *cpu, int op, uint32_t x, uint32_t y, bool b8)
+ * width w; the lazy flags as cpu_exec1's AOP/LOP/ACOP helpers set them.
+ * The result (sign-extended). */
+static inline __attribute__((always_inline)) uint32_t jit_alu_core(CPUI386 *cpu, int op, uint32_t x, uint32_t y, int w)
 {
-	int32_t a = b8 ? (s8)x : (s16)x, c = b8 ? (s8)y : (s16)y, r;
+	int32_t a = jit_sx(x, w), c = jit_sx(y, w), r;
 	switch (op) {
 	case 1: r = a | c; cpu->cc.op = CC_OR; goto logic;
 	case 4: case 8: r = a & c; cpu->cc.op = CC_AND; goto logic;
@@ -200,7 +349,7 @@ static inline __attribute__((always_inline)) uint32_t jit_alu_core(CPUI386 *cpu,
 	case 3: { int cf = get_CF(cpu); r = a - c - cf; cpu->cc.op = cf ? CC_SBB : CC_SUB; break; }
 	default: r = a - c; cpu->cc.op = CC_SUB; break;
 	}
-	r = b8 ? (s8)r : (s16)r;
+	r = jit_sx(r, w);
 	cpu->cc.src1 = a;
 	cpu->cc.src2 = c;
 	cpu->cc.dst = r;
@@ -212,157 +361,157 @@ logic:
 	return r;
 }
 
-/* ALU and TEST, every form: aux [3:0] the operation (8 TEST), bit 4 8-bit,
- * bit 5 into G (Gb,Eb / Gv,Ev), bit 6 the source is the immediate aux >> 16
- * (the accumulator forms: desc mod 3, rm 0) */
-JH(jh_alu)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+/* ALU and TEST, every form: aux [3:0] the operation (8 TEST), bit 5 into G
+ * (Gb,Eb / Gv,Ev), bit 6 the source is the immediate x (the accumulator
+ * forms: desc mod 3, rm 0) */
+JH(jh_alu)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
-	int op = aux & 15, rm = D_RM(d), reg = D_REG(d);
-	bool b8 = aux & 16, tog = aux & 32;
-	uint32_t y = (aux & 64) ? aux >> 16 : (b8 ? lreg8(reg) : lreg16(reg));
+	int op = aux & 15, rm = D_RM(d), reg = D_REG(d), w = D_W(d);
+	bool tog = aux & 32;
+	uint32_t y = (aux & 64) ? x : jit_lr(cpu, reg, w);
 	if (D_MOD(d) == 3) {
-		uint32_t x = b8 ? lreg8(rm) : lreg16(rm);
-		if (tog) { uint32_t t = x; x = y; y = t; }
-		uint32_t r = jit_alu_core(cpu, op, x, y, b8);
-		if (op >= 7)
-			return 1;
-		int dr = tog ? reg : rm;
-		if (b8) sreg8(dr, r); else sreg16(dr, r);
+		uint32_t a = jit_lr(cpu, rm, w);
+		if (tog) { uint32_t t = a; a = y; y = t; }
+		uint32_t r = jit_alu_core(cpu, op, a, y, w);
+		if (op < 7)
+			jit_sr(cpu, tog ? reg : rm, w, r);
 		return 1;
 	}
-	int seg;
-	uword addr = jit_ea16(cpu, d, &seg);
-	OptAddr meml;
 	bool st = !tog && op < 7;
-	if (!JIT_AT(&meml, st ? 3 : 1, seg, addr, b8 ? 1 : 2))
-		return 0;
-	uint32_t x = b8 ? laddr8(&meml) : laddr16(&meml);
+	JIT_EM(st ? 3 : 1, w)
+	uint32_t m = jit_lm(cpu, &meml, w);
 	if (tog) {
-		uint32_t r = jit_alu_core(cpu, op, y, x, b8);
-		if (op < 7) { if (b8) sreg8(reg, r); else sreg16(reg, r); }
+		uint32_t r = jit_alu_core(cpu, op, y, m, w);
+		if (op < 7)
+			jit_sr(cpu, reg, w, r);
 		return 1;
 	}
-	uint32_t r = jit_alu_core(cpu, op, x, y, b8);
-	if (st) { if (b8) saddr8(&meml, r); else saddr16(&meml, r); }
+	uint32_t r = jit_alu_core(cpu, op, m, y, w);
+	if (st)
+		jit_sm(cpu, &meml, w, r);
 	return 1;
 }
 
-/* MOV: aux 0 Eb,Gb  1 Ev,Gv  2 Gb,Eb  3 Gv,Ev  4 Eb,Ib  5 Ev,Iw (imm in aux >> 16) */
-JH(jh_mov)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+/* MOV: aux 0 E,G  1 G,E  2 E,imm (x) */
+JH(jh_mov)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
-	int rm = D_RM(d), reg = D_REG(d), k = aux & 7;
-	uword imm = aux >> 16;
+	int rm = D_RM(d), reg = D_REG(d), w = D_W(d);
 	if (D_MOD(d) == 3) {
-		switch (k) {
-		case 0: sreg8(rm, lreg8(reg)); break;
-		case 1: sreg16(rm, lreg16(reg)); break;
-		case 2: sreg8(reg, lreg8(rm)); break;
-		case 3: sreg16(reg, lreg16(rm)); break;
-		case 4: sreg8(rm, imm); break;
-		default: sreg16(rm, imm); break;
-		}
+		if (aux == 1) jit_sr(cpu, reg, w, jit_lr(cpu, rm, w));
+		else jit_sr(cpu, rm, w, aux == 2 ? x : jit_lr(cpu, reg, w));
 		return 1;
 	}
-	bool b8 = !(k & 1), load = k == 2 || k == 3;
-	int seg;
-	uword addr = jit_ea16(cpu, d, &seg);
-	OptAddr meml;
-	if (!JIT_AT(&meml, load ? 1 : 2, seg, addr, b8 ? 1 : 2))
-		return 0;
-	if (load) {
-		if (b8) sreg8(reg, laddr8(&meml)); else sreg16(reg, laddr16(&meml));
+	if (aux == 1) {
+		JIT_EM(1, w)
+		jit_sr(cpu, reg, w, jit_lm(cpu, &meml, w));
 		return 1;
 	}
-	uint32_t v = k >= 4 ? imm : b8 ? lreg8(reg) : lreg16(reg);
-	if (b8) saddr8(&meml, v); else saddr16(&meml, v);
+	uint32_t v = aux == 2 ? x : jit_lr(cpu, reg, w);
+	JIT_EM(2, w)
+	jit_sm(cpu, &meml, w, v);
 	return 1;
 }
 
-/* INC/DEC r16 (aux = reg | dec << 3), and FE/FF /0 /1 (desc; aux bit 4: 8-bit) */
-JH(jh_incdec)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+/* MOVZX / MOVSX G,E: aux bit 0 the source is a word, bit 1 sign-extended */
+JH(jh_movx)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
-	bool dec = aux & 8, b8 = aux & 16;
-	if (aux & 32) {                         /* 40..4F: the register in aux */
-		int r = aux & 7;
-		if (dec) { DECw(r, lreg16, sreg16) } else { INCw(r, lreg16, sreg16) }
-		return 1;
+	int sw = aux & 1;
+	uint32_t v;
+	if (D_MOD(d) == 3)
+		v = jit_lr(cpu, D_RM(d), sw);
+	else {
+		JIT_EM(1, sw)
+		v = jit_lm(cpu, &meml, sw);
 	}
-	JIT_E_GET(b8, 1)
-	if (b8) { if (dec) { DECb(0, lvb, svb) } else { INCb(0, lvb, svb) } }
-	else { if (dec) { DECw(0, lvw, svw) } else { INCw(0, lvw, svw) } }
-	JIT_E_PUT(b8);
+	if (aux & 2)
+		v = jit_sx(v, sw);
+	jit_sr(cpu, D_REG(d), D_W(d), v);
 	return 1;
 }
 
-/* the stack, 16-bit (real mode: SS's B bit is clear) */
-static inline __attribute__((always_inline)) int jit_push16(CPUI386 *cpu, u16 v)
+/* INC/DEC: 40..4F (aux = reg | 32), FE/FF /0 /1 (desc); aux bit 3: DEC */
+JH(jh_incdec)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
-	uword sp = (lreg16(4) - 2) & 0xffff;
+	bool dec = aux & 8;
+	int w = D_W(d);
+	if (aux & 32)
+		d = (d & ~0xffu) | 0xc0 | (aux & 7);
+	JIT_E_GET(w, 1)
+	if (w == 0) { if (dec) { DECb(0, lvb, svb) } else { INCb(0, lvb, svb) } }
+	else if (w == 1) { if (dec) { DECw(0, lvw, svw) } else { INCw(0, lvw, svw) } }
+	else { if (dec) { DECd(0, lvd, svd) } else { INCd(0, lvd, svd) } }
+	JIT_E_PUT(w);
+	return 1;
+}
+
+/* the stack (real mode: SS's B bit is clear, SP wraps at 64K); w 1 or 2 */
+static inline __attribute__((always_inline)) int jit_push(CPUI386 *cpu, uint32_t v, int w)
+{
+	uword sp = (lreg16(4) - (1u << w)) & 0xffff;
 	OptAddr m;
-	if (!JIT_AT(&m, 2, SEG_SS, sp, 2))
+	if (!JIT_AT(&m, 2, SEG_SS, sp, 1 << w))
 		return 0;
-	saddr16(&m, v);
+	jit_sm(cpu, &m, w, v);
 	sreg16(4, sp);
 	return 1;
 }
 
-/* PUSH r16 (aux = reg), PUSH imm (aux = imm | 1 << 16) */
-JH(jh_push)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+/* PUSH r (aux = reg), PUSH imm (aux 0x100, x) */
+JH(jh_push)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
-	(void)d;
-	return jit_push16(cpu, (aux >> 16) ? (u16)aux : lreg16(aux & 7));
+	int w = D_W(d);
+	return jit_push(cpu, aux & 0x100 ? x : jit_lr(cpu, aux & 7, w), w);
 }
 
-JH(jh_pop)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+JH(jh_pop)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
-	(void)d;
+	(void)x;
+	int w = D_W(d);
 	uword sp = lreg16(4);
 	OptAddr m;
-	if (!JIT_AT(&m, 1, SEG_SS, sp, 2))
+	if (!JIT_AT(&m, 1, SEG_SS, sp, 1 << w))
 		return 0;
-	u16 v = laddr16(&m);
-	sreg16(4, (sp + 2) & 0xffff);
-	sreg16(aux & 7, v);         /* (POP SP: the popped value, as cpu_exec1) */
+	uint32_t v = jit_lm(cpu, &m, w);
+	sreg16(4, (sp + (1u << w)) & 0xffff);
+	jit_sr(cpu, aux & 7, w, v);     /* (POP SP: the popped value, as cpu_exec1) */
 	return 1;
 }
 
-JH(jh_lea)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+JH(jh_lea)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	(void)aux;
 	int seg;
-	sreg16(D_REG(d), jit_ea16(cpu, d, &seg));
+	jit_sr(cpu, D_REG(d), D_W(d), jit_ea(cpu, d, x, &seg));
 	return 1;
 }
 
-/* XCHG Eb,Gb / Ev,Gv (aux 8-bit), XCHG AX,r16 (aux = reg | 1 << 8) */
-JH(jh_xchg)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+/* XCHG E,G; XCHG eAX,r (aux = reg | 0x100) */
+JHF jh_xchg(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
+	int w = D_W(d);
 	if (aux & 0x100) {
 		int r = aux & 7;
-		u16 t = lreg16(0);
-		sreg16(0, lreg16(r));
-		sreg16(r, t);
+		uint32_t t = jit_lr(cpu, 0, w);
+		jit_sr(cpu, 0, w, jit_lr(cpu, r, w));
+		jit_sr(cpu, r, w, t);
 		return 1;
 	}
-	int rm = D_RM(d), reg = D_REG(d);
-	if (D_MOD(d) == 3) {
-		if (aux & 1) { u8 t = lreg8(rm); sreg8(rm, lreg8(reg)); sreg8(reg, t); }
-		else { u16 t = lreg16(rm); sreg16(rm, lreg16(reg)); sreg16(reg, t); }
-		return 1;
-	}
-	if (aux & 1) { JIT_MEM(8, 3) u8 t = laddr8(&meml); saddr8(&meml, lreg8(reg)); sreg8(reg, t); }
-	else { JIT_MEM(16, 3) u16 t = laddr16(&meml); saddr16(&meml, lreg16(reg)); sreg16(reg, t); }
+	int reg = D_REG(d);
+	JIT_E_GET(w, 1)
+	uint32_t g = jit_lr(cpu, reg, w);
+	jit_sr(cpu, reg, w, v);
+	v = g;
+	JIT_E_PUT(w);
 	return 1;
 }
 
 /* shifts, group 2: desc (reg = the operation), aux = count source:
- * 0 one, 1 CL, 2 imm (in aux >> 8); bit 4: 8-bit */
-JH(jh_shift)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+ * 0 one, 1 CL, 2 imm (in aux >> 8) */
+JH(jh_shift)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
-	int op = D_REG(d);
+	int op = D_REG(d), w = D_W(d);
 	uword n = (aux & 3) == 0 ? 1 : (aux & 3) == 1 ? lreg8(1) : (aux >> 8) & 0xff;
-	bool b8 = aux & 16;
-	JIT_E_GET(b8, 1)
+	JIT_E_GET(w, 1)
 #define JIT_SH(BW, la, sa) \
 	switch (op) { \
 	case 0: { ROL ## BW(0, n, la, sa, limm, 0) break; } \
@@ -373,18 +522,18 @@ JH(jh_shift)(CPUI386 *cpu, uint32_t d, uint32_t aux)
 	case 7: { SAR ## BW(0, n, la, sa, limm, 0) break; } \
 	default: { SHL ## BW(0, n, la, sa, limm, 0) break; } \
 	}
-	if (b8) { JIT_SH(b, lvb, svb) } else { JIT_SH(w, lvw, svw) }
+	if (w == 0) { JIT_SH(b, lvb, svb) } else if (w == 1) { JIT_SH(w, lvw, svw) } else { JIT_SH(d, lvd, svd) }
 #undef JIT_SH
-	JIT_E_PUT(b8);
+	JIT_E_PUT(w);
 	return 1;
 }
 
-/* group 3 /2 NOT, /3 NEG, /4 MUL, /5 IMUL (DIV can fault: not compiled); aux 8-bit */
-JH(jh_grp3)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+/* group 3 /2 NOT, /3 NEG, /4 MUL, /5 IMUL (DIV can fault: not compiled) */
+JHF jh_grp3(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
-	int op = D_REG(d);
-	bool b8 = aux;
-	JIT_E_GET(b8, op <= 3)
+	(void)aux;
+	int op = D_REG(d), w = D_W(d);
+	JIT_E_GET(w, op <= 3)
 #define JIT_G3(BW, la, sa) \
 	switch (op) { \
 	case 2: { NOT ## BW(0, la, sa) break; } \
@@ -392,20 +541,25 @@ JH(jh_grp3)(CPUI386 *cpu, uint32_t d, uint32_t aux)
 	case 4: { MUL ## BW(0, la, sa) break; } \
 	default: { IMUL ## BW(0, la, sa) break; } \
 	}
-	if (b8) { JIT_G3(b, lvb, svb) } else { JIT_G3(w, lvw, svw) }
+	if (w == 0) { JIT_G3(b, lvb, svb) } else if (w == 1) { JIT_G3(w, lvw, svw) } else { JIT_G3(d, lvd, svd) }
 #undef JIT_G3
 	if (op <= 3)
-		JIT_E_PUT(b8);
+		JIT_E_PUT(w);
 	return 1;
 }
 
 /* the one-byte flag and conversion instructions: aux = the opcode */
-JH(jh_misc)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+JHF jh_misc(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
-	(void)d;
+	(void)x;
+	bool o32 = D_W(d) == 2;
 	switch (aux) {
-	case 0x98: sreg16(0, sext8(lreg8(0))); break;                    /* CBW */
-	case 0x99: sreg16(2, sext16(lreg16(0)) >> 16); break;            /* CWD */
+	case 0x98:                                                       /* CBW, CWDE */
+		if (o32) sreg32(0, sext16(lreg16(0))); else sreg16(0, sext8(lreg8(0)));
+		break;
+	case 0x99:                                                       /* CWD, CDQ */
+		if (o32) sreg32(2, (s32)lreg32(0) >> 31); else sreg16(2, sext16(lreg16(0)) >> 16);
+		break;
 	case 0xf8: cpu->flags &= ~CF; cpu->cc.mask &= ~CF; break;        /* CLC */
 	case 0xf9: cpu->flags |= CF; cpu->cc.mask &= ~CF; break;         /* STC */
 	case 0xf5: { int cf = get_CF(cpu); SET_BIT(cpu->flags, !cf, CF); cpu->cc.mask &= ~CF; break; }  /* CMC */
@@ -419,7 +573,7 @@ JH(jh_misc)(CPUI386 *cpu, uint32_t d, uint32_t aux)
 /* the block enders: they set next_ip (aux low half: the IP after the instruction) */
 
 /* Jcc: desc = the condition, aux = next | rel << 16 */
-JH(jh_jcc)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+JH(jh_jcc)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	int b1 = d;
 	COND()
@@ -428,24 +582,25 @@ JH(jh_jcc)(CPUI386 *cpu, uint32_t d, uint32_t aux)
 }
 
 /* JMP rel: aux = next | rel << 16 */
-JH(jh_jmp)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+JH(jh_jmp)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	(void)d;
 	cpu->next_ip = (aux + (aux >> 16)) & 0xffff;
 	return 1;
 }
 
-JH(jh_call)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+JH(jh_call)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	(void)d;
-	if (!jit_push16(cpu, aux & 0xffff))
+	(void)x;
+	if (!jit_push(cpu, aux & 0xffff, 1))
 		return 0;
 	cpu->next_ip = (aux + (aux >> 16)) & 0xffff;
 	return 1;
 }
 
 /* RET, RET imm16 (aux = imm) */
-JH(jh_ret)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+JH(jh_ret)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	(void)d;
 	uword sp = lreg16(4);
@@ -458,7 +613,7 @@ JH(jh_ret)(CPUI386 *cpu, uint32_t d, uint32_t aux)
 }
 
 /* LOOPNE LOOPE LOOP JCXZ (desc = the opcode), aux = next | rel << 16 */
-JH(jh_loop)(CPUI386 *cpu, uint32_t d, uint32_t aux)
+JH(jh_loop)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 {
 	uword next = aux & 0xffff, to = (aux + (aux >> 16)) & 0xffff;
 	if (d == 0xe3) {
@@ -480,7 +635,7 @@ static bool jit_full;
 
 static inline void jit_h(uint16_t h)
 {
-	if (jit_pos < JIT_CACHE_BYTES / 2)
+	if (jit_pos < jit_free_end)             /* (beyond it: live code) */
 		jit_code[jit_pos++] = h;
 	else
 		jit_full = true;
@@ -517,20 +672,29 @@ static inline uintptr_t jit_addr(uint32_t pos) { return (uintptr_t)&jit_code[pos
 
 /* ---- the compiler ---- */
 
-typedef int (*jit_helper)(CPUI386 *, uint32_t, uint32_t);
+typedef int (*jit_helper)(CPUI386 *, uint32_t, uint32_t, uint32_t);
 typedef uint32_t (*jit_block)(CPUI386 *);
 
 static uint32_t jit_exits[JIT_MAX_INSNS + 1];   /* b.w exit sites to patch */
 static int jit_nexits;
 
 /* a helper's call and its bail (k: instructions before it; ip: its own IP) */
-static bool jit_emit_call(jit_helper h, uint32_t d, uint32_t aux, unsigned k, uword ip, bool ends)
+static bool jit_emit_call(jit_helper h, uint32_t d, uint32_t aux, bool usex, uint32_t x, unsigned k, uword ip,
+			  bool ends)
 {
 	jit_h(0x4620);                          /* mov r0, r4 */
 	jit_imm(1, d);
 	jit_imm(2, aux);
-	if (!jit_branch(jit_addr(jit_pos), (uintptr_t)h & ~1u, true))
-		return false;
+	if (usex)
+		jit_imm(3, x);
+#ifdef JIT_TEST_BLX                     /* (cpubench: every call the long way) */
+	if (true) {
+#else
+	if (!jit_branch(jit_addr(jit_pos), (uintptr_t)h & ~1u, true)) {
+#endif
+		jit_imm(12, (uintptr_t)h | 1);  /* (out of BL's reach: in flash) */
+		jit_h(0x47E0);                  /* blx r12 */
+	}
 	if (ends) {
 		/* cbz r0, bail; movs r0, #k + 1; pop {r4, pc} */
 		uint32_t cb = jit_pos;
@@ -563,27 +727,30 @@ static bool jit_emit_call(jit_helper h, uint32_t d, uint32_t aux, unsigned k, uw
 
 /* ---- native code: register and immediate forms (they can't fault) ---- */
 
-/* a guest register's offset in CPUI386 (8-bit: AL..BH) */
-static inline uint32_t jit_goff(int r, bool b8)
+/* a guest register's offset in CPUI386, width w (byte: AL..BH) */
+static inline uint32_t jit_goff(int r, int w)
 {
-	return b8 && r > 3 ? (r - 4) * 4 + 1 : r * 4;
+	return w == 0 && r > 3 ? (r - 4) * 4 + 1 : r * 4;
 }
 
-/* ARM rt = guest register r: zero-extended (ldrb/ldrh) or sign-extended */
-static void jit_ldg(int rt, int r, bool b8, bool sx)
+/* ARM rt = guest register r of width w: zero-extended (ldrb/ldrh) or
+ * sign-extended; a dword is ldr */
+static void jit_ldg(int rt, int r, int w, bool sx)
 {
-	uint32_t o = jit_goff(r, b8);
-	if (sx) {
-		jit_h(b8 ? 0xF994 : 0xF9B4);    /* ldrsb.w / ldrsh.w rt, [r4, #o] */
+	uint32_t o = jit_goff(r, w);
+	if (w == 2)
+		jit_h(0x6800 | (o >> 2) << 6 | 4 << 3 | rt);    /* ldr rt, [r4, #o] */
+	else if (sx) {
+		jit_h(w == 0 ? 0xF994 : 0xF9B4);        /* ldrsb.w / ldrsh.w rt, [r4, #o] */
 		jit_h(rt << 12 | o);
 	} else
-		jit_h((b8 ? 0x7800 | o << 6 : 0x8800 | (o >> 1) << 6) | 4 << 3 | rt);
+		jit_h((w == 0 ? 0x7800 | o << 6 : 0x8800 | (o >> 1) << 6) | 4 << 3 | rt);
 }
 
-static void jit_stg(int rt, int r, bool b8)
+static void jit_stg(int rt, int r, int w)
 {
-	uint32_t o = jit_goff(r, b8);
-	jit_h((b8 ? 0x7000 | o << 6 : 0x8000 | (o >> 1) << 6) | 4 << 3 | rt);
+	uint32_t o = jit_goff(r, w);
+	jit_h((w == 2 ? 0x6000 | (o >> 2) << 6 : w == 0 ? 0x7000 | o << 6 : 0x8000 | (o >> 1) << 6) | 4 << 3 | rt);
 }
 
 _Static_assert(offsetof(CPUI386, cc.mask) < 4096, "str.w's imm12");
@@ -595,45 +762,56 @@ static void jit_str(int rt, uint32_t o)
 	jit_h(rt << 12 | o);
 }
 
-/* MOV between registers (src, dst) */
-static void jit_nat_mov(int dst, int src, bool b8)
+/* ldr.w rt, [r4, #o] */
+static void jit_ldr(int rt, uint32_t o)
 {
-	jit_ldg(0, src, b8, false);
-	jit_stg(0, dst, b8);
+	jit_h(0xF8D4);
+	jit_h(rt << 12 | o);
 }
 
-static void jit_nat_mov_ri(int dst, uint32_t imm, bool b8)
+/* MOV between registers (src, dst) */
+static void jit_nat_mov(int dst, int src, int w)
 {
-	if (b8)
+	jit_ldg(0, src, w, false);
+	jit_stg(0, dst, w);
+}
+
+static void jit_nat_mov_ri(int dst, uint32_t imm, int w)
+{
+	if (w == 0)
 		jit_h(0x2000 | (imm & 0xff));   /* movs r0, #imm */
-	else
+	else if (w == 1)
 		jit_movw(0, imm & 0xffff, false);
-	jit_stg(0, dst, b8);
+	else
+		jit_imm(0, imm);
+	jit_stg(0, dst, w);
 }
 
 /* what the lazy flags hold at this point of the block being compiled: set
  * by an instruction of it whose kind is known, a Jcc after it tests them
  * natively. SUB: cc.src1 - cc.src2 (SUB, CMP); LOGIC: cc.dst with CF = OF = 0
- * (AND, OR, XOR, TEST); DST: only cc.dst's ZF and SF (ADD, ADC, SBB, INC, DEC) */
-enum { JCC_NONE, JCC_SUB, JCC_LOGIC, JCC_DST };
+ * (AND, OR, XOR, TEST); ADD: cc.op CC_ADD; INCDEC: CF in cpu->flags; DST:
+ * only cc.dst's ZF and SF (ADC, SBB). A Jcc reads ADD and INCDEC as DST. */
+enum { JCC_NONE, JCC_SUB, JCC_LOGIC, JCC_DST, JCC_ADD, JCC_INCDEC };
 static int jit_cck;
 
 static int jit_cck_of(int op)
 {
-	return op == 5 || op == 7 ? JCC_SUB : op == 1 || op == 4 || op == 6 || op == 8 ? JCC_LOGIC : JCC_DST;
+	return op == 5 || op == 7 ? JCC_SUB : op == 1 || op == 4 || op == 6 || op == 8 ? JCC_LOGIC :
+	       op == 0 ? JCC_ADD : JCC_DST;
 }
 
 /* register dst = dst OP src (or the immediate), op as jh_alu's (8: TEST);
  * ADC/SBB (they read CF) are left to the helper */
-static bool jit_nat_alu(int op, bool b8, int dst, int src, bool imm, uint32_t ival)
+static bool jit_nat_alu(int op, int w, int dst, int src, bool imm, uint32_t ival)
 {
 	if (op == 2 || op == 3)
 		return false;
-	jit_ldg(0, dst, b8, true);
+	jit_ldg(0, dst, w, true);
 	if (imm)
-		jit_imm(1, b8 ? (uint32_t)(int32_t)(s8)ival : (uint32_t)(int32_t)(s16)ival);
+		jit_imm(1, (uint32_t)jit_sx(ival, w));
 	else
-		jit_ldg(1, src, b8, true);
+		jit_ldg(1, src, w, true);
 	int res, cc;
 	uint32_t mask;
 	switch (op) {
@@ -644,7 +822,8 @@ static bool jit_nat_alu(int op, bool b8, int dst, int src, bool imm, uint32_t iv
 	default: jit_h(0x1A42); res = 2; cc = CC_SUB; break;    /* subs r2, r0, r1 */
 	}
 	if (res == 2) {
-		jit_h(b8 ? 0xB252 : 0xB212);    /* sxtb / sxth r2, r2 */
+		if (w < 2)
+			jit_h(w == 0 ? 0xB252 : 0xB212);        /* sxtb / sxth r2, r2 */
 		jit_str(0, offsetof(CPUI386, cc.src1));
 		jit_str(1, offsetof(CPUI386, cc.src2));
 		mask = CF | PF | AF | ZF | SF | OF;
@@ -656,55 +835,52 @@ static bool jit_nat_alu(int op, bool b8, int dst, int src, bool imm, uint32_t iv
 	jit_movw(3, mask, false);
 	jit_str(3, offsetof(CPUI386, cc.mask));
 	if (op < 7)
-		jit_stg(res, dst, b8);
+		jit_stg(res, dst, w);
 	jit_cck = jit_cck_of(op);
 	return true;
 }
 
-/* INC/DEC r16 when CF is dead (jit_cf_dead): INCDEC_helper less its CF save */
-static void jit_nat_incdec(int r, bool dec)
+/* INC/DEC r16|r32 (INCDEC_helper) when the kind of what set the flags last
+ * is known (jit_cck): CF is saved into cpu->flags as get_CF would make it;
+ * false: the helper */
+static bool jit_nat_incdec(int r, bool dec, int w)
 {
-	jit_ldg(0, r, false, true);
+	const uint32_t fl = offsetof(CPUI386, flags);
+	switch (jit_cck) {
+	case JCC_INCDEC:                        /* (CF is in cpu->flags already) */
+		break;
+	case JCC_LOGIC:
+		jit_h(0x6800 | (fl >> 2) << 6 | 4 << 3 | 1);    /* ldr r1, [r4, #flags] */
+		jit_h(0xF021); jit_h(0x0101);                   /* bic r1, r1, #CF */
+		jit_h(0x6000 | (fl >> 2) << 6 | 4 << 3 | 1);    /* str r1, [r4, #flags] */
+		break;
+	case JCC_SUB:                           /* CF = src1 < src2 */
+	case JCC_ADD:                           /* CF = dst < src2 */
+		jit_ldr(2, jit_cck == JCC_SUB ? offsetof(CPUI386, cc.src1) : offsetof(CPUI386, cc.dst));
+		jit_ldr(3, offsetof(CPUI386, cc.src2));
+		jit_h(0x6800 | (fl >> 2) << 6 | 4 << 3 | 1);
+		jit_h(0xF021); jit_h(0x0101);
+		jit_h(0x429A);                                  /* cmp r2, r3 */
+		jit_h(0xBF38);                                  /* it lo */
+		jit_h(0xF041); jit_h(0x0101);                   /* orrlo r1, r1, #CF */
+		jit_h(0x6000 | (fl >> 2) << 6 | 4 << 3 | 1);
+		break;
+	default:
+		return false;
+	}
+	_Static_assert(CF == 1, "bic/orr #1");
+	jit_ldg(0, r, w, true);
 	jit_h(dec ? 0x3801 : 0x3001);           /* subs / adds r0, #1 */
-	jit_h(0xB200);                          /* sxth r0, r0 */
+	if (w == 1)
+		jit_h(0xB200);                  /* sxth r0, r0 */
 	jit_str(0, offsetof(CPUI386, cc.dst));
-	jit_h(0x2300 | (dec ? CC_DEC16 : CC_INC16));
+	jit_h(0x2300 | (dec ? (w == 1 ? CC_DEC16 : CC_DEC32) : (w == 1 ? CC_INC16 : CC_INC32)));
 	jit_str(3, offsetof(CPUI386, cc.op));
 	jit_movw(3, PF | AF | ZF | SF | OF, false);
 	jit_str(3, offsetof(CPUI386, cc.mask));
-	jit_stg(0, r, false);
-	jit_cck = JCC_DST;
-}
-
-/* Is CF written after the instruction at page offset off (k-th, IP ip) by
- * one the block will hold, before anything reads it, can bail or ends the
- * block? Only the native forms that can't bail are looked through. */
-static bool jit_cf_dead(const u8 *base, uword off, unsigned k, uword ip)
-{
-	while (k < JIT_MAX_INSNS && off <= 0x1000 - 16 && ((ip + 15) & 0xffff) > ip) {
-		const u8 *p = base + off;
-		u8 b = p[0], m = p[1];
-		int n, aop = (b >> 3) & 7, gop = (m >> 3) & 7;
-		bool kill = true;
-		if (b >= 0x40 && b <= 0x4f) { n = 1; kill = false; }
-		else if (b >= 0x88 && b <= 0x8b && m >= 0xc0) { n = 2; kill = false; }
-		else if (b >= 0xb0 && b <= 0xb7) { n = 2; kill = false; }
-		else if (b >= 0xb8 && b <= 0xbf) { n = 3; kill = false; }
-		else if (b < 0x40 && (b & 7) < 4 && aop != 2 && aop != 3 && m >= 0xc0) n = 2;
-		else if (b < 0x40 && (b & 7) == 4 && aop != 2 && aop != 3) n = 2;
-		else if (b < 0x40 && (b & 7) == 5 && aop != 2 && aop != 3) n = 3;
-		else if (b >= 0x80 && b <= 0x83 && m >= 0xc0 && gop != 2 && gop != 3) n = b == 0x81 ? 4 : 3;
-		else if ((b == 0x84 || b == 0x85) && m >= 0xc0) n = 2;
-		else if (b == 0xa8) n = 2;
-		else if (b == 0xa9) n = 3;
-		else return false;
-		if (kill)
-			return true;
-		off += n;
-		k++;
-		ip = (ip + n) & 0xffff;
-	}
-	return false;
+	jit_stg(0, r, w);
+	jit_cck = JCC_INCDEC;
+	return true;
 }
 
 /* the enders, natively: r0 = the count, r1 = the next IP, then the block's
@@ -722,13 +898,6 @@ static void jit_nat_take_if(int c)
 	jit_h(0x4661);                          /* mov r1, r12 */
 }
 
-/* ldr.w rt, [r4, #o] */
-static void jit_ldr(int rt, uint32_t o)
-{
-	jit_h(0xF8D4);
-	jit_h(rt << 12 | o);
-}
-
 /* Jcc on the flags kind jit_cck, x86 condition cc: false if it can't */
 static bool jit_nat_jcc(int cc, unsigned k, uword next, uword to)
 {
@@ -736,7 +905,8 @@ static bool jit_nat_jcc(int cc, unsigned k, uword next, uword to)
 	/* (CF = 0: B never, AE always; BE = E; A = NE) */
 	static const int8_t logic[16] = { -1, -1, 16, 17, 0, 1, 0, 1, 4, 5, -1, -1, 11, 10, 13, 12 };
 	static const int8_t dst[16] = { -1, -1, -1, -1, 0, 1, -1, -1, 4, 5, -1, -1, -1, -1, -1, -1 };
-	int c = jit_cck == JCC_SUB ? sub[cc] : jit_cck == JCC_LOGIC ? logic[cc] : jit_cck == JCC_DST ? dst[cc] : -1;
+	int c = jit_cck == JCC_SUB ? sub[cc] : jit_cck == JCC_LOGIC ? logic[cc] :
+		jit_cck == JCC_DST || jit_cck == JCC_ADD || jit_cck == JCC_INCDEC ? dst[cc] : -1;
 	if (c < 0)
 		return false;
 	if (c >= 16) {
@@ -772,11 +942,16 @@ static void jit_nat_loop(bool jcxz, unsigned k, uword next, uword to)
 	jit_nat_take_if(jcxz ? 0 : 1);
 }
 
-/* the instruction at p (IP ip): its helper, or false to end the block before it */
+static inline uint32_t jit_rd16(const u8 *p) { return p[0] | p[1] << 8; }
+static inline uint32_t jit_rd32(const u8 *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+/* the instruction at page offset off (IP ip, k-th of the block): its code
+ * (native or a helper's call); its length, or 0 to end the block before it */
 static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, bool *ends)
 {
 	const u8 *p = base + off;
 	int seg = 7, n = 0;
+	bool o32 = false, a32 = false;
 	u8 b;
 	for (;;) {
 		b = p[n++];
@@ -786,64 +961,84 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		else if (b == 0x3e) seg = SEG_DS;
 		else if (b == 0x64) seg = SEG_FS;
 		else if (b == 0x65) seg = SEG_GS;
+		else if (b == 0x66) o32 = true;
+		else if (b == 0x67) a32 = true;
 		else break;
 		if (n > 4) return 0;
 	}
-	uint32_t d = (uint32_t)seg << 8;
+	int wv = o32 ? 2 : 1;                   /* the width of a v operand */
+	uint32_t d = (uint32_t)seg << 8 | (a32 ? D_A32 : 0), x = 0;
+	bool usex = false;
+#define W(w) (d |= (uint32_t)(w) << 12)
 #define MODRM() do { \
 		u8 m = p[n++]; \
 		d |= m; \
 		int mod = m >> 6, rm = m & 7; \
-		if (mod == 1) { d |= (uint32_t)(u16)(s8)p[n] << 16; n++; } \
-		else if (mod == 2 || (mod == 0 && rm == 6)) { d |= (uint32_t)(p[n] | p[n + 1] << 8) << 16; n += 2; } \
+		if (!a32) { \
+			if (mod == 1) { d |= (uint32_t)(u16)(s8)p[n] << 16; n++; } \
+			else if (mod == 2 || (mod == 0 && rm == 6)) { d |= jit_rd16(p + n) << 16; n += 2; } \
+		} else if (mod != 3) { \
+			if (rm == 4) { \
+				u8 sib = p[n++]; \
+				d |= (uint32_t)sib << 16; \
+				if (mod == 0 && (sib & 7) == 5) { x = jit_rd32(p + n); n += 4; d |= D_XDISP; } \
+			} \
+			if (mod == 1) { x = (uint32_t)(int32_t)(s8)p[n]; n++; d |= D_XDISP; } \
+			else if (mod == 2 || (mod == 0 && rm == 5)) { x = jit_rd32(p + n); n += 4; d |= D_XDISP; } \
+		} \
+		if (d & D_XDISP) usex = true; \
 	} while (0)
+	/* an immediate of width w (into x); a 67h displacement holds x already */
+#define IMM(w) ({ \
+		uint32_t _i = (w) == 0 ? p[n] : (w) == 1 ? jit_rd16(p + n) : jit_rd32(p + n); \
+		n += 1 << (w); \
+		_i; })
+#define SETX(v) do { if (d & D_XDISP) return 0; x = (v); usex = true; } while (0)
 #define NATIVE() do { *ends = false; return n; } while (0)
 #define NATIVE_END() do { *ends = true; return n; } while (0)
 #define CALL(h, aux, end) do { \
 		*ends = (end); \
 		if ((h) == jh_alu) jit_cck = jit_cck_of((aux) & 15); \
-		else if ((h) == jh_incdec) jit_cck = JCC_DST; \
-		else if ((h) != jh_mov && (h) != jh_push && (h) != jh_pop && (h) != jh_lea && (h) != jh_xchg) \
+		else if ((h) == jh_incdec) jit_cck = JCC_INCDEC; \
+		else if ((h) != jh_mov && (h) != jh_push && (h) != jh_pop && (h) != jh_lea && (h) != jh_xchg && \
+			 (h) != jh_movx) \
 			jit_cck = JCC_NONE; \
-		uword _next = (ip + n) & 0xffff; (void)_next; \
-		if (!jit_emit_call(h, d, (aux), k, ip, end)) return 0; \
+		if (!jit_emit_call(h, d, (aux), usex, x, k, ip, end)) return 0; \
 		return n; \
 	} while (0)
 	uword next;
 	if (b < 0x40 && (b & 7) < 4) {                       /* ALU Eb,Gb Ev,Gv Gb,Eb Gv,Ev */
+		int w = b & 1 ? wv : 0;
+		W(w);
 		MODRM();
-		if (D_MOD(d) == 3 && jit_nat_alu((b >> 3) & 7, !(b & 1), (b & 2) ? D_REG(d) : D_RM(d),
+		if (D_MOD(d) == 3 && jit_nat_alu((b >> 3) & 7, w, (b & 2) ? D_REG(d) : D_RM(d),
 						 (b & 2) ? D_RM(d) : D_REG(d), false, 0))
 			NATIVE();
-		CALL(jh_alu, ((b >> 3) & 7) | ((b & 1) ? 0 : 16) | ((b & 2) ? 32 : 0), false);
+		CALL(jh_alu, ((b >> 3) & 7) | ((b & 2) ? 32 : 0), false);
 	}
-	if (b < 0x40 && (b & 7) == 4) {                      /* ALU AL,Ib */
+	if (b < 0x40 && ((b & 7) == 4 || (b & 7) == 5)) {    /* ALU AL,Ib / eAX,Iv */
+		int w = b & 1 ? wv : 0;
+		W(w);
 		d |= 0xc0 | ((b >> 3) & 7) << 3;                /* mod 3, rm 0, reg = the operation */
-		u8 i = p[n++];
-		if (jit_nat_alu((b >> 3) & 7, true, 0, 0, true, i))
+		uint32_t i = IMM(w);
+		if (jit_nat_alu((b >> 3) & 7, w, 0, 0, true, i))
 			NATIVE();
-		CALL(jh_alu, ((b >> 3) & 7) | 16 | 64 | (uint32_t)i << 16, false);
+		SETX(i);
+		CALL(jh_alu, ((b >> 3) & 7) | 64, false);
 	}
-	if (b < 0x40 && (b & 7) == 5) {                      /* ALU AX,Iw */
-		d |= 0xc0 | ((b >> 3) & 7) << 3;
-		u16 i = p[n] | p[n + 1] << 8;
-		n += 2;
-		if (jit_nat_alu((b >> 3) & 7, false, 0, 0, true, i))
+	if (b >= 0x40 && b <= 0x4f) {                        /* INC/DEC r16|r32 */
+		W(wv);
+		if (jit_nat_incdec(b & 7, b & 8, wv))
 			NATIVE();
-		CALL(jh_alu, ((b >> 3) & 7) | 64 | (uint32_t)i << 16, false);
-	}
-	if (b >= 0x40 && b <= 0x4f) {                        /* INC/DEC r16 */
-		if (n == 1 && jit_cf_dead(base, off + 1, k + 1, (ip + 1) & 0xffff)) {
-			jit_nat_incdec(b & 7, b & 8);
-			NATIVE();
-		}
 		CALL(jh_incdec, (b & 7) | (b & 8) | 32, false);
 	}
-	if (b >= 0x50 && b <= 0x57) CALL(jh_push, b & 7, false);
-	if (b >= 0x58 && b <= 0x5f) CALL(jh_pop, b & 7, false);
-	if (b == 0x68) { u16 i = p[n] | p[n + 1] << 8; n += 2; CALL(jh_push, i | 0x10000u, false); }
-	if (b == 0x6a) { u16 i = (u16)(s8)p[n++]; CALL(jh_push, i | 0x10000u, false); }
+	if (b >= 0x50 && b <= 0x57) { W(wv); CALL(jh_push, b & 7, false); }
+	if (b >= 0x58 && b <= 0x5f) { W(wv); CALL(jh_pop, b & 7, false); }
+	if (b == 0x68) { W(wv); SETX(IMM(wv)); CALL(jh_push, 0x100, false); }
+	if (b == 0x6a) { W(wv); SETX((uint32_t)(int32_t)(s8)p[n]); n++; CALL(jh_push, 0x100, false); }
 	if ((b >= 0x70 && b <= 0x7f) || b == 0xeb || (b >= 0xe0 && b <= 0xe3)) {
+		if (o32 || a32)
+			return 0;
 		s8 rel = p[n++];
 		next = (ip + n) & 0xffff;
 		uint32_t aux = next | (uint32_t)(u16)rel << 16;
@@ -865,57 +1060,105 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		}
 		CALL(jh_loop, aux, true);
 	}
-	if (b == 0x80 || b == 0x82 || b == 0x81 || b == 0x83) {
+	if (b == 0x0f) {
+		u8 b2 = p[n++];
+		if (b2 >= 0x80 && b2 <= 0x8f) {                 /* Jcc rel16 */
+			if (o32)
+				return 0;
+			u16 rel = jit_rd16(p + n);
+			n += 2;
+			next = (ip + n) & 0xffff;
+			uword to = (next + rel) & 0xffff;
+			d = 0x70 | (b2 & 15);
+			if (jit_nat_jcc(b2 & 15, k, next, to))
+				NATIVE_END();
+			CALL(jh_jcc, next | (uint32_t)rel << 16, true);
+		}
+		if (b2 == 0xb6 || b2 == 0xb7 || b2 == 0xbe || b2 == 0xbf) {     /* MOVZX, MOVSX */
+			W(wv);
+			MODRM();
+			CALL(jh_movx, (b2 & 1) | (b2 & 8 ? 2 : 0), false);
+		}
+		return 0;
+	}
+	if (b >= 0x80 && b <= 0x83) {
+		int w = b & 1 ? wv : 0;
+		W(w);
 		MODRM();
-		uint32_t i;
-		if (b == 0x81) { i = p[n] | p[n + 1] << 8; n += 2; }
-		else if (b == 0x83) { i = (u16)(s8)p[n++]; }
-		else { i = p[n++]; }
-		if (D_MOD(d) == 3 && jit_nat_alu(D_REG(d), !(b & 1), D_RM(d), 0, true, i))
+		uint32_t i = b == 0x81 ? IMM(wv) : b == 0x83 ? (uint32_t)(int32_t)(s8)p[n++] : p[n++];
+		if (D_MOD(d) == 3 && jit_nat_alu(D_REG(d), w, D_RM(d), 0, true, i))
 			NATIVE();
-		CALL(jh_alu, D_REG(d) | (b & 1 ? 0 : 16) | 64 | i << 16, false);
+		SETX(i);
+		CALL(jh_alu, D_REG(d) | 64, false);
 	}
 	if (b == 0x84 || b == 0x85) {
+		int w = b & 1 ? wv : 0;
+		W(w);
 		MODRM();
-		if (D_MOD(d) == 3 && jit_nat_alu(8, b == 0x84, D_RM(d), D_REG(d), false, 0))
+		if (D_MOD(d) == 3 && jit_nat_alu(8, w, D_RM(d), D_REG(d), false, 0))
 			NATIVE();
-		CALL(jh_alu, 8 | (b == 0x84 ? 16 : 0), false); }
-	if (b == 0xa8) { d |= 0xc0; u8 i = p[n++]; if (jit_nat_alu(8, true, 0, 0, true, i)) NATIVE(); CALL(jh_alu, 8 | 16 | 64 | (uint32_t)i << 16, false); }
-	if (b == 0xa9) { d |= 0xc0; u16 i = p[n] | p[n + 1] << 8; n += 2; if (jit_nat_alu(8, false, 0, 0, true, i)) NATIVE(); CALL(jh_alu, 8 | 64 | (uint32_t)i << 16, false); }
-	if (b == 0x86 || b == 0x87) { MODRM(); CALL(jh_xchg, b == 0x86, false); }
+		CALL(jh_alu, 8, false);
+	}
+	if (b == 0xa8 || b == 0xa9) {
+		int w = b & 1 ? wv : 0;
+		W(w);
+		d |= 0xc0;
+		uint32_t i = IMM(w);
+		if (jit_nat_alu(8, w, 0, 0, true, i))
+			NATIVE();
+		SETX(i);
+		CALL(jh_alu, 8 | 64, false);
+	}
+	if (b == 0x86 || b == 0x87) { W(b & 1 ? wv : 0); MODRM(); CALL(jh_xchg, 0, false); }
 	if (b >= 0x88 && b <= 0x8b) {
+		int w = b & 1 ? wv : 0;
+		W(w);
 		MODRM();
 		if (D_MOD(d) == 3) {
-			if (b & 2) jit_nat_mov(D_REG(d), D_RM(d), !(b & 1));
-			else jit_nat_mov(D_RM(d), D_REG(d), !(b & 1));
+			if (b & 2) jit_nat_mov(D_REG(d), D_RM(d), w);
+			else jit_nat_mov(D_RM(d), D_REG(d), w);
 			NATIVE();
 		}
-		CALL(jh_mov, b & 3, false);
+		CALL(jh_mov, (b & 2) ? 1 : 0, false);
 	}
 	if (b == 0x8d) {
+		W(wv);
 		MODRM();
 		if (D_MOD(d) == 3) return 0;
 		CALL(jh_lea, 0, false);
 	}
-	if (b == 0x90 || b == 0x98 || b == 0x99 || b == 0xf5 || (b >= 0xf8 && b <= 0xf9) || b == 0xfc || b == 0xfd)
+	if (b == 0x90 || b == 0x98 || b == 0x99 || b == 0xf5 || (b >= 0xf8 && b <= 0xf9) || b == 0xfc || b == 0xfd) {
+		W(wv);
 		CALL(jh_misc, b, false);
-	if (b >= 0x91 && b <= 0x97) CALL(jh_xchg, (b & 7) | 0x100, false);
-	if (b >= 0xb0 && b <= 0xb7) { u8 i = p[n++]; jit_nat_mov_ri(b & 7, i, true); NATIVE(); }
-	if (b >= 0xb8 && b <= 0xbf) { u16 i = p[n] | p[n + 1] << 8; n += 2; jit_nat_mov_ri(b & 7, i, false); NATIVE(); }
-	if (b == 0xc0 || b == 0xc1) { MODRM(); u8 i = p[n++]; CALL(jh_shift, 2 | (b == 0xc0 ? 16 : 0) | (uint32_t)i << 8, false); }
-	if (b >= 0xd0 && b <= 0xd3) { MODRM(); CALL(jh_shift, ((b >> 1) & 1) | (b & 1 ? 0 : 16), false); }
-	if (b == 0xc2) { u16 i = p[n] | p[n + 1] << 8; n += 2; CALL(jh_ret, i, true); }
-	if (b == 0xc3) CALL(jh_ret, 0, true);
+	}
+	if (b >= 0x91 && b <= 0x97) { W(wv); CALL(jh_xchg, (b & 7) | 0x100, false); }
+	if (b >= 0xb0 && b <= 0xb7) { jit_nat_mov_ri(b & 7, IMM(0), 0); NATIVE(); }
+	if (b >= 0xb8 && b <= 0xbf) { jit_nat_mov_ri(b & 7, IMM(wv), wv); NATIVE(); }
+	if (b == 0xc0 || b == 0xc1) {
+		W(b & 1 ? wv : 0);
+		MODRM();
+		u8 i = p[n++];
+		CALL(jh_shift, 2 | (uint32_t)i << 8, false);
+	}
+	if (b >= 0xd0 && b <= 0xd3) { W(b & 1 ? wv : 0); MODRM(); CALL(jh_shift, (b >> 1) & 1, false); }
+	if (b == 0xc2 || b == 0xc3) {
+		if (o32)
+			return 0;
+		uint32_t i = b == 0xc2 ? IMM(1) : 0;
+		CALL(jh_ret, i, true);
+	}
 	if (b == 0xc6 || b == 0xc7) {
+		int w = b & 1 ? wv : 0;
+		W(w);
 		MODRM();
 		if (D_REG(d) != 0) return 0;
-		uint32_t i;
-		if (b == 0xc6) i = p[n++];
-		else { i = p[n] | p[n + 1] << 8; n += 2; }
-		CALL(jh_mov, (b == 0xc6 ? 4 : 5) | i << 16, false);
+		SETX(IMM(w));
+		CALL(jh_mov, 2, false);
 	}
 	if (b == 0xe8 || b == 0xe9) {
-		u16 rel = p[n] | p[n + 1] << 8;
+		if (o32)
+			return 0;
+		u16 rel = jit_rd16(p + n);
 		n += 2;
 		next = (ip + n) & 0xffff;
 		if (b == 0xe9) {
@@ -926,41 +1169,47 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		CALL(jh_call, next | (uint32_t)rel << 16, true);
 	}
 	if (b == 0xf6 || b == 0xf7) {
+		int w = b & 1 ? wv : 0;
+		W(w);
 		MODRM();
 		int op = D_REG(d);
 		if (op == 0 || op == 1) {
-			uint32_t i;
-			if (b == 0xf6) i = p[n++];
-			else { i = p[n] | p[n + 1] << 8; n += 2; }
-			if (D_MOD(d) == 3 && jit_nat_alu(8, b == 0xf6, D_RM(d), 0, true, i))
+			uint32_t i = IMM(w);
+			if (D_MOD(d) == 3 && jit_nat_alu(8, w, D_RM(d), 0, true, i))
 				NATIVE();
-			CALL(jh_alu, 8 | (b == 0xf6 ? 16 : 0) | 64 | i << 16, false);
+			SETX(i);
+			CALL(jh_alu, 8 | 64, false);
 		}
 		if (op >= 6) return 0;                  /* DIV, IDIV: #DE */
-		CALL(jh_grp3, b == 0xf6, false);
+		CALL(jh_grp3, 0, false);
 	}
 	if (b == 0xfe || b == 0xff) {
+		W(b & 1 ? wv : 0);
 		MODRM();
 		int op = D_REG(d);
 		if (op > 1) return 0;
-		CALL(jh_incdec, (op ? 8 : 0) | (b == 0xfe ? 16 : 0), false);
+		CALL(jh_incdec, op ? 8 : 0, false);
 	}
 	return 0;
+#undef W
 #undef MODRM
+#undef IMM
+#undef SETX
 #undef NATIVE
 #undef NATIVE_END
 #undef CALL
 }
 
 /* compile the block at CS:IP (linear lin); its halfword offset + 1, or 0 */
-static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, uword ip)
+static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, uword ip, uint8_t *len, bool *falls)
 {
+	if (lin + 0x1000 > JIT_LIN_END)
+		return 0;
 	if (!plain_page(cpu, lin))
 		return 0;
 	const u8 *base = cpu->phys_mem + (lin & ~0xfffu);
 	uword off = lin & 0xfff;
-	if (jit_used + 64 + JIT_MAX_INSNS * 32 > JIT_CACHE_BYTES / 2)
-		jit_flush();
+	jit_make_room(64 + JIT_MAX_INSNS * 32);
 	jit_pos = jit_used;
 	jit_full = false;
 	jit_nexits = 0;
@@ -970,7 +1219,8 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 	unsigned k = 0;
 	bool ended = false;
 	jit_cck = JCC_NONE;
-	while (k < JIT_MAX_INSNS && off <= 0x1000 - 16 && ((ip + 15) & 0xffff) > ip) {
+	uword off0 = off;
+	while (k < JIT_MAX_INSNS && off <= 0x1000 - 16 && ((ip + 15) & 0xffff) > ip && off - off0 <= JIT_MAX_BYTES - 15) {
 		bool ends = false;
 		int n = jit_compile_insn(base, off, ip, k, &ends);
 		if (!n || jit_full)
@@ -983,6 +1233,7 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 			break;
 		}
 	}
+	*falls = !ended;
 	if (!k || jit_full) {
 		jit_pos = start;
 		return 0;
@@ -1009,8 +1260,12 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 	jit_pos = save;
 	jit_used = (jit_pos + 1) & ~1u;         /* (blocks start word-aligned) */
 	/* the page's code is compiled: stores to it go the slow way */
-	uword page = lin >> 12;
-	if (page < JIT_PAGES) {
+	uword page = lin >> 12, end = (lin & ~0xfffu) + off;
+	*len = end - lin;
+	for (uword c = lin >> JIT_CHUNK_SH; c <= (end - 1) >> JIT_CHUNK_SH; c++)
+		jit_chunks[c >> 5] |= 1u << (c & 31);
+	memset(jit_safe, 0, sizeof jit_safe);
+	{
 		jit_pages[page >> 5] |= 1u << (page & 31);
 		struct tlb_entry *e = &cpu->tlb.tab[page % tlb_size];
 		if (e->wtag == page)
@@ -1024,19 +1279,19 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 /* from cpu_exec1's loop head (real mode): the instructions compiled blocks ran
  * from CS:IP, one after another while each lands on the next and the slice
  * has budget left (IRQs wait for the slice's end in the interpreter too); 0
- * if none ran. cpu->next_ip is where to go on; *bailed: it is an instruction
- * a block gave back, for the interpreter. */
-static int __not_in_flash_func(jit_enter)(CPUI386 *cpu, int budget, bool *bailed)
+ * if none ran. cpu->next_ip is where to go on; *stop: it is an instruction a
+ * block gave back or stopped before, for the interpreter, with a block
+ * likely right after it. */
+static int __not_in_flash_func(jit_enter)(CPUI386 *cpu, int budget, bool *stop)
 {
-	if (jit_dirty)
-		jit_flush();
 	if ((cpu->cr0 & 1) || !cpu->code16) {
 		if (jit_used)
 			jit_flush();
 		return 0;
 	}
 	int total = 0;
-	*bailed = false;
+	bool falls = false;
+	*stop = false;
 	do {
 		uword ip = cpu->next_ip, csb = cpu->seg[SEG_CS].base;
 		uword lin = csb + ip;
@@ -1050,12 +1305,14 @@ static int __not_in_flash_func(jit_enter)(CPUI386 *cpu, int budget, bool *bailed
 			e->off = 0;
 		}
 		if (!e->off) {
-			if (++e->count < JIT_THRESH)
+			if ((++e->count & ~JIT_DROPPED) < JIT_THRESH)
 				break;
-			uint32_t o = jit_compile(cpu, lin, ip);
+			bool f = false;
+			uint32_t o = jit_compile(cpu, lin, ip, &e->len, &f);
 			e->off = o ? o : JIT_NO_CODE;
 			if (!o)
 				break;
+			e->count = (e->count & JIT_DROPPED) | (f ? JIT_FALLS : 0);
 		}
 		if (e->off == JIT_NO_CODE)
 			break;
@@ -1065,13 +1322,12 @@ static int __not_in_flash_func(jit_enter)(CPUI386 *cpu, int budget, bool *bailed
 		jit_stat_insns += n;
 		if (!n) {
 			jit_stat_bails++;
-			*bailed = true;
-			break;
+			*stop = true;
+			return total;
 		}
 		total += n;
-		/* (a store into a compiled page flushed the cache: look again) */
-		if (jit_dirty)
-			jit_flush();
+		falls = e->count & JIT_FALLS;
 	} while (total < budget);
+	*stop = falls;
 	return total;
 }

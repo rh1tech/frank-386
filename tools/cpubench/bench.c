@@ -198,10 +198,13 @@ static void gen_insn(void)
 	bool o16 = rn(6) == 0, a16 = rn(16) == 0;
 	int seg = rn(10);
 	int k = rn(100);
-	if (rm16 && jmode) {    /* FZJIT: what jit16.inc compiles (no 66h/67h, 0F, strings, BCD) */
-		o16 = a16 = false;
+	if (rm16 && jmode) {    /* FZJIT: what jit16.inc compiles (1: no 66h/67h or 0F; 2: with them) */
+		if (jmode == 1)
+			o16 = a16 = false;
+		else
+			o16 = rn(3) == 0, a16 = rn(4) == 0;
 		static const uint8_t ks[] = { 0, 5, 10, 15, 21, 22, 24, 26, 30, 34, 36, 38, 40, 42, 44, 46, 47, 48, 49,
-					      50, 52, 54, 56, 60, 63, 74, 76, 78, 79, 94, 95 };
+					      50, 52, 54, 56, 60, 63, 64, 74, 76, 78, 79, 94, 95 };
 		k = ks[rn(sizeof ks)];
 	}
 	if (kmode) {
@@ -244,6 +247,8 @@ static void gen_insn(void)
 		}
 	}
 	int sub0f = rn(11);
+	if (jmode == 2 && k >= 64 && k < 74)
+		sub0f = 0;              /* (of 0F: Jcc near; MOVZX/MOVSX come with the MOV forms) */
 	if ((k >= 74 && k < 80) || (k >= 64 && k < 74 && sub0f == 0))
 		o16 = a16 = false;          /* (a 16-bit IP leaves the code page) */
 	if (k >= 80 && k < 88) {            /* string ops: ECX bounded, DF either way, first */
@@ -380,7 +385,7 @@ static int bench16(const char *name, const uint8_t *img, unsigned size)
 {
 	memset(mem, 0, 0x100000);
 	memcpy(mem + 0x20000, img, size);
-	jit_note_write(0x20000, size);
+	jit_note_write(0, 0x100000);
 	CPUI386 *cpu = new_cpu(0);
 	cpui386_reset(cpu);
 	cpui386_flush_tlb(cpu);
@@ -727,7 +732,11 @@ int main(void)
 	kmode = 1;
 #endif
 	mem_slack_clear();
-	int r = fuzz(ARM_FUZZ, 0, ARM_FUZZ_N, 0);
+#ifndef ARM_FUZZ_START
+#define ARM_FUZZ_START 0
+#define ARM_FUZZ_V 0
+#endif
+	int r = fuzz(ARM_FUZZ, ARM_FUZZ_START, ARM_FUZZ_N, ARM_FUZZ_V);
 #if JIT16
 	{
 		extern uint32_t jit_stat_runs, jit_stat_insns, jit_stat_blocks, jit_stat_flushes, jit_stat_bails;
@@ -746,15 +755,16 @@ int main(void)
 #else
 		bad |= bench(arm_bench_names[i], img, size, 0);
 #endif
-	}
 #if JIT16
-	{
-		extern uint32_t jit_stat_runs, jit_stat_insns, jit_stat_blocks, jit_stat_flushes, jit_stat_bails;
-		printf("J runs %lu insns %lu blocks %lu flushes %lu bails %lu\n", (unsigned long)jit_stat_runs,
+		/* (each image's own: the counters from zero) */
+		extern uint32_t jit_stat_runs, jit_stat_insns, jit_stat_blocks, jit_stat_flushes, jit_stat_bails,
+			jit_stat_invals;
+		printf("J runs %lu insns %lu blocks %lu flushes %lu bails %lu invals %lu\n", (unsigned long)jit_stat_runs,
 		       (unsigned long)jit_stat_insns, (unsigned long)jit_stat_blocks, (unsigned long)jit_stat_flushes,
-		       (unsigned long)jit_stat_bails);
-	}
+		       (unsigned long)jit_stat_bails, (unsigned long)jit_stat_invals);
+		jit_stat_runs = jit_stat_insns = jit_stat_blocks = jit_stat_flushes = jit_stat_bails = jit_stat_invals = 0;
 #endif
+	}
 	extern void arm_prof_dump(void);
 	arm_prof_dump();
 #ifdef FX_KSTATS
