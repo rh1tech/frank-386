@@ -654,6 +654,55 @@ JHF jh_retf(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 	return 1;
 }
 
+/* FF /2 CALL Ev, /3 CALL Mp, /4 JMP Ev, /5 JMP Mp, /6 PUSH Ev (aux = the
+ * IP after it), width D_W; the target read first, as cpu_exec1 */
+JH(jh_ff)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
+{
+	int op = D_REG(d), w = D_W(d), sz = 1 << w;
+	uint32_t v, sel = 0;
+	if (D_MOD(d) == 3) {
+		if (op == 3 || op == 5)
+			return 0;
+		v = jit_lr(cpu, D_RM(d), w);
+	} else {
+		int seg;
+		uword addr = jit_ea(cpu, d, x, &seg);
+		OptAddr m, ms;
+		if (!JIT_AT(&m, 1, seg, addr, sz))
+			return 0;
+		if ((op == 3 || op == 5) && !JIT_AT(&ms, 1, seg, addr + sz, 2))
+			return 0;
+		v = jit_lm(cpu, &m, w);
+		if (op == 3 || op == 5)
+			sel = laddr16(&ms);
+	}
+	uword sp = lreg16(4);
+	OptAddr m1, m2;
+	switch (op) {
+	case 6:                                 /* PUSH */
+		return jit_push(cpu, v, w);
+	case 2:                                 /* CALL near */
+		if (!jit_push(cpu, aux, w))
+			return 0;
+		/* fall through */
+	case 4:                                 /* JMP near */
+		cpu->next_ip = v & 0xffff;
+		return 1;
+	case 3:                                 /* CALL far */
+		if (!JIT_AT(&m1, 2, SEG_SS, (sp - sz) & 0xffff, sz) || !JIT_AT(&m2, 2, SEG_SS, (sp - 2 * sz) & 0xffff, sz))
+			return 0;
+		sreg16(4, (sp - 2 * sz) & 0xffff);
+		jit_sm(cpu, &m1, w, cpu->seg[SEG_CS].sel);
+		jit_sm(cpu, &m2, w, aux);
+		/* fall through */
+	default:                                /* JMP far */
+		if (!set_seg(cpu, SEG_CS, sel))
+			return 0;
+		cpu->next_ip = v & 0xffff;
+		return 1;
+	}
+}
+
 /* x87, D8..DF (aux = the opcode - D8): fpu.c's, as cpu_exec1's ESC(); a
  * fault (#NM, the operand's) bails, and the interpreter raises it */
 JH(jh_esc)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
@@ -1094,13 +1143,29 @@ static void jit_nat_loop(bool jcxz, unsigned k, uword next, uword to)
  * (push {r4, lr} at its start) and returns to jit_enter with r0 = the
  * instructions done; next_ip is set. */
 
-/* the host address of a memory operand (r1 = offset, r2 = desc: segment,
- * bit 3 write, [5:4] log2 size), or 0: the slow path couldn't (an I/O page,
- * across pages, a store into compiled code, an exception to come) */
+#define JIT_SEGOFF(sg, f) (offsetof(CPUI386, seg) + (sg) * sizeof(((CPUI386 *)0)->seg[0]) + \
+			   offsetof(__typeof__(((CPUI386 *)0)->seg[0]), f))
+
+/* (the TLB entry's size: tlb_entry's pad, i386.h) */
+#if UINTPTR_MAX == 0xffffffffu && (FX_KERNEL || !defined(PICO_ON_DEVICE))
+#define JIT_TLB_28 ""
+_Static_assert(sizeof(struct tlb_entry) == 32, "jit_mem_rd's index");
+#else
+#define JIT_TLB_28 "sub r12, r12, lr, lsl #2\n\t"
+_Static_assert(sizeof(struct tlb_entry) == 28, "jit_mem_rd's index");
+#endif
+
+/* desc (r2) of a memory operand: [7:0] the offset of its segment's base in
+ * CPUI386, [10:8] size - 1, [14:12] the segment, bit 15 a store */
+#define JIT_MDESC(sg, size, wr) (JIT_SEGOFF(sg, base) | ((size) - 1) << 8 | (sg) << 12 | (wr) << 15)
+
+/* the host address of a memory operand (r1 = offset, r2 = desc), or 0: the
+ * slow path couldn't (an I/O page, across pages, a store into compiled code,
+ * an exception to come) */
 static uintptr_t __not_in_flash_func(jit_mem_c)(CPUI386 *cpu, uword off, uint32_t desc)
 {
-	int sg = desc & 7, size = 1 << ((desc >> 4) & 3);
-	bool wr = desc & 8;
+	int sg = (desc >> 12) & 7, size = ((desc >> 8) & 7) + 1;
+	bool wr = desc >> 15;
 	uword lin = cpu->seg[sg].base + off, lim = cpu->seg[sg].limit;
 	struct tlb_entry *e = &cpu->tlb.tab[(lin >> 12) % tlb_size];
 	if (likely((wr ? e->wtag : e->rtag) == (lin >> 12) && (lin & 0xfff) <= 0x1000u - size && off <= lim &&
@@ -1112,24 +1177,61 @@ static uintptr_t __not_in_flash_func(jit_mem_c)(CPUI386 *cpu, uword off, uint32_
 	return (uintptr_t)cpu->phys_mem + m.addr1;
 }
 
-/* r1 = offset, r2 = desc, r3 = IP | k << 16 -> r0 = the host address; else
- * the block ends before this instruction (k done, next_ip = IP) */
-__attribute__((naked, noinline)) static void __not_in_flash_func(jit_mem_tramp)(void)
-{
-	__asm volatile(
-		"push {r3, lr}\n\t"
-		"mov r0, r4\n\t"
-		"bl %c[fn]\n\t"
-		"cbz r0, 1f\n\t"
-		"pop {r3, pc}\n"
-		"1:\n\t"
-		"pop {r3, r12}\n\t"
-		"uxth r1, r3\n\t"
-		"lsrs r0, r3, #16\n\t"
-		"str r1, [r4, %[nip]]\n\t"
-		"pop {r4, pc}\n\t"
-		:: [fn] "i" (jit_mem_c), [nip] "i" (offsetof(CPUI386, next_ip)));
+/* r1 = offset, r2 = desc, r3 = IP | k << 16 -> r0 = the host address: the
+ * TLB's hit here (JIT_AT's checks), else jit_mem_c; if that can't, the block
+ * ends before this instruction (k done, next_ip = IP) */
+#define JIT_MEM_TRAMP(name, tag) \
+__attribute__((naked, noinline)) static void __not_in_flash_func(name)(void) \
+{ \
+	__asm volatile( \
+		"push {r1, r2, r3, lr}\n\t" \
+		"uxtb r0, r2\n\t" \
+		"add r0, r4\n\t"                       /* &seg.base */ \
+		"ldr r12, [r0, #4]\n\t"                /* limit */ \
+		"ubfx lr, r2, #8, #3\n\t" \
+		"adds lr, r1, lr\n\t"                  /* the last byte's offset */ \
+		"bcs 2f\n\t" \
+		"cmp lr, r12\n\t" \
+		"bhi 2f\n\t" \
+		"ldr r0, [r0]\n\t" \
+		"add r0, r1\n\t"                       /* linear */ \
+		"ldr r12, [r4, %[tab]]\n\t" \
+		"ubfx lr, r0, #12, #9\n\t" \
+		"add r12, r12, lr, lsl #5\n\t" \
+		JIT_TLB_28 \
+		"ldr lr, [r12, %[tg]]\n\t" \
+		"cmp lr, r0, lsr #12\n\t" \
+		"bne 2f\n\t" \
+		"ubfx lr, r0, #0, #12\n\t" \
+		"ubfx r3, r2, #8, #3\n\t" \
+		"add lr, r3\n\t" \
+		"lsrs lr, lr, #12\n\t"                 /* across the page */ \
+		"bne 2f\n\t" \
+		"ldr lr, [r12, %[hb]]\n\t" \
+		"add r0, lr\n\t" \
+		"pop {r1, r2, r3, pc}\n" \
+		"2:\n\t" \
+		"mov r0, r4\n\t" \
+		"ldrd r1, r2, [sp]\n\t" \
+		"bl %c[fn]\n\t" \
+		"cbz r0, 1f\n\t" \
+		"pop {r1, r2, r3, pc}\n" \
+		"1:\n\t" \
+		"ldr r3, [sp, #8]\n\t" \
+		"add sp, #16\n\t" \
+		"uxth r1, r3\n\t" \
+		"lsrs r0, r3, #16\n\t" \
+		"str r1, [r4, %[nip]]\n\t" \
+		"pop {r4, pc}\n\t" \
+		:: [fn] "i" (jit_mem_c), [nip] "i" (offsetof(CPUI386, next_ip)), \
+		   [tab] "i" (offsetof(CPUI386, tlb.tab)), [tg] "i" (tag), \
+		   [hb] "i" (offsetof(struct tlb_entry, hbase))); \
 }
+_Static_assert(offsetof(__typeof__(((CPUI386 *)0)->seg[0]), limit) ==
+	       offsetof(__typeof__(((CPUI386 *)0)->seg[0]), base) + 4, "[seg.base + 4]");
+_Static_assert(JIT_SEGOFF(SEG_GS, base) < 256, "uxtb");
+JIT_MEM_TRAMP(jit_mem_rd, offsetof(struct tlb_entry, rtag))
+JIT_MEM_TRAMP(jit_mem_wr, offsetof(struct tlb_entry, wtag))
 
 static int jit_step_c(CPUI386 *cpu, uint32_t packed);
 
@@ -1167,8 +1269,6 @@ static void jit_bl(uintptr_t fn)
  * The E operand's offset inline, its host address from jit_mem_tramp, the
  * access through it. */
 
-#define JIT_SEGOFF(sg, f) (offsetof(CPUI386, seg) + (sg) * sizeof(((CPUI386 *)0)->seg[0]) + \
-			   offsetof(__typeof__(((CPUI386 *)0)->seg[0]), f))
 _Static_assert(offsetof(CPUI386, tlb.tab) < 4096, "ldr.w's imm12");
 _Static_assert(tlb_size == 512, "ubfx #12, #9");
 _Static_assert(sizeof(struct tlb_entry) == 28 || sizeof(struct tlb_entry) == 32, "the entry index");
@@ -1256,9 +1356,9 @@ static void jit_st12(int rt, int w)
  * the block before it, in jit_mem_tramp) */
 static void jit_nat_addr(int sg, int size, bool wr, unsigned k, uword ip)
 {
-	jit_movw(2, sg | (wr ? 8 : 0) | (size == 4 ? 2 : size == 2 ? 1 : 0) << 4, false);
+	jit_movw(2, JIT_MDESC(sg, size, wr), false);
 	jit_imm(3, ip | k << 16);
-	jit_bl((uintptr_t)jit_mem_tramp);
+	jit_bl((uintptr_t)(wr ? jit_mem_wr : jit_mem_rd));
 	jit_h(0x4684);                          /* mov r12, r0 */
 }
 
@@ -1672,6 +1772,25 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		jit_st12(0, w);
 		MEM_END(jh_mov, 0);
 	}
+	if (b >= 0xa0 && b <= 0xa3) {                        /* MOV AL|eAX, moffs / moffs, AL|eAX */
+		int w = b & 1 ? wv : 0;
+		W(w);
+		if (a32) {
+			d |= 0x05 | D_XDISP;            /* (mod 0, rm 5: disp32) */
+			x = IMM(2);
+			usex = true;
+		} else
+			d |= 0x06 | IMM(1) << 16;       /* (mod 0, rm 6: disp16) */
+		jit_nat_mem_begin(d, x, 1 << w, b >= 0xa2, k, ip);
+		if (b >= 0xa2) {
+			jit_ldg(0, 0, w, false);
+			jit_st12(0, w);
+		} else {
+			jit_ld12(0, w, false);
+			jit_stg(0, 0, w);
+		}
+		NATIVE();
+	}
 	if (b == 0x8d) {
 		W(wv);
 		MODRM();
@@ -1819,6 +1938,11 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		W(b & 1 ? wv : 0);
 		MODRM();
 		int op = D_REG(d);
+		if (b == 0xff && op >= 2 && op <= 6) {
+			if (op == 6)
+				CALL(jh_ff, 0, false);
+			CALL(jh_ff, (ip + n) & 0xffff, true);
+		}
 		if (op > 1) return 0;
 		int w = b & 1 ? wv : 0;
 		if (jit_nat_incdec(D_RM(d), op, w, D_MOD(d) != 3, d, x, k, ip))
