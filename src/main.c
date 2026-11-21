@@ -1325,6 +1325,11 @@ static bool init_emulator(void) {
 
     // Create PC instance
     DBG_PRINT("\nCreating PC instance...\n");
+#if EXEC1_OVERLAY
+    /* the CPU in SRAM: the classic interpreter or the JIT (config.ini jit=) */
+    cpui386_select_core(config_get_jit());
+    DBG_PRINT("CPU: %s\n", config_get_jit() ? "real-mode JIT" : "classic interpreter");
+#endif
     pc = pc_new(vga_redraw, platform_poll, NULL, NULL, &config);
     if (!pc) {
         printf("ERROR: Failed to create PC instance\n");
@@ -1464,6 +1469,12 @@ static void console_cmd(char *line) {
         /* a floppy image from the card's 386/ into A: or B: (the disk UI's insertdisk) */
         int drive = (line[7] | 0x20) - 'a';
         printf("insert %c: %s: %s\n", 'A' + drive, path, insertdisk(drive, true, false, path) ? "ok" : "failed");
+    }
+    else if (sscanf(line, "jit %d", &(int){0}) == 1) {   /* the jit setting, saved: at the next boot */
+        int on = atoi(line + 4) != 0;
+        config_set_jit(on);
+        config_save_all();
+        printf("jit=%d saved (next boot)\n", on);
     }
     else if (!strcmp(line, "mem")) {           /* the SRAM heap's room (platform_rp2350.c) */
         extern void heap_report(void);

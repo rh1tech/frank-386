@@ -1,8 +1,10 @@
 /*
- * cpu_exec1's body (i386.c includes it twice; see EXEC1_HOT there).
+ * cpu_exec1's body (i386.c includes it two or three times; see EXEC1_HOT
+ * there).
  *
  * EXEC1_NAME the function, EXEC1_ATTR its placement, EXEC1_TAB_ATTR its
- * prefix table's. EXEC1_HOT 1: the SRAM copy, in which every opcode of the
+ * prefix table's. EXEC1_JIT: the JIT's hook at the loop head; EXEC1_COMPACT:
+ * groups 1-5 compactly (the SRAM copy that shares SRAM with the JIT). EXEC1_HOT 1: the SRAM copy, in which every opcode of the
  * COLD set (exec1_cold.h) goes to the stub at the loop's end, which runs that
  * one instruction in the flash copy (EXEC1_HOT 0, every opcode). Nothing has
  * changed when a handler starts (prefixes only set locals), so the flash copy
@@ -32,7 +34,7 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	u8 modrm;
 	OptAddr meml;
 	uword addr;
-#if EXEC1_HOT && JIT16
+#if EXEC1_JIT
 	uword jit_last = cpu->next_ip - 16;     /* (a lookup at the slice's start) */
 	bool jit_resume = false;
 #endif
@@ -41,7 +43,7 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	uword sp_mask = cpu->sp_mask;
 
 	if (code16) cpu->next_ip &= 0xffff;
-#if EXEC1_HOT && JIT16
+#if EXEC1_JIT
 	/* a loop head (IP back, or on by more than an instruction): a compiled
 	 * block there runs instead (jit16.inc) */
 	if (unlikely(cpu->next_ip - jit_last > 15u)) {
@@ -74,7 +76,7 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	{ static uint32_t bb_prev; bb_note(cpu->ip, bb_prev); bb_prev = cpu->ip; }
 #endif
 	TRY(fetch8(cpu, &b1));
-#if EXEC1_HOT && JIT16 && JIT_PROF
+#if EXEC1_JIT && JIT_PROF
 	{
 		extern uint32_t jit_prof_op[256], jit_prof_pfx[3][256];
 		if (!(cpu->cr0 & 1)) {
@@ -197,7 +199,7 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 #define GRPCASE(_case, _rm, _rwm, _op) _case { EXEC1_COLD_GUARD(_op) _rm(_rwm, _op); ebreak; }
 #define GRPEND default: default_ud; } ebreak;
 
-#if EXEC1_HOT && EXEC1_SPLIT
+#if EXEC1_COMPACT
 	/* group 1 compactly (alu_grp1, i386.c): the flash copy below has the
 	 * expansions, in the same order of fetches and translation */
 	ecase(0x80): ecase(0x81): ecase(0x82): ecase(0x83): {
@@ -258,7 +260,7 @@ GRPEND
 	}
 #endif
 
-#if EXEC1_HOT && EXEC1_SPLIT
+#if EXEC1_COMPACT
 	/* group 2 compactly: each operation's macro once per width, on a local
 	 * (the flash copy below has the expansions; RCL/RCR are its) */
 	ecase(0xc0): ecase(0xc1): ecase(0xd0): ecase(0xd1): ecase(0xd2): ecase(0xd3): {
@@ -363,7 +365,7 @@ GRPEND
 
 #endif
 
-#if EXEC1_HOT && EXEC1_SPLIT
+#if EXEC1_COMPACT
 	/* groups 3, 4, 5 compactly, as group 2 (far CALL/JMP: the flash copy's) */
 #define GX_LB(a) ((u8)v)
 #define GX_LW(a) ((u16)v)

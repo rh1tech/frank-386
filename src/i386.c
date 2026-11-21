@@ -4224,6 +4224,20 @@ static bool verbose;
  * cpu_exec1 in SRAM with the rest, which is what runs. The SRAM the cold
  * handlers no longer take is the JIT's code cache.
  */
+/* EXEC1_OVERLAY (NX with CPU_JIT16): SRAM holds one of two variants, chosen
+ * at boot (cpui386_select_core, boards/memmap_nx_overlay.ld): the classic
+ * interpreter, every opcode in SRAM, or the compact one with the JIT */
+#ifndef EXEC1_OVERLAY
+#define EXEC1_OVERLAY 0
+#endif
+#if EXEC1_OVERLAY
+#define EXEC1_JIT_FUNC(name) __attribute__((section(".ovl_jit." #name), noinline))
+#define EXEC1_JIT_DATA(name) __attribute__((section(".ovl_jit." #name)))
+#else
+#define EXEC1_JIT_FUNC(name) __not_in_flash(#name)
+#define EXEC1_JIT_DATA(name) __not_in_flash(#name)
+#endif
+
 #include "exec1_cold.h"
 
 /* The SRAM copy's compact group 1 (80..83): x OP y, op as the reg field, on
@@ -4231,7 +4245,7 @@ static bool verbose;
  * ACOP_helper set them (the flash copy keeps those expansions). Out of line:
  * the group's 8 operations x 3 widths x register/memory had been ~17 KB of
  * cpu_exec1. The result, sign-extended. */
-static uword __not_in_flash_func(alu_grp1)(CPUI386 *cpu, int op, uword x, uword y, int bits)
+static uword EXEC1_JIT_FUNC(alu_grp1) alu_grp1(CPUI386 *cpu, int op, uword x, uword y, int bits)
 {
 	sword a = bits == 8 ? (s8)x : bits == 16 ? (s16)x : (s32)x;
 	sword c = bits == 8 ? (s8)y : bits == 16 ? (s16)y : (s32)y;
@@ -4264,6 +4278,8 @@ logic:
 
 #define EXEC1_COLD_GUARD(op)
 #define EXEC1_HOT 0
+#define EXEC1_JIT 0
+#define EXEC1_COMPACT 0
 #define EXEC1_NAME cpu_exec1_cold
 #ifdef CPU_EXEC1_OPT
 #define EXEC1_ATTR __attribute__((noinline, optimize("Os")))
@@ -4273,6 +4289,8 @@ logic:
 #define EXEC1_TAB_ATTR
 #include "exec1.inc"
 #undef EXEC1_HOT
+#undef EXEC1_JIT
+#undef EXEC1_COMPACT
 #undef EXEC1_NAME
 #undef EXEC1_ATTR
 #undef EXEC1_TAB_ATTR
@@ -4280,18 +4298,66 @@ logic:
 
 #define EXEC1_COLD_GUARD(op) if (EXEC1_SPLIT && EXEC1_IS_COLD(op)) goto exec1_cold;
 #define EXEC1_HOT 1
+#define EXEC1_JIT JIT16
+#define EXEC1_COMPACT EXEC1_SPLIT
 #define EXEC1_NAME cpu_exec1
+#if EXEC1_OVERLAY
+#define EXEC1_ATTR EXEC1_JIT_FUNC(cpu_exec1) __attribute__((optimize(CPU_EXEC1_OPT)))
+#define EXEC1_TAB_ATTR EXEC1_JIT_DATA(pfxlabel)
+#else
 #ifdef CPU_EXEC1_OPT
 #define EXEC1_ATTR IRAM_ATTR_CPU_EXEC1 __attribute__((optimize(CPU_EXEC1_OPT)))
 #else
 #define EXEC1_ATTR IRAM_ATTR_CPU_EXEC1
 #endif
 #define EXEC1_TAB_ATTR __not_in_flash("pfxlabel")
+#endif
 #include "exec1.inc"
 #undef EXEC1_HOT
+#undef EXEC1_JIT
+#undef EXEC1_COMPACT
 #undef EXEC1_NAME
 #undef EXEC1_ATTR
 #undef EXEC1_TAB_ATTR
+#undef EXEC1_COLD_GUARD
+
+#if EXEC1_OVERLAY
+/* the classic variant: every opcode in SRAM, no JIT (the speed protected
+ * mode had before it) */
+#define EXEC1_COLD_GUARD(op)
+#define EXEC1_HOT 1
+#define EXEC1_JIT 0
+#define EXEC1_COMPACT 0
+#define EXEC1_NAME cpu_exec1_classic
+#define EXEC1_ATTR __attribute__((section(".ovl_classic.cpu_exec1"), noinline, optimize(CPU_EXEC1_OPT)))
+#define EXEC1_TAB_ATTR __attribute__((section(".ovl_classic.pfxlabel")))
+#include "exec1.inc"
+#undef EXEC1_HOT
+#undef EXEC1_JIT
+#undef EXEC1_COMPACT
+#undef EXEC1_NAME
+#undef EXEC1_ATTR
+#undef EXEC1_TAB_ATTR
+#undef EXEC1_COLD_GUARD
+
+static bool (*exec1_fn)(CPUI386 *, int) = cpu_exec1_classic;
+
+extern char __ovl_vma[], __ovl_classic_lma[], __ovl_classic_size[], __ovl_jit_lma[], __ovl_jit_size[];
+
+/* the variant SRAM runs, before the CPU does (the jit setting, main.c) */
+void cpui386_select_core(bool jit)
+{
+	if (jit)
+		memcpy(__ovl_vma, __ovl_jit_lma, (size_t)__ovl_jit_size);
+	else
+		memcpy(__ovl_vma, __ovl_classic_lma, (size_t)__ovl_classic_size);
+	__asm volatile ("dsb\n\tisb" ::: "memory");
+	exec1_fn = jit ? cpu_exec1 : cpu_exec1_classic;
+}
+#define EXEC1_CALL(cpu, n) exec1_fn(cpu, n)
+#else
+#define EXEC1_CALL(cpu, n) cpu_exec1(cpu, n)
+#endif
 
 // XXX: incomplete
 enum { TS_JMP, TS_CALL, TS_IRET };

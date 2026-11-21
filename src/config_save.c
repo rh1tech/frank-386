@@ -37,6 +37,7 @@ static int cfg_usb_joystick = 0;
 static int cfg_cpu_freq = CPU_CLOCK_MHZ;
 static int cfg_psram_freq = PSRAM_MAX_FREQ_MHZ;
 static int cfg_flash_freq = FLASH_MAX_FREQ_MHZ;
+static int cfg_jit = 0;         /* the real-mode JIT (builds with it; read at boot) */
 static int cfg_volume = 15;
 static int cfg_voltage = -1;  /* -1 = auto (by cpu_freq) */
 static int cfg_mouse_invert_y = 0;
@@ -210,6 +211,15 @@ void config_set_psram_freq(int mhz) {
         cfg_hw_changed = true;
     }
 }
+int config_get_jit(void) { return cfg_jit; }
+void config_set_jit(int on) {
+    if (cfg_jit != on) {
+        cfg_jit = on;
+        cfg_changed = true;
+        cfg_hw_changed = true;  /* (the CPU's SRAM is chosen at boot) */
+    }
+}
+
 int config_get_flash_freq(void) { return cfg_flash_freq; }
 void config_set_flash_freq(int mhz) {
     if (cfg_flash_freq != mhz) {
@@ -348,6 +358,8 @@ bool config_save_all(void) {
     write_line(&fp, line);
     snprintf(line, sizeof(line), "flash_freq=%d\n", cfg_flash_freq);
     write_line(&fp, line);
+    snprintf(line, sizeof(line), "jit=%d\n", cfg_jit);
+    write_line(&fp, line);
     snprintf(line, sizeof(line), "volume=%d\n", cfg_volume);
     write_line(&fp, line);
     snprintf(line, sizeof(line), "voltage=%d\n", cfg_voltage);
@@ -404,6 +416,8 @@ int parse_frank_386_ini(void* user, const char* section,
         cfg_psram_freq = atoi(value);
     } else if (strcmp(name, "flash_freq") == 0) {
         cfg_flash_freq = atoi(value);
+    } else if (strcmp(name, "jit") == 0) {
+        cfg_jit = atoi(value) != 0;
     } else if (strcmp(name, "volume") == 0) {
         cfg_volume = atoi(value);
     } else if (strcmp(name, "voltage") == 0) {

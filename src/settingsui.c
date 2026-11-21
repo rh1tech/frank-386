@@ -33,6 +33,7 @@ typedef enum {
     SETTING_VOL= 0,
     SETTING_CPU,
     SETTING_FPU,
+    SETTING_JIT,
     SETTING_REDIRECTOR,
     SETTING_PCSPEAKER,
     SETTING_ADLIB,
@@ -109,6 +110,7 @@ static int audio_output_setting = AUDIO_OUTPUT_AUTO;
 // Original values (to detect changes)
 static int orig_cpu, orig_fpu, orig_redirector;
 static int orig_pcspeaker, orig_adlib, orig_soundblaster, orig_tandy, orig_covox, orig_dss, orig_mouse, orig_nes_mouse, orig_nes_joystick, orig_mpu401;
+static int orig_jit;
 static int orig_cpu_freq, orig_psram_freq, orig_flash_freq, orig_volume, orig_voltage, orig_mouse_invert_y, orig_mouse_sensitivity;
 
 // UI dimensions
@@ -215,6 +217,7 @@ void settingsui_open(void) {
     orig_mouse = config_get_mouse();
     orig_nes_mouse = config_get_nes_mouse();
     orig_nes_joystick = config_get_nes_joystick();
+    orig_jit = config_get_jit();
     orig_cpu_freq = config_get_cpu_freq();
     orig_psram_freq = config_get_psram_freq();
     orig_flash_freq = config_get_flash_freq();
@@ -238,6 +241,7 @@ void settingsui_close(void) {
     if (settings_state == SETTINGS_MAIN && config_has_changes()) {
         config_set_cpu_gen(orig_cpu);
         config_set_fpu(orig_fpu);
+        config_set_jit(orig_jit);
         config_set_redirector(orig_redirector);
         config_set_cpu_freq(orig_cpu_freq);
         config_set_psram_freq(orig_psram_freq);
@@ -295,6 +299,12 @@ static void cycle_option(int direction) {
 
         case SETTING_FPU:
             config_set_fpu(config_get_fpu() ? 0 : 1);
+            break;
+
+        case SETTING_JIT:
+#if EXEC1_OVERLAY
+            config_set_jit(!config_get_jit());
+#endif
             break;
 
         case SETTING_REDIRECTOR:
@@ -427,6 +437,7 @@ static void draw_settings_menu(void) {
         "Volume:",
         "CPU Type:",
         "FPU (387):",
+        "Real-mode JIT:",
         "SD cart as H drive:",
         "PC Speaker:",
         "AdLib:",
@@ -470,6 +481,15 @@ static void draw_settings_menu(void) {
                 break;
             case SETTING_FPU:
                 snprintf(value, sizeof(value), "< %s >", config_get_fpu() ? "Enabled" : "Disabled");
+                break;
+            case SETTING_JIT:
+#if EXEC1_OVERLAY
+                /* (the classic interpreter keeps protected mode's speed;
+                 * the JIT speeds real-mode code; at the next boot) */
+                snprintf(value, sizeof(value), "< %s >", config_get_jit() ? "Enabled" : "Disabled");
+#else
+                snprintf(value, sizeof(value), "  n/a");
+#endif
                 break;
             case SETTING_REDIRECTOR:
                 snprintf(value, sizeof(value), "< %s >", config_get_redirector() ? "Enabled" : "Disabled");

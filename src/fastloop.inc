@@ -465,7 +465,7 @@ static bool IRAM_ATTR_FX fast_exec(CPUI386 *cpu, int stepcount)
 
 again:
 	if (!FX_ENABLE || !fx_mode(cpu))
-		return cpu_exec1(cpu, stepcount);
+		return EXEC1_CALL(cpu, stepcount);
 	pc = cpu->next_ip;
 	csb = cpu->seg[SEG_CS].base;
 	dbase = cpu->seg[SEG_DS].base;
