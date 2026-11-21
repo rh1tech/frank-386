@@ -3985,7 +3985,9 @@ static bool verrw_helper(CPUI386 *cpu, int sel, int wr, int *zf)
 	} \
 	cpu->cc.mask &= ~ZF;
 
-#define GvMa GvM
+/* (BOUND: a register operand is #UD, as GvMp's; GvM's register form had it
+ * take the register for an address, with no segment) */
+#define GvMa GvMp
 #define BOUND_helper(BIT, a, b, la, sa, lb, sb) \
 	OptAddr meml1, meml2; \
 	s ## BIT idx = la(a); \
