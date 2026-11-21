@@ -584,14 +584,14 @@ if(CPU_JIT16 AND CPU_EXEC1_SRAM)
         # (config.ini jit=0|1): the classic interpreter, or the compact one
         # with the JIT and a cache that fills the rest of the same SRAM.
         pico_set_linker_script(${BUILD_NAME} ${CMAKE_CURRENT_LIST_DIR}/boards/memmap_nx_overlay.ld)
-        target_compile_definitions(${BUILD_NAME} PRIVATE EXEC1_OVERLAY=1 JIT_CACHE_BYTES=66560)
+        target_compile_definitions(${BUILD_NAME} PRIVATE EXEC1_OVERLAY=1 JIT_CACHE_BYTES=61440)
     endif()
     if(CPU_JIT16_STATS)     # (the per-block-run counters, read over SWD)
         target_compile_definitions(${BUILD_NAME} PRIVATE JIT_STATS=1)
     endif()
     if(CPU_JIT16_PROF)
         # (its tables: room from the code cache)
-        target_compile_definitions(${BUILD_NAME} PRIVATE JIT_PROF=1 JIT_CACHE_BYTES=16384)
+        target_compile_definitions(${BUILD_NAME} PRIVATE JIT_PROF=1 JIT_CACHE_BYTES=61440)
     endif()
 endif()
 # The i386 core's fast loop (fastloop.inc) and its Thumb-2 kernel
