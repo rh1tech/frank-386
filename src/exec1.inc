@@ -258,6 +258,61 @@ GRPEND
 	}
 #endif
 
+#if EXEC1_HOT && EXEC1_SPLIT
+	/* group 2 compactly: each operation's macro once per width, on a local
+	 * (the flash copy below has the expansions; RCL/RCR are its) */
+	ecase(0xc0): ecase(0xc1): ecase(0xd0): ecase(0xd1): ecase(0xd2): ecase(0xd3): {
+		TRY(fetch8(cpu, &modrm));
+		int mod = modrm >> 6, rm = modrm & 7, op = (modrm >> 3) & 7;
+		if (op == 2 || op == 3)
+			goto exec1_cold;
+		int bits = !(b1 & 1) ? 8 : opsz16 ? 16 : 32;
+		if (mod != 3)
+			TRY(modsib(cpu, adsz16, mod, rm, &addr, &curr_seg));
+		u8 cnt = 1;
+		if (b1 <= 0xc1) {
+			TRY(fetch8(cpu, &cnt));
+		} else if (b1 >= 0xd2)
+			cnt = lreg8(1);
+		uword v;
+		if (mod == 3)
+			v = bits == 8 ? lreg8(rm) : bits == 16 ? lreg16(rm) : lreg32(rm);
+		else if (bits == 8) { TRY(translate8(cpu, &meml, 3, curr_seg, addr)); v = laddr8(&meml); }
+		else if (bits == 16) { TRY(translate16(cpu, &meml, 3, curr_seg, addr)); v = laddr16(&meml); }
+		else { TRY(translate32(cpu, &meml, 3, curr_seg, addr)); v = laddr32(&meml); }
+		bool wr = false;
+#define G2_LB(a) ((u8)v)
+#define G2_LW(a) ((u16)v)
+#define G2_LD(a) ((u32)v)
+#define G2_SB(a, x) (v = (u8)(x), wr = true)
+#define G2_SW(a, x) (v = (u16)(x), wr = true)
+#define G2_SD(a, x) (v = (u32)(x), wr = true)
+#define G2(BW, la, sa) \
+		switch (op) { \
+		case 0: { ROL ## BW(0, cnt, la, sa, limm, 0) break; } \
+		case 1: { ROR ## BW(0, cnt, la, sa, limm, 0) break; } \
+		case 5: { SHR ## BW(0, cnt, la, sa, limm, 0) break; } \
+		case 7: { SAR ## BW(0, cnt, la, sa, limm, 0) break; } \
+		default: { SHL ## BW(0, cnt, la, sa, limm, 0) break; } \
+		}
+		if (bits == 8) { G2(b, G2_LB, G2_SB) } else if (bits == 16) { G2(w, G2_LW, G2_SW) } else { G2(d, G2_LD, G2_SD) }
+#undef G2
+#undef G2_LB
+#undef G2_LW
+#undef G2_LD
+#undef G2_SB
+#undef G2_SW
+#undef G2_SD
+		if (wr) {
+			if (mod == 3) {
+				if (bits == 8) sreg8(rm, v); else if (bits == 16) sreg16(rm, v); else sreg32(rm, v);
+			} else if (bits == 8) saddr8(&meml, v);
+			else if (bits == 16) saddr16(&meml, v);
+			else saddr32(&meml, v);
+		}
+		ebreak;
+	}
+#else
 	ecase(0xc0): { // G2b
 GRPBEG
 #define IG2b GRPCASE
@@ -305,6 +360,8 @@ GRPBEG
 #undef IG2vC
 GRPEND
 	}
+
+#endif
 
 	ecase(0xf6): { // G3b
 GRPBEG
