@@ -55,6 +55,7 @@ static int ascii_to_key(char c) {
     case '>': return K_RIGHT;
     case ':': return SHIFTED | K_SEMICOLON;     /* "h:" for the SD drive */
     case '/': return K_SLASH;
+    case '*': return SHIFTED | 9;               /* Shift+8: wildcards */
     default:   return -1;   /* skip rather than mistype */
     }
 }

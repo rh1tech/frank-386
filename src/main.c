@@ -1470,6 +1470,14 @@ static void console_cmd(char *line) {
         int drive = (line[7] | 0x20) - 'a';
         printf("insert %c: %s: %s\n", 'A' + drive, path, insertdisk(drive, true, false, path) ? "ok" : "failed");
     }
+    else if (!strncmp(line, "eject ", 6) &&
+             (line[6] == 'a' || line[6] == 'b' || line[6] == 'A' || line[6] == 'B')) {
+        /* the floppy out of A: or B:, and config.ini saved without it */
+        int drive = (line[6] | 0x20) - 'a';
+        ejectdisk(drive, true);
+        config_save_all();
+        printf("eject %c: saved\n", 'A' + drive);
+    }
     else if (sscanf(line, "jit %d", &(int){0}) == 1) {   /* the jit setting, saved: at the next boot */
         int on = atoi(line + 4) != 0;
         config_set_jit(on);
