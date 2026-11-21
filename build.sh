@@ -10,7 +10,7 @@
 #   --usb-hid        Enable USB HID keyboard (disables USB CDC)
 #   --usb-cdc        NX: USB CDC console on the master's port (no USB keyboard)
 #   --slave-cache    NX: SD sectors cached in the slave (slave: frank-386-sdcache)
-#   --jit            the real-mode JIT (src/jit16.inc)
+#   --jit / --no-jit the real-mode JIT (src/jit16.inc); NX builds it by default
 #   --debug          Enable debug output
 #   -clean           Clean build directory first
 #   -h, --help       Show this help
@@ -40,7 +40,7 @@ DISKCACHE="OFF"
 AUTOTYPE=""
 NX_USB_CDC="OFF"
 NX_SLAVE_CACHE="OFF"
-CPU_JIT16="OFF"
+CPU_JIT16=""
 CLEAN=0
 
 # Parse arguments
@@ -115,6 +115,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --jit)
             CPU_JIT16="ON"
+            shift
+            ;;
+        --no-jit)
+            CPU_JIT16="OFF"
             shift
             ;;
         --usb-cdc)
@@ -207,6 +211,12 @@ fi
 # boards keep the default. config.ini's flash_freq still overrides it.
 FLASH="66"
 [[ "$BOARD" == "NX" ]] && FLASH="84"
+# The JIT: in NX builds unless --no-jit (config.ini jit=0 still picks the
+# classic interpreter at boot); elsewhere only with --jit.
+if [[ -z "$CPU_JIT16" ]]; then
+    CPU_JIT16="OFF"
+    [[ "$BOARD" == "NX" ]] && CPU_JIT16="ON"
+fi
 
 # Build cmake arguments
 CMAKE_ARGS=(-DPICO_BOARD=pico2 -DCMAKE_BUILD_TYPE=MinSizeRel)
