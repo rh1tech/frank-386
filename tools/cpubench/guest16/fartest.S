@@ -14,6 +14,12 @@ start:
 	xor	%di, %di
 	movw	$0x1234, 0x20
 	movw	$0x3000, 0x22
+	push	%ds                     # INT 60h's vector: 2000:isr60
+	xor	%ax, %ax
+	mov	%ax, %ds
+	movw	$isr60, 0x180
+	movw	$0x2000, 0x182
+	pop	%ds
 	mov	$2000, %cx
 1:
 	lcall	$0x2000, $farsub
@@ -53,7 +59,16 @@ start:
 	movw	$2f, 0x38
 	jmp	*0x38
 	inc	%dx
-2:	loop	1b
+2:	int	$0x60
+	push	%dx
+	pop	0x26                    # POP Ev, 16-bit
+	pushl	%ecx
+	popl	0x28                    # and 32-bit
+	add	0x26, %di
+	add	0x28, %dx
+	cli
+	dec	%cx
+	jnz	1b
 	mov	%dx, 0x10
 	mov	%di, 0x12
 	hlt
@@ -71,3 +86,7 @@ nearsub32:
 nearsub16:
 	add	$3, %di
 	ret
+isr60:
+	inc	%dx
+	rol	$1, %di
+	iret

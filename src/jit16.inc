@@ -739,6 +739,70 @@ JH(jh_ff)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 	return 1;
 }
 
+/* POP Ev (8F /0), as POP_helper: the value from SS:SP, SP on, then the
+ * operand's address (with the new SP), SP back if that store can't */
+JH(jh_popm)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
+{
+	(void)aux;
+	int w = D_W(d), sz = 1 << w;
+	uword sp = lreg16(4);
+	uintptr_t h = JIT_HP(SEG_SS, sp, sz, 0);
+	if (!h)
+		return 0;
+	uint32_t v = jit_rdh(h, w);
+	sreg16(4, (sp + sz) & 0xffff);
+	if (D_MOD(d) == 3) {
+		jit_sr(cpu, D_RM(d), w, v);
+		return 1;
+	}
+	int seg;
+	uword addr = jit_ea(cpu, d, x, &seg);
+	uintptr_t hm = JIT_HP(seg, addr, sz, 1);
+	if (!hm) {
+		sreg16(4, sp);
+		return 0;
+	}
+	jit_wrh(hm, w, v);
+	return 1;
+}
+
+/* INT n (desc = n, aux = the IP after it), as INT(): call_isr, the HLE
+ * services behind it included */
+JH(jh_int)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
+{
+	(void)x;
+	uword oldip = cpu->ip;
+	cpu->ip = aux;
+	cpu->next_ip = aux;
+	if (!call_isr(cpu, d & 0xff, false, 0)) {
+		cpu->ip = oldip;
+		return 0;
+	}
+	return 1;
+}
+
+/* IRET, 16-bit, real mode: as IRET()'s */
+JH(jh_iret)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
+{
+	(void)d; (void)aux; (void)x;
+	uword sp = lreg16(4);
+	uintptr_t h1 = JIT_HP(SEG_SS, sp, 2, 0), h2 = JIT_HP(SEG_SS, (sp + 2) & 0xffff, 2, 0),
+		  h3 = JIT_HP(SEG_SS, (sp + 4) & 0xffff, 2, 0);
+	if (!h1 || !h2 || !h3)
+		return 0;
+	uword newip = *(u16 *)h1, newcs = *(u16 *)h2, oldflags = cpu->flags;
+	cpu->flags = ((cpu->flags & 0xffff0000) | *(u16 *)h3) & EFLAGS_MASK;
+	cpu->flags |= 0x2;
+	if (!set_seg(cpu, SEG_CS, newcs)) {
+		cpu->flags = oldflags;
+		return 0;
+	}
+	cpu->cc.mask = 0;
+	sreg16(4, (sp + 6) & 0xffff);
+	cpu->next_ip = newip;
+	return 1;
+}
+
 /* x87, D8..DF (aux = the opcode - D8): fpu.c's, as cpu_exec1's ESC(); a
  * fault (#NM, the operand's) bails, and the interpreter raises it */
 JH(jh_esc)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
@@ -770,6 +834,7 @@ JH(jh_misc)(CPUI386 *cpu, uint32_t d, uint32_t aux, uint32_t x)
 	case 0xf5: { int cf = get_CF(cpu); SET_BIT(cpu->flags, !cf, CF); cpu->cc.mask &= ~CF; break; }  /* CMC */
 	case 0xfc: cpu->flags &= ~DF; break;                             /* CLD */
 	case 0xfd: cpu->flags |= DF; break;                              /* STD */
+	case 0xfa: cpu->flags &= ~IF; break;                             /* CLI (real mode: CPL 0) */
 	case 0x9b:                                                       /* WAIT: #NM, as WAIT() */
 		if ((cpu->cr0 & 0xa) == 0xa)
 			return 0;
@@ -2000,6 +2065,21 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		}
 		NATIVE();
 	}
+	if (b == 0x8f) {                                     /* POP Ev */
+		W(wv);
+		MODRM();
+		if (D_REG(d) != 0) return 0;
+		CALL(jh_popm, 0, false);
+	}
+	if (b == 0xcd) {                                     /* INT n */
+		uint32_t i = IMM(0);
+		d = i;
+		CALL(jh_int, (ip + n) & 0xffff, true);
+	}
+	if (b == 0xcf) {                                     /* IRET (16-bit) */
+		if (o32) return 0;
+		CALL(jh_iret, 0, true);
+	}
 	if (b == 0x8d) {
 		W(wv);
 		MODRM();
@@ -2019,7 +2099,7 @@ static int jit_compile_insn(const u8 *base, uword off, uword ip, unsigned k, boo
 		jit_stg(0, 2, wv);
 		NATIVE();
 	}
-	if (b == 0x9b || b == 0xf5 || (b >= 0xf8 && b <= 0xf9) || b == 0xfc || b == 0xfd) {
+	if (b == 0x9b || b == 0xf5 || (b >= 0xf8 && b <= 0xfa) || b == 0xfc || b == 0xfd) {
 		W(wv);
 		CALL(jh_misc, b, false);
 	}
