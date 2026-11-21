@@ -329,6 +329,7 @@ static bool redirector_handler_impl() {
         case 0x1116: /* Open Existing File        */
         case 0x1117: /* Create/Truncate File      */
         case 0x111B: /* Find First File           */
+        case 0x112E: /* Extended Open/Create      */
             if (!path_is_ours(sda_addr)) {
                 find_is_ours = false; /* foreign Find First resets our state */
                 return false;
@@ -640,6 +641,78 @@ static bool redirector_handler_impl() {
                 SET_CPU_AX(4); // Too many open files
                 SET_CPU_FL_CF(1);
             }
+        }
+        break;
+
+        /* INT 21h AH=6Ch (MS-DOS 6's COPY opens its files with it; without
+         * this every COPY from H: was "Invalid function"). SDA (DOS 4+):
+         * 2DDh the action (low nibble: if it exists 0 fail, 1 open, 2
+         * replace; high: if not, 0 fail, 1 create), 2E1h the open mode.
+         * CX: 1 opened, 2 created, 3 replaced. */
+        case 0x112E:
+        {
+            read_string_from_ram(sda_addr + FIRST_FILENAME_OFFSET, guest_path, 255);
+            get_full_path(path, guest_path);
+            const uint16_t action = readw86(sda_addr + 0x2DD);
+            const uint16_t mode = readw86(sda_addr + 0x2E1);
+            FILINFO fi;
+            const bool exists = f_stat(path, &fi) == FR_OK;
+            if (exists && (fi.fattrib & AM_DIR)) {
+                SET_CPU_AX(5); // Access denied
+                SET_CPU_FL_CF(1);
+                break;
+            }
+            int how;                    /* 1 open, 2 create, 3 replace */
+            if (exists)
+                how = (action & 0xf) == 1 ? 1 : (action & 0xf) == 2 ? 3 : 0;
+            else
+                how = (action >> 4) == 1 ? 2 : 0;
+            if (!how) {
+                SET_CPU_AX(exists ? 80 : 2); // File exists / File not found
+                SET_CPU_FL_CF(1);
+                break;
+            }
+            const int8_t file_handle = get_free_handle();
+            if (file_handle == -1 || !(open_files[file_handle] = malloc(sizeof(FIL)))) {
+                SET_CPU_AX(4); // Too many open files
+                SET_CPU_FL_CF(1);
+                break;
+            }
+            FRESULT res;
+            if (how == 1) {
+                res = (mode & 3) ? f_open(open_files[file_handle], path, FA_READ | FA_WRITE) : FR_DENIED;
+                if (res != FR_OK && (mode & 3) != 1)
+                    res = f_open(open_files[file_handle], path, FA_READ);
+            } else
+                res = f_open(open_files[file_handle], path, FA_CREATE_ALWAYS | FA_READ | FA_WRITE);
+            if (res != FR_OK) {
+                free(open_files[file_handle]);
+                open_files[file_handle] = NULL;
+                fresult_to_dos_error(res);
+                break;
+            }
+            sftstruct sft;
+            const char *filename = strrchr(guest_path, '\\');
+            if (filename) filename++; else filename = guest_path;
+            to_dos_name(filename, sft.file_name);
+            sft.open_mode = (mode & 0xff70) | 0x0002;
+            sft.attribute = 0x08;
+            sft.device_info = 0x8040 | 'H';
+            sft.file_handle = file_handle;
+            sft.file_size = how == 1 ? f_size(open_files[file_handle]) : 0;
+            sft.file_time = 0x1000;
+            sft.file_date = 0x1000;
+            sft.file_position = 0;
+            sft.unk0 = 0;
+            sft.unk1 = 0xFFFF;
+            sft.unk2 = 0xFFFF;
+            sft.unk3 = 0;
+            sft.unk4 = 0xFF;
+            uint32_t sft_addr = ((uint32_t) CPU_ES << 4) + CPU_DI;
+            for (int i = 0; i < sizeof(sft); i++) write86(sft_addr + i, ((uint8_t*)&sft)[i]);
+            SET_CPU_CX(how);
+            SET_CPU_AX(0);
+            SET_CPU_FL_CF(0);
         }
         break;
 
