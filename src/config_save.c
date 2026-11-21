@@ -37,7 +37,7 @@ static int cfg_usb_joystick = 0;
 static int cfg_cpu_freq = CPU_CLOCK_MHZ;
 static int cfg_psram_freq = PSRAM_MAX_FREQ_MHZ;
 static int cfg_flash_freq = FLASH_MAX_FREQ_MHZ;
-static int cfg_jit = 0;         /* the real-mode JIT (builds with it; read at boot) */
+static int cfg_jit = 1;         /* the real-mode JIT (builds with it; read at boot): on unless jit=0 */
 static int cfg_volume = 15;
 static int cfg_voltage = -1;  /* -1 = auto (by cpu_freq) */
 static int cfg_mouse_invert_y = 0;
