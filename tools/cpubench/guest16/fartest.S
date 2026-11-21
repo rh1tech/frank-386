@@ -35,7 +35,25 @@ start:
 	pop	%es
 	pop	%ax
 	xor	%ax, %dx
-	loop	1b
+	# indirect: CALL/JMP near and far through registers and memory, PUSH m, moffs
+	movw	$nearsub16, 0x30
+	movw	$farsub, 0x34
+	movw	$0x2000, 0x36
+	call	*0x30
+	mov	$nearsub16, %bx
+	call	*%bx
+	lcall	*0x34
+	es lcall *0x34
+	pushw	0x20
+	pop	%ax
+	add	%ax, %di
+	mov	0x22, %ax
+	mov	%ax, 0x24
+	add	%ax, %dx
+	movw	$2f, 0x38
+	jmp	*0x38
+	inc	%dx
+2:	loop	1b
 	mov	%dx, 0x10
 	mov	%di, 0x12
 	hlt
@@ -50,3 +68,6 @@ farsub2:
 nearsub32:
 	inc	%di
 	retl
+nearsub16:
+	add	$3, %di
+	ret
