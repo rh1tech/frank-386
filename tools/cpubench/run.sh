@@ -42,7 +42,7 @@ guests16() {
 	# (C guests: 32-bit code under 66h/67h in real mode, -m16; their *_start.S is the entry)
 	for f in tools/cpubench/guest16/*.c; do
 		n=$(basename "$f" .c)
-		i686-elf-gcc -m16 -O2 -march=i386 -ffreestanding -nostdlib -fno-pic -fno-stack-protector \
+		i686-elf-gcc -m16 -O2 -march=i386 -ffast-math -ffreestanding -nostdlib -fno-pic -fno-stack-protector \
 			-fno-asynchronous-unwind-tables -fno-builtin -static -Wl,--no-warn-rwx-segments \
 			-T tools/cpubench/guest16/link16c.ld -o "$OUT/guest16/$n.elf" \
 			tools/cpubench/guest16/${n}_start.S "$f" -lgcc
@@ -141,6 +141,7 @@ arm|armfuzz|arm16)
 		names=""
 		for f in "$OUT"/$GDIR/*.bin; do
 			n=$(basename "$f" .bin)
+			[ -n "$ONLY" ] && [ "$n" != "$ONLY" ] && continue   # (ONLY=name: that image alone)
 			echo "__asm__(\".section .rodata\\n.balign 4\\n.global img_$n\\nimg_$n:\\n.incbin \\\"$f\\\"\\n.global img_${n}_end\\nimg_${n}_end:\\n.text\");"
 			echo "extern const unsigned char img_$n[], img_${n}_end[];"
 			names="$names $n"

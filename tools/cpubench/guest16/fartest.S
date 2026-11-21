@@ -1,0 +1,52 @@
+# fartest: far CALL/RETF (also through a second CS:IP alias of the same
+# code, and RETF imm), 66h CALL/RET, LES/LDS, segment pushes and pops, in a
+# loop: the JIT against the interpreter.
+	.code16
+	.text
+start:
+	mov	$0x3000, %ax
+	mov	%ax, %ds
+	mov	%ax, %es
+	mov	$0x3800, %ax
+	mov	%ax, %ss
+	mov	$0xfffe, %sp
+	xor	%dx, %dx
+	xor	%di, %di
+	movw	$0x1234, 0x20
+	movw	$0x3000, 0x22
+	mov	$2000, %cx
+1:
+	lcall	$0x2000, $farsub
+	lcall	$0x1ff0, $farsub + 0x100        # the same code, CS 1FF0h
+	push	%cx
+	pushw	$7
+	lcall	$0x2000, $farsub2
+	pop	%cx
+	calll	nearsub32
+	les	0x20, %bx
+	add	%bx, %dx
+	mov	%es, %ax
+	add	%ax, %di
+	lds	0x20, %si
+	mov	$0x3000, %ax
+	mov	%ax, %ds
+	push	%es
+	push	%ds
+	pop	%es
+	pop	%ax
+	xor	%ax, %dx
+	loop	1b
+	mov	%dx, 0x10
+	mov	%di, 0x12
+	hlt
+farsub:
+	add	%cx, %dx
+	rol	$3, %dx
+	lret
+farsub2:
+	mov	%sp, %bp
+	add	4(%bp), %dx
+	lret	$2
+nearsub32:
+	inc	%di
+	retl

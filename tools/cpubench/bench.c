@@ -246,6 +246,18 @@ static void gen_insn(void)
 			return;
 		}
 	}
+	if (rm16 && jmode != 1 && rn(14) == 0) {    /* real mode: segment loads and stores (not CS, SS) */
+		static const uint8_t sr[] = { 0, 3, 4, 5 };
+		switch (rn(6)) {
+		case 0: b(0x8E); modrm(sr[rn(4)], a16 ^ rm16, rn(2) == 0); break;
+		case 1: b(0x8C); modrm(rn(6), a16 ^ rm16, rn(2) == 0); break;
+		case 2: b("\x06\x0e\x16\x1e"[rn(4)]); break;
+		case 3: b(rn(2) ? 0x07 : 0x1F); break;
+		case 4: { uint8_t *m; b(0xC4 + rn(2)); m = cp; do { cp = m; modrm(rn(8), a16 ^ rm16, false); } while ((*m >> 6) == 3); } break;
+		case 5: b(0x0F); b("\xa0\xa1\xa8\xa9"[rn(4)]); break;
+		}
+		return;
+	}
 	int sub0f = rn(11);
 	if (jmode == 2 && k >= 64 && k < 74)
 		sub0f = 0;              /* (of 0F: Jcc near; MOVZX/MOVSX come with the MOV forms) */

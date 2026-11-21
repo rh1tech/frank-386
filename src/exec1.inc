@@ -56,6 +56,9 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 			 * after it (else the code after it stayed interpreted to the
 			 * next jump) */
 			jit_last = stop ? cpu->next_ip : cpu->next_ip - 16;
+			/* (as the handlers' early returns: HLT, an interrupt let in) */
+			if (cpu->halt || cpu->stop || (cpu->intr && (cpu->flags & IF)))
+				return true;
 			continue;
 		}
 	}
