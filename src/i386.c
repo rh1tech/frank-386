@@ -687,8 +687,9 @@ static inline bool __attribute__((always_inline)) plain_page(CPUI386 *cpu, uword
 #include "jit16.h"
 #if JIT16
 static inline bool jit_page_marked(uword page);
-static void jit_flush(void);
-static int jit_enter(CPUI386 *cpu, int budget, bool *bailed);
+static void jit_flush(void) __attribute__((unused));
+static void jit_inval(uword lin, uword len);
+static int jit_enter(CPUI386 *cpu, int budget, bool *stop);
 #endif
 
 static inline void tlb_tag_identity(CPUI386 *cpu, uword laddr)
@@ -816,7 +817,7 @@ static IRAM_ATTR_X1 bool translate_laddr(CPUI386 *cpu, OptAddr *res, int rwm, uw
 #if JIT16
 		/* a store into compiled code: the blocks go (jit16.inc) */
 		if ((rwm & 2) && (jit_page_marked(laddr >> 12) || jit_page_marked((laddr + size - 1) >> 12)))
-			jit_flush();
+			jit_inval(laddr, size);
 #endif
 		if (res->res == ADDR_OK1)
 			tlb_tag_identity(cpu, laddr);

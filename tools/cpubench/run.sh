@@ -39,7 +39,17 @@ fi
 
 guests16() {
 	mkdir -p "$OUT/guest16"
+	# (C guests: 32-bit code under 66h/67h in real mode, -m16; their *_start.S is the entry)
+	for f in tools/cpubench/guest16/*.c; do
+		n=$(basename "$f" .c)
+		i686-elf-gcc -m16 -O2 -march=i386 -ffreestanding -nostdlib -fno-pic -fno-stack-protector \
+			-fno-asynchronous-unwind-tables -fno-builtin -static -Wl,--no-warn-rwx-segments \
+			-T tools/cpubench/guest16/link16c.ld -o "$OUT/guest16/$n.elf" \
+			tools/cpubench/guest16/${n}_start.S "$f" -lgcc
+		i686-elf-objcopy -O binary "$OUT/guest16/$n.elf" "$OUT/guest16/$n.bin"
+	done
 	for f in tools/cpubench/guest16/*.S; do
+		case "$f" in *_start.S) continue;; esac
 		n=$(basename "$f" .S)
 		i686-elf-as --32 -o "$OUT/guest16/$n.o" "$f"
 		i686-elf-ld -m elf_i386 -T tools/cpubench/guest16/link16.ld --oformat binary -o "$OUT/guest16/$n.bin" "$OUT/guest16/$n.o"

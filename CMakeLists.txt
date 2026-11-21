@@ -573,8 +573,13 @@ endif()
 # The real-mode JIT (src/jit16.inc): blocks of 16-bit code as calls to
 # per-instruction helpers, from a code cache in SRAM. Needs cpu_exec1 in SRAM.
 option(CPU_JIT16 "real-mode JIT (src/jit16.inc)" OFF)
+option(CPU_JIT16_PROF "the JIT: count the interpreter's real-mode opcodes (jit_prof_op)" OFF)
 if(CPU_JIT16 AND CPU_EXEC1_SRAM)
     target_compile_definitions(${BUILD_NAME} PRIVATE JIT16=1)
+    if(CPU_JIT16_PROF)
+        # (its tables: room from the code cache)
+        target_compile_definitions(${BUILD_NAME} PRIVATE JIT_PROF=1 JIT_CACHE_BYTES=16384)
+    endif()
 endif()
 # The i386 core's fast loop (fastloop.inc) and its Thumb-2 kernel
 # (fastloop_m33.S), from frank-react. -DFX_KERNEL=OFF: the C fast loop alone.

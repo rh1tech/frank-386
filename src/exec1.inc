@@ -34,6 +34,7 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	uword addr;
 #if EXEC1_HOT && JIT16
 	uword jit_last = cpu->next_ip - 16;     /* (a lookup at the slice's start) */
+	bool jit_resume = false;
 #endif
 	for (; stepcount > 0; stepcount--) {
 	bool code16 = cpu->code16;
@@ -44,17 +45,22 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	/* a loop head (IP back, or on by more than an instruction): a compiled
 	 * block there runs instead (jit16.inc) */
 	if (unlikely(cpu->next_ip - jit_last > 15u)) {
-		bool bailed;
-		int jn = jit_enter(cpu, stepcount, &bailed);
+		bool stop;
+		int jn = jit_enter(cpu, stepcount, &stop);
+		jit_resume = stop;
 		if (jn > 0) {
 			cpu->cycle += jn;
 			stepcount -= jn - 1;
-			/* (where it went: another lookup, unless a block gave it back) */
-			jit_last = bailed ? cpu->next_ip : cpu->next_ip - 16;
+			/* where it went: another lookup; or at an instruction a block
+			 * stopped before, this one in the interpreter, then a lookup
+			 * after it (else the code after it stayed interpreted to the
+			 * next jump) */
+			jit_last = stop ? cpu->next_ip : cpu->next_ip - 16;
 			continue;
 		}
 	}
-	jit_last = cpu->next_ip;
+	jit_last = jit_resume ? cpu->next_ip - 16 : cpu->next_ip;
+	jit_resume = false;
 #endif
 	cpu->ip = cpu->next_ip;
 	uintptr_t fbase = fetch_base(cpu);
@@ -65,6 +71,25 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 	{ static uint32_t bb_prev; bb_note(cpu->ip, bb_prev); bb_prev = cpu->ip; }
 #endif
 	TRY(fetch8(cpu, &b1));
+#if EXEC1_HOT && JIT16 && JIT_PROF
+	{
+		extern uint32_t jit_prof_op[256], jit_prof_pfx[3][256];
+		if (!(cpu->cr0 & 1)) {
+			jit_prof_op[b1]++;
+			/* (after a 66, 67 or 26 prefix: the bytes after all the prefixes) */
+			int t = b1 == 0x66 ? 0 : b1 == 0x67 ? 1 : b1 == 0x26 ? 2 : -1;
+			if (t >= 0) {
+				const u8 *q = cpu->phys_mem + cpu->seg[SEG_CS].base + cpu->ip;
+				int i = 1;
+				while (i < 5 && (q[i] == 0x66 || q[i] == 0x67 || q[i] == 0x26 || q[i] == 0x2e ||
+						 q[i] == 0x36 || q[i] == 0x3e || q[i] == 0x64 || q[i] == 0x65 ||
+						 q[i] == 0xf2 || q[i] == 0xf3))
+					i++;
+				jit_prof_pfx[t][q[i] == 0x0f ? q[i + 1] : q[i]]++;
+			}
+		}
+	}
+#endif
 #if DEBUG_CPU
 	opcode = b1;
 #endif
