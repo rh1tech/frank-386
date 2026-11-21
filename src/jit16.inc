@@ -55,6 +55,7 @@
 #define JIT_DROPPED     0x80u
 #define JIT_FALLS       0x40u   /* (count, compiled) it ends before an instruction it doesn't take */
 #define JIT_NINSNS      0x3fu   /* (count, compiled) its instructions at most */
+#define JIT_EVICTED     0x40u   /* (count, not compiled) its code was evicted: compiled at its next entry */
 _Static_assert(JIT_MAX_INSNS <= JIT_NINSNS, "count's low bits");
 #define JIT_MAX_BYTES   240u    /* (len is a byte) */
 
@@ -77,7 +78,7 @@ uint32_t jit_prof_pfx[3][256];          /* after 66, 67, 26: the opcode (0F xx a
 uint32_t jit_prof_op[256];              /* the interpreter's real-mode instructions by first byte (over SWD) */
 #endif
 uint32_t jit_stat_runs, jit_stat_insns, jit_stat_blocks, jit_stat_flushes, jit_stat_bails, jit_stat_invals, jit_stat_evicts,
-	jit_stat_rekeys, jit_stat_steps2;
+	jit_stat_rekeys, jit_stat_steps2, jit_stat_recomp;
 
 static inline bool jit_page_marked(uword page)
 {
@@ -137,7 +138,8 @@ static void jit_make_room(uint32_t need)
 			struct jit_ent *e = &jit_tab[i];
 			if (e->off && e->off != JIT_NO_CODE && e->off - 1u >= lo && e->off - 1u < hi) {
 				e->off = 0;
-				e->count = (e->count & JIT_DROPPED) | (JIT_THRESH - 1);
+				/* (JIT_EVICTED: the stats can tell its compile from a new block's) */
+				e->count = (e->count & JIT_DROPPED) | JIT_EVICTED | (JIT_THRESH - 1);
 			}
 		}
 		jit_free_end = hi;
@@ -1309,9 +1311,15 @@ static uintptr_t __not_in_flash_func(jit_mem_c)(CPUI386 *cpu, uword off, uint32_
 	return (uintptr_t)cpu->phys_mem + m.addr1;
 }
 
-/* r1 = offset, r2 = desc, r3 = IP | k << 16 -> r0 = the host address: the
- * TLB's hit here (JIT_AT's checks), else jit_mem_c; if that can't, the block
- * ends before this instruction (k done, next_ip = IP) */
+static int jit_step_c(CPUI386 *cpu, uint32_t packed);
+
+/* r1 = offset, r2 = desc, r3 = IP | k << 16 | length << 22 | resume << 26
+ * -> r0 = the host address: the TLB's hit here (JIT_AT's checks), else
+ * jit_mem_c. If that can't (an I/O page such as VGA's, across pages, a store
+ * into compiled code), the instruction is one cpu_exec1 step and the block
+ * goes on at its return address + resume halfwords (the next instruction's
+ * code), unless the step ends it; resume 0: the block ends before it (k
+ * done, next_ip = IP). */
 #define JIT_MEM_TRAMP(name, tag) \
 __attribute__((naked, noinline)) static void __not_in_flash_func(name)(void) \
 { \
@@ -1348,14 +1356,41 @@ __attribute__((naked, noinline)) static void __not_in_flash_func(name)(void) \
 		"bl %c[fn]\n\t" \
 		"cbz r0, 1f\n\t" \
 		"pop {r1, r2, r3, pc}\n" \
-		"1:\n\t" \
+		"1:\n\t"                              /* the slow path couldn't (I/O memory...) */ \
+		"ldr r3, [sp, #8]\n\t" \
+		"lsrs r12, r3, #26\n\t"                /* where the next instruction's code is */ \
+		"beq 3f\n\t" \
+		"uxth r1, r3\n\t"                      /* the instruction by jit_step_c */ \
+		"ubfx r0, r3, #22, #4\n\t" \
+		"orr r1, r1, r0, lsl #16\n\t" \
+		"ubfx r0, r3, #16, #6\n\t" \
+		"orr r1, r1, r0, lsl #24\n\t" \
+		"mov r0, r4\n\t" \
+		"bl %c[step]\n\t" \
+		"cmp r0, #1\n\t" \
+		"bne 4f\n\t" \
+		"ldrd r3, r12, [sp, #8]\n\t"          /* done: on in the block after it */ \
+		"lsrs r0, r3, #26\n\t" \
+		"add r12, r12, r0, lsl #1\n\t" \
+		"add sp, #16\n\t" \
+		"bx r12\n" \
+		"4:\n\t"                              /* it ended the block, or it is undone */ \
+		"ldr r3, [sp, #8]\n\t" \
+		"ubfx r1, r3, #16, #6\n\t" \
+		"cmp r0, #0\n\t" \
+		"ite eq\n\t" \
+		"moveq r0, r1\n\t" \
+		"addne r0, r1, #1\n\t" \
+		"add sp, #16\n\t" \
+		"pop {r4, pc}\n" \
+		"3:\n\t"                              /* (no resume point: the block ends before it) */ \
 		"ldr r3, [sp, #8]\n\t" \
 		"add sp, #16\n\t" \
 		"uxth r1, r3\n\t" \
-		"lsrs r0, r3, #16\n\t" \
+		"ubfx r0, r3, #16, #6\n\t" \
 		"str r1, [r4, %[nip]]\n\t" \
 		"pop {r4, pc}\n\t" \
-		:: [fn] "i" (jit_mem_c), [nip] "i" (offsetof(CPUI386, next_ip)), \
+		:: [fn] "i" (jit_mem_c), [step] "i" (jit_step_c), [nip] "i" (offsetof(CPUI386, next_ip)), \
 		   [tab] "i" (offsetof(CPUI386, tlb.tab)), [tg] "i" (tag), \
 		   [hb] "i" (offsetof(struct tlb_entry, hbase))); \
 }
@@ -1486,12 +1521,39 @@ static void jit_st12(int rt, int w)
 /* an instruction's native memory operand: r12 = its host address (k: the
  * instructions before it, ip its own; a miss the slow path can't take ends
  * the block before it, in jit_mem_tramp) */
+/* the trampoline calls of the instruction being compiled: their r3's movt
+ * (resume and length patched in when its code is done, jit_mem_resume) */
+static uint32_t jit_r3pos[2], jit_lrpos[2];
+static int jit_nr3;
+
 static void jit_nat_addr(int sg, int size, bool wr, unsigned k, uword ip)
 {
 	jit_movw(2, JIT_MDESC(sg, size, wr), false);
-	jit_imm(3, ip | k << 16);
+	if (jit_nr3 < 2) {
+		jit_r3pos[jit_nr3] = jit_pos + 2;
+	}
+	jit_movw(3, ip, false);
+	jit_movw(3, k << 16, true);             /* (movt: resume, length patched in) */
 	jit_bl((uintptr_t)(wr ? jit_mem_wr : jit_mem_rd));
+	if (jit_nr3 < 2)
+		jit_lrpos[jit_nr3++] = jit_pos;
 	jit_h(0x4684);                          /* mov r12, r0 */
+}
+
+/* the instruction (n bytes, k-th, at IP ip) is compiled: its trampoline calls
+ * learn where its code ends */
+static void jit_mem_resume(int n, unsigned k)
+{
+	uint32_t save = jit_pos;
+	for (int i = 0; i < jit_nr3; i++) {
+		uint32_t res = save - jit_lrpos[i];
+		if (res > 63)
+			res = 0;                /* (too far: the block ends there instead) */
+		jit_pos = jit_r3pos[i];
+		jit_movw(3, (k | n << 6 | res << 10) << 16, true);
+	}
+	jit_pos = save;
+	jit_nr3 = 0;
 }
 
 static void jit_nat_mem_begin(uint32_t d, uint32_t x, int size, bool wr, unsigned k, uword ip)
@@ -2148,13 +2210,17 @@ static uint32_t __attribute__((noinline)) jit_compile(CPUI386 *cpu, uword lin, u
 		/* (an instruction given up after some of its code: none of it stays) */
 		uint32_t pos0 = jit_pos;
 		int nexits0 = jit_nexits;
+		jit_nr3 = 0;
 		int n = jit_compile_insn(base, off, ip, k, &ends);
 		if (!n) {
 			jit_pos = pos0;
 			jit_nexits = nexits0;
+			jit_nr3 = 0;
 			n = jit_emit_step(base + off, ip, k);
 			ends = false;
 		}
+		if (n && jit_nr3)
+			jit_mem_resume(n, k);
 		if (!n || jit_full)
 			break;
 		k++;
@@ -2245,6 +2311,10 @@ static int __not_in_flash_func(jit_enter)(CPUI386 *cpu, int budget, bool *stop)
 				break;
 			bool f = false;
 			unsigned ni = 0;
+#if JIT_STATS
+			if (e->count & JIT_EVICTED)
+				jit_stat_recomp++;
+#endif
 			uint32_t o = jit_compile(cpu, lin, ip, &e->len, &f, &ni);
 			e->off = o ? o : JIT_NO_CODE;
 			if (!o)
