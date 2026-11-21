@@ -197,6 +197,42 @@ static bool EXEC1_ATTR EXEC1_NAME(CPUI386 *cpu, int stepcount)
 #define GRPCASE(_case, _rm, _rwm, _op) _case { EXEC1_COLD_GUARD(_op) _rm(_rwm, _op); ebreak; }
 #define GRPEND default: default_ud; } ebreak;
 
+#if EXEC1_HOT && EXEC1_SPLIT
+	/* group 1 compactly (alu_grp1, i386.c): the flash copy below has the
+	 * expansions, in the same order of fetches and translation */
+	ecase(0x80): ecase(0x81): ecase(0x82): ecase(0x83): {
+		TRY(fetch8(cpu, &modrm));
+		int mod = modrm >> 6, rm = modrm & 7, op = (modrm >> 3) & 7;
+		int bits = !(b1 & 1) ? 8 : opsz16 ? 16 : 32;
+		if (mod != 3)
+			TRY(modsib(cpu, adsz16, mod, rm, &addr, &curr_seg));
+		uword imm;
+		if (b1 == 0x81 && bits == 16) { u16 i; TRY(fetch16(cpu, &i)); imm = i; }
+		else if (b1 == 0x81) { u32 i; TRY(fetch32(cpu, &i)); imm = i; }
+		else { u8 i; TRY(fetch8(cpu, &i)); imm = b1 == 0x83 ? (uword)(sword)(s8)i : i; }
+		uword x, r;
+		if (mod == 3) {
+			x = bits == 8 ? lreg8(rm) : bits == 16 ? lreg16(rm) : lreg32(rm);
+			r = alu_grp1(cpu, op, x, imm, bits);
+			if (op != 7) {
+				if (bits == 8) sreg8(rm, r); else if (bits == 16) sreg16(rm, r); else sreg32(rm, r);
+			}
+		} else if (bits == 8) {
+			TRY(translate8(cpu, &meml, op == 7 ? 1 : 3, curr_seg, addr));
+			r = alu_grp1(cpu, op, laddr8(&meml), imm, 8);
+			if (op != 7) saddr8(&meml, r);
+		} else if (bits == 16) {
+			TRY(translate16(cpu, &meml, op == 7 ? 1 : 3, curr_seg, addr));
+			r = alu_grp1(cpu, op, laddr16(&meml), imm, 16);
+			if (op != 7) saddr16(&meml, r);
+		} else {
+			TRY(translate32(cpu, &meml, op == 7 ? 1 : 3, curr_seg, addr));
+			r = alu_grp1(cpu, op, laddr32(&meml), imm, 32);
+			if (op != 7) saddr32(&meml, r);
+		}
+		ebreak;
+	}
+#else
 	ecase(0x80): ecase(0x82): { // G1b
 GRPBEG
 #define IG1b GRPCASE
@@ -220,6 +256,7 @@ GRPBEG
 #undef IG1vIb
 GRPEND
 	}
+#endif
 
 	ecase(0xc0): { // G2b
 GRPBEG
