@@ -1,0 +1,107 @@
+{
+  "$schema": "https://raw.githubusercontent.com/rh1tech/frank-firmware/main/schema/firmware.schema.json",
+  "schema": 1,
+  "slug": "frank-386",
+  "name": "frank-386",
+  "category": "computer",
+  "authors": [
+    "Mikhail Matveev",
+    "DnCraptor"
+  ],
+  "psram": "required",
+  "audio": [
+    "PWM",
+    "I2S"
+  ],
+  "video": [
+    "HDMI",
+    "VGA"
+  ],
+  "text": {
+    "en": {
+      "excerpt": "A 386 PC with VGA graphics and sound.",
+      "summary": "A 386 PC with VGA graphics and sound. Runs DOS, Windows 3.x, Windows 95 and small Linux systems.",
+      "history": "Intel's 80386, released in October 1985, was the first 32-bit x86 chip and the architecture that anchored the next thirty years of personal computing. The combination of 386 + VGA + Sound Blaster + a fast hard drive defined the early-1990s gaming PC and made games like DOOM, Wing Commander and Civilization possible. Microsoft's transition from MS-DOS through Windows 3.1 to Windows 95 played out on this exact hardware. frank-386 reproduces that whole stack on a Pico-class board, with a FAT-formatted SD card serving as the disk.",
+      "highlights": [
+        "i386 core based on tiny386, with Cortex-M33 ARM-assembly hot paths.",
+        "Boots MS-DOS, Windows 3.x, Windows 95 and small Linux builds.",
+        "VGA-class video pipeline shared by HDMI and VGA outputs (256-colour modes, text and graphics).",
+        "AdLib / OPL2, Sound Blaster 16, PC Speaker, Tandy SN76489, and Disney Sound Source emulation.",
+        "PS/2 keyboard and mouse, USB HID, NES/SNES gamepads (with mouse-emulation mode).",
+        "PCI bus, IDE, FDD, CMOS/RTC; SD-as-network-drive via mapdrive.com."
+      ]
+    },
+    "ru": {
+      "excerpt": "386-й компьютер с VGA и звуком.",
+      "summary": "386-й компьютер с VGA и звуком. На нём работают DOS, Windows 3.x, Windows 95 и небольшие сборки Linux.",
+      "history": "Процессор Intel 80386, выпущенный в октябре 1985 года, стал первым 32-битным процессором архитектуры x86 и определил направление развития персональных компьютеров на последующие тридцать лет. Сочетание 386, видеоадаптера VGA, звуковой карты Sound Blaster и быстрого жёсткого диска сформировало стандартный игровой ПК начала 1990-х годов и обеспечило выпуск таких игр, как DOOM, Wing Commander и Civilization. На этой же аппаратной базе происходил переход Microsoft от MS-DOS к Windows 3.1 и далее к Windows 95. Прошивка frank-386 воспроизводит указанную программно-аппаратную среду на плате класса Pico; в качестве диска используется SD-карта с файловой системой FAT.",
+      "highlights": [
+        "Ядро i386 на основе tiny386 с горячими участками на ARM-ассемблере для Cortex-M33.",
+        "Загрузка MS-DOS, Windows 3.x, Windows 95 и небольших сборок Linux.",
+        "Видеоконвейер класса VGA, общий для HDMI и VGA-выводов (256-цветные текстовые и графические режимы).",
+        "Эмуляция AdLib / OPL2, Sound Blaster 16, PC Speaker, Tandy SN76489 и Disney Sound Source.",
+        "Поддержка PS/2-клавиатуры и мыши, USB HID, NES- и SNES-геймпадов (с режимом эмуляции мыши).",
+        "Шина PCI, контроллеры IDE и FDD, CMOS/RTC; сетевой диск из SD-карты через mapdrive.com."
+      ]
+    },
+    "uk": {
+      "excerpt": "386-й комп’ютер із VGA та звуком.",
+      "summary": "386-й комп’ютер із VGA та звуком. На ньому працюють DOS, Windows 3.x, Windows 95 і невеликі збірки Linux.",
+      "history": "Процесор Intel 80386, випущений у жовтні 1985 року, став першим 32-бітним процесором архітектури x86 і визначив напрям розвитку персональних комп’ютерів на наступні тридцять років. Поєднання 386, відеоадаптера VGA, звукової карти Sound Blaster та швидкого жорсткого диска сформувало стандартний ігровий ПК початку 1990-х років і забезпечило випуск таких ігор, як DOOM, Wing Commander та Civilization. На цій же апаратній базі відбувався перехід Microsoft від MS-DOS до Windows 3.1 і далі до Windows 95. Прошивка frank-386 відтворює зазначене програмно-апаратне середовище на платі класу Pico; як диск використовується SD-карта з файловою системою FAT.",
+      "highlights": [
+        "Ядро i386 на основі tiny386 з гарячими ділянками на ARM-асемблері для Cortex-M33.",
+        "Завантаження MS-DOS, Windows 3.x, Windows 95 та невеликих збірок Linux.",
+        "Відеоконвеєр класу VGA, спільний для HDMI- та VGA-виходів (256-кольорові текстові та графічні режими).",
+        "Емуляція AdLib / OPL2, Sound Blaster 16, PC Speaker, Tandy SN76489 та Disney Sound Source.",
+        "Підтримка PS/2-клавіатури та миші, USB HID, NES- і SNES-геймпадів (з режимом емуляції миші).",
+        "Шина PCI, контролери IDE та FDD, CMOS/RTC; мережевий диск із SD-карти через mapdrive.com."
+      ]
+    },
+    "be": {
+      "excerpt": "386-ы камп’ютар з VGA і гукам.",
+      "summary": "386-ы камп’ютар з VGA і гукам. На ім працуюць DOS, Windows 3.x, Windows 95 і невялікія зборкі Linux.",
+      "history": "Працэсар Intel 80386, выпушчаны ў кастрычніку 1985 года, стаў першым 32-бітным працэсарам архітэктуры x86 і вызначыў напрамак развіцця персанальных кампутараў на наступныя трыццаць гадоў. Спалучэнне 386, відэаадаптара VGA, гукавой карты Sound Blaster і хуткага цвёрдага дыска сфармавала стандартны ігравы ПК пачатку 1990-х гадоў і забяспечыла выпуск такіх гульняў, як DOOM, Wing Commander і Civilization. На гэтай жа апаратнай базе адбываўся пераход Microsoft ад MS-DOS да Windows 3.1 і далей да Windows 95. Прашыўка frank-386 узнаўляе названае праграмна-апаратнае асяроддзе на плаце класа Pico; у якасці дыска выкарыстоўваецца SD-карта з файлавай сістэмай FAT.",
+      "highlights": [
+        "Ядро i386 на аснове tiny386 з гарачымі ўчасткамі на ARM-асэмблеры для Cortex-M33.",
+        "Загрузка MS-DOS, Windows 3.x, Windows 95 і невялікіх зборак Linux.",
+        "Відэаканвеер класа VGA, агульны для HDMI- і VGA-выхадаў (256-каляровыя тэкставыя і графічныя рэжымы).",
+        "Эмуляцыя AdLib / OPL2, Sound Blaster 16, PC Speaker, Tandy SN76489 і Disney Sound Source.",
+        "Падтрымка PS/2-клавіятуры і мышы, USB HID, NES- і SNES-геймпадаў (з рэжымам эмуляцыі мышы).",
+        "Шына PCI, кантролеры IDE і FDD, CMOS/RTC; сеткавы дыск з SD-карты праз mapdrive.com."
+      ]
+    },
+    "de": {
+      "excerpt": "Ein 386er-PC mit VGA und Sound.",
+      "summary": "Ein 386er-PC mit VGA und Sound. Darauf laufen DOS, Windows 3.x, Windows 95 und kleine Linux-Systeme.",
+      "history": "Intels im Oktober 1985 vorgestellter 80386 war der erste 32-Bit-x86-Chip und die Architektur, die die nächsten dreißig Jahre des Personal Computing trug. Die Kombination aus 386, VGA, Sound Blaster und einer schnellen Festplatte definierte den Spiele-PC der frühen 1990er und machte Titel wie DOOM, Wing Commander und Civilization erst möglich. Microsofts Übergang von MS-DOS über Windows 3.1 zu Windows 95 spielte sich auf genau dieser Hardware ab. frank-386 reproduziert diesen gesamten Stack auf einer Platine der Pico-Klasse, wobei eine FAT-formatierte SD-Karte als Festplatte dient.",
+      "highlights": [
+        "i386-Kern auf Basis von tiny386 mit Hot-Paths in Cortex-M33-ARM-Assembly.",
+        "Bootet MS-DOS, Windows 3.x, Windows 95 und kleine Linux-Builds.",
+        "VGA-Klasse-Video-Pipeline für HDMI- und VGA-Ausgang (256-Farben-Text- und -Grafikmodi).",
+        "AdLib- / OPL2-, Sound-Blaster-16-, PC-Speaker-, Tandy-SN76489- und Disney-Sound-Source-Emulation.",
+        "PS/2-Tastatur und -Maus, USB-HID, NES-/SNES-Gamepads (mit Maus-Emulation).",
+        "PCI-Bus, IDE, FDD, CMOS/RTC; SD als Netzlaufwerk via mapdrive.com."
+      ]
+    }
+  },
+  "screenshots": [
+    "screens/screen3.png",
+    "screens/screen2.png",
+    "screens/screen4.png"
+  ],
+  "entries": [
+    {
+      "id": "386",
+      "title": "386 PC",
+      "description": "An i386 PC on Tiny386 that boots MS-DOS, Windows 3.x and 95, with Sound Blaster 16 and AdLib. Disks swap from the SD card.",
+      "controls": "PS/2 or USB keyboard and mouse, NES pad as mouse. Win+F11: settings, Win+F12: disks.",
+      "cover": "cover.png",
+      "coverCredit": {
+        "source": "[File:Compaq_Deskpro_386_16Mhz_edit.jpg](https://commons.wikimedia.org/wiki/File:Compaq_Deskpro_386_16Mhz_edit.jpg)",
+        "author": "Tecnoxarxa",
+        "licence": "CC0",
+        "notes": "Compaq Deskpro 386 with monitor and keyboard; BiRefNet background removal, cutout; Commons file: Compaq Deskpro 386 16Mhz edit.jpg"
+      }
+    }
+  ]
+}
