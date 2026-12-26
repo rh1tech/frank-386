@@ -31,6 +31,7 @@ extern "C" {
 #include "fdos/mcb_proxy.h"
 #include "fdos/guest_ref.hpp"
 #include "netdrv.h"
+#include "web.h"
 #include "fdos/fcom/jit_shell.h"
 #include "fcom_help.inc"
 
@@ -6694,8 +6695,8 @@ static void builtin_question(CPU *cpu, UWORD command_psp,
     "LH", "LOADHIGH", "LOADFIX", "MEMORY", "MD", "MKDIR", "PATH", "PAUSE",
     "PROMPT", "PUSHD", "POPD", "RD", "REM", "REN", "RENAME", "RMDIR",
     "SET", "SHIFT", "TIME", "TITLE", "TRUENAME", "TYPE", "VER", "VERIFY",
-    "VOL", "?", "FDDEBUG", "WHICH", "WIFI", "PING", "WGET", "JITMODE",
-    "JITMEM"
+    "VOL", "?", "FDDEBUG", "WHICH", "WIFI", "PING", "WGET", "WEB",
+    "JITMODE", "JITMEM"
   };
   unsigned i;
 
@@ -6949,7 +6950,7 @@ static void __hfa_func(fcom_net_print)(void *context, const char *text)
 
 /* The idle interrupt lets the devices, the USB host among them, and the
    keyboard interrupt run.  ESC and Ctrl-C stop the command. */
-static bool __hfa_func(fcom_net_wait)(void *context)
+static uint16_t __hfa_func(fcom_net_key)(void *context)
 {
   const fcom_net_context *c = (const fcom_net_context *)context;
   CPU *cpu = c->cpu;
@@ -6957,10 +6958,30 @@ static bool __hfa_func(fcom_net_wait)(void *context)
   ifl = 1; /* allow IRQs while waiting */
   fcom_intcall(cpu, c->command_psp, 0x28, "FCOM network idle");
   if (readw86(0x41a) == readw86(0x41c))
-    return false;
-  CPU_AH = 0;
+    return 0;
+  CPU_AH = 0x10; /* AH=0 loses the letter E0h of code page 866 */
   fcom_intcall(cpu, c->command_psp, 0x16, "FCOM network key");
-  return CPU_AL == 0x1b || CPU_AL == 0x03;
+  return CPU_AX;
+}
+
+static bool __hfa_func(fcom_net_wait)(void *context)
+{
+  const uint8_t key = (uint8_t)fcom_net_key(context);
+
+  return key == 0x1b || key == 0x03;
+}
+
+static void __hfa_func(fcom_net_video)(void *context, uint16_t ax, uint16_t bx,
+                                       uint16_t cx, uint16_t dx)
+{
+  const fcom_net_context *c = (const fcom_net_context *)context;
+  CPU *cpu = c->cpu;
+
+  CPU_AX = ax;
+  CPU_BX = bx;
+  CPU_CX = cx;
+  CPU_DX = dx;
+  fcom_intcall(cpu, c->command_psp, 0x10, "FCOM network screen");
 }
 
 static bool __hfa_func(fcom_net_set_clock)(void *context, const netdrv_clock *clock)
@@ -7052,8 +7073,9 @@ static int __hfa_func(builtin_net)(CPU *cpu, UWORD command_psp,
   const char *name = g.filename();
   const int wifi = command_is(name, "WIFI");
   const int ping = command_is(name, "PING");
+  const int web = command_is(name, "WEB");
 
-  if (!wifi && !ping && !command_is(name, "WGET"))
+  if (!wifi && !ping && !web && !command_is(name, "WGET"))
     return 0;
 
   fcom_net_context context = { cpu, command_psp, &g };
@@ -7061,10 +7083,12 @@ static int __hfa_func(builtin_net)(CPU *cpu, UWORD command_psp,
   const netdrv_shell shell = { &context, fcom_net_print, fcom_net_wait,
                                fcom_net_set_clock, time_zone,
                                fcom_net_open, fcom_net_read, fcom_net_write,
-                               fcom_net_close, fcom_net_remove };
+                               fcom_net_close, fcom_net_remove,
+                               fcom_net_key, fcom_net_video };
 
   g.errorlevel() = (UBYTE)(wifi ? netdrv_command(cpu, &shell, args)
                          : ping ? netdrv_ping(&shell, args)
+                         : web  ? web_command(&shell, args)
                                 : netdrv_download(&shell, args));
   free(time_zone);
   return 1;

@@ -99,12 +99,16 @@ SECTIONS
         *fast32_jit.c.obj(.text* .rodata*)
         *fast32_jit.c.o(.text* .rodata*)
 
-        /* The network: packet driver, WIFI, PING, WGET. The shell's part of
+        /* The network: packet driver, WIFI, PING, WGET, WEB. The shell's part of
          * it is marked with __hfa_func in fcom.c. */
         *netdrv.c.obj(.text* .rodata*)
         *netdrv.c.o(.text* .rodata*)
         *timezone.c.obj(.text* .rodata*)
         *timezone.c.o(.text* .rodata*)
+        *web.c.obj(.text* .rodata*)
+        *web.c.o(.text* .rodata*)
+        *inflate.c.obj(.text* .rodata*)
+        *inflate.c.o(.text* .rodata*)
 
         /* JITMODE and JITMEM */
         *jit_shell.c.obj(.text* .rodata*)

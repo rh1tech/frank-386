@@ -838,9 +838,16 @@ was reported in the captured benchmark round.
   too: ZiModem leaves PPP, opens the TLS connection itself (`ATCS`) and hands
   the data over in packets with a CRC-8 that are asked for one by one. About
   20 KB/s at 230400 baud. DOS programs have no network in that time.
-- [ ] To verify on hardware: `PING` by name and by address, a lost network;
-  `WGET` from GitHub (redirects), a file of a megabyte or more, ESC in
-  every phase, a packet driver program after a download.
+- [x] Verified on hardware: `PING` and `WGET`.
+- [x] `WEB` is a text browser (`web.c`, gzip in `inflate.c`) on top of `WGET`'s
+  way through the modem. A page is laid out for 80 columns while it arrives.
+  It is in the memory for XMS, up to 1 MB of it, which is free again when
+  `WEB` ends.
+- [ ] To verify on hardware: `WEB` with HTTP and HTTPS, Russian pages, a form
+  (the search on the first page), saving a file, ESC while a page loads, and
+  mTCP after `WEB`.
+- [ ] `WEB` has no cookies, so it stays logged out everywhere, and it takes no
+  host names with other letters than Latin ones.
 
 ## TODO: OSD
 
