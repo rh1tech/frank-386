@@ -470,8 +470,8 @@ uint32_t fast16_bus_number(unsigned idx, uint64_t all_us);
 /* A number for JITMODE (fast16_stats_live()), and for the tops which opcode or INT: of the
  * last DOS program that ran for FAST16_STATS_LONG us or more, if any. */
 #define FAST16_STATS_LONG 3000000u
-#define FAST16_STATS_COUNT 105u
-#define FAST16_STATS_MEMORY 1600u       /* in PSRAM, with the traces' (NULL before that is there) */
+#define FAST16_STATS_COUNT 113u
+#define FAST16_STATS_MEMORY 2624u       /* in PSRAM, with the traces' (NULL before that is there) */
 void *fast16_stats_memory(void);
 bool fast16_stats_number(unsigned idx, uint32_t *value, unsigned *code);
 void fast16_stats_exec_start(void);

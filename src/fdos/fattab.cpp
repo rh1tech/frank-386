@@ -465,6 +465,60 @@ CLUSTER next_cluster(dos_far_ptr /* -> struct dpb */ x86_dpbp, CLUSTER ClusterNu
   return candidate;
 }
 
+/* Goes on along the chain for up to `steps` clusters; *done: for how many.
+   next_cluster() looks up two entries per step and a buffer for each, and a
+   seek back in a file goes over its chain from the start. Here the entries of
+   a sector are read one after the other. It stops where the next entry is not
+   that of a further cluster: next_cluster() deals with the end of the chain
+   and with bad entries, and with FAT12. */
+CLUSTER walk_chain(dos_far_ptr /* -> struct dpb */ x86_dpbp, CLUSTER cluster,
+                   CLUSTER steps, CLUSTER *done)
+{
+  const dpb_ref d(x86_dpbp);
+  CLUSTER max_cluster = d.dpb_size(), base = d.dpb_fatstrt();
+  CLUSTER sector = 0, n = 0;
+  unsigned per_sector = d.dpb_secsize() / 2u; /* entries */
+  dos_far_ptr x86_bp = MK_FP(0, 0);
+#ifdef WITHFAT32
+  const bool fat32 = d.dpb_fatsize() == 0;
+
+  if (fat32)
+  {
+    const UWORD xflags = d.dpb_xflags();
+    max_cluster = d.dpb_xsize();
+    per_sector /= 2u;
+    if (xflags & FAT_NO_MIRRORING)
+      base += (CLUSTER)(xflags & 0x0fu) * d.dpb_xfatsize();
+  }
+#else
+  const bool fat32 = false;
+#endif
+
+  *done = 0;
+  if (!fat32 && (max_cluster <= FAT_MAGIC || max_cluster > FAT_MAGIC16))
+    return cluster;
+
+  for (; n < steps && cluster >= 2 && cluster <= max_cluster; n++)
+  {
+    const unsigned idx = cluster % per_sector;
+    CLUSTER next;
+    if (n == 0 || sector != cluster / per_sector)
+    {
+      sector = cluster / per_sector;
+      x86_bp = getFATblock(x86_dpbp, base + sector);
+      if (far_is_null(x86_bp))
+        break;
+    }
+    const fdos_guest::buffer_ref b(x86_bp);
+    next = fat32 ? b.data32(idx * 4u) & 0x0FFFFFFFUL : b.data16(idx * 2u);
+    if (next < 2 || next > max_cluster)
+      break;
+    cluster = next;
+  }
+  *done = n;
+  return cluster;
+}
+
 /* check if the selected cluster is free (faster than next_cluster) */
 BOOL is_free_cluster(dos_far_ptr /* -> struct dpb */ x86_dpbp, CLUSTER ClusterNum)
 {

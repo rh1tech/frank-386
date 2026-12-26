@@ -116,11 +116,12 @@ static bool bios_escape_impl(uint8_t id, bool leaf)
 #endif
 #if FAST16_STATS
     uint32_t stat_t0;
+    const uint8_t stat_ah = (uint8_t)(dwordregs[regax] >> 8);
     const uint64_t noted = f16_native_begin(&stat_t0);
 #endif
     const bool iret = rp2350_bios_handler(active_cpu, id);
 #if FAST16_STATS
-    f16_native_end(id, stat_t0, noted);
+    f16_native_end(id, stat_ah, stat_t0, noted);
 #endif
 #if XLAT_STREAM_TRACE
     stream_trace_native_leave();

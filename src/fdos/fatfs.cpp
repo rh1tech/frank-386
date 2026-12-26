@@ -1593,6 +1593,14 @@ COUNT map_cluster(REG f_node_ptr fnp, COUNT mode)
   /* up to the relative cluster position where the index falls    */
   /* within the cluster.                                          */
 
+  if (relcluster - fnp->f_cluster_offset > 1)
+  {
+    CLUSTER done;
+    fnp->f_cluster = walk_chain(fnp->f_dpb, fnp->f_cluster,
+                                relcluster - fnp->f_cluster_offset - 1, &done);
+    fnp->f_cluster_offset += done;
+  }
+
   while (fnp->f_cluster_offset != relcluster)
   {
     /* get next cluster in the chain */

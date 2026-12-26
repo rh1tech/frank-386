@@ -259,7 +259,8 @@ unsigned long fast16_retired;
  * XRIP, by opcode. Read by JITMODE (fdos/fcom/jit_shell.c). */
 fast16_stats_t fast16_stats;
 struct f16_more {
-    struct { uint32_t us, calls; } native[64];  /* DOS and BIOS calls without the guest code they run, by INT */
+    struct f16_calls { uint32_t us, calls; } native[64];    /* DOS and BIOS calls without the guest code they run, by INT */
+    struct f16_calls dos[128];                  /* INT 21h by AH */
     uint32_t value[FAST16_STATS_COUNT];         /* the last program's */
     uint8_t code[FAST16_STATS_COUNT];
     uint16_t left[256];                         /* halved together when one is full */
@@ -318,6 +319,7 @@ void fast16_stats_reset(bool all)
 {
     struct f16_more *const m = fast16_stats_memory();
     if (m) memset(m->native, 0, sizeof(m->native));
+    if (m) memset(m->dos, 0, sizeof(m->dos));
     if (m) memset(m->left, 0, sizeof(m->left));
     if (m && all) m->value[0] = 0;
     memset(&fast16_stats, 0, sizeof(fast16_stats));
@@ -349,6 +351,19 @@ void fast16_stats_reset(bool all)
 #else
 #define JIT_STAT(field) 0u
 #endif
+static uint32_t f16_top_calls(const struct f16_calls *list, unsigned count, unsigned rank, bool calls, unsigned *code)
+{
+    uint32_t below = UINT32_MAX;
+    for (;; --rank) {
+        unsigned best = count;
+        for (unsigned k = 0; k < count; ++k)
+            if (list[k].us < below && list[k].us && (best == count || list[k].us > list[best].us)) best = k;
+        if (best == count) return 0;
+        below = list[best].us;
+        *code = best;
+        if (!rank) return calls ? list[best].calls : below / 1000u;
+    }
+}
 static uint32_t f16_ms(uint64_t us) { return (uint32_t)(us / 1000u); }
 static uint32_t fast16_stats_live(unsigned idx, unsigned *code)
 {
@@ -358,17 +373,10 @@ static uint32_t fast16_stats_live(unsigned idx, unsigned *code)
     if (!m && (idx == 70u || idx >= 80u || (idx >= 16u && idx < 48u))) return 0;
     if (idx >= 16u && idx < 48u) return f16_stats_top(idx - 16u, code);
     if (idx >= 80u && idx < 96u) {                  /* the INTs that took most: ms; how many */
-        uint32_t below = UINT32_MAX;
-        for (unsigned r = (idx - 80u) & 7u;; --r) {
-            unsigned best = 64;
-            for (unsigned k = 0; k < 64u; ++k)
-                if (m->native[k].us < below && m->native[k].us && (best == 64u || m->native[k].us > m->native[best].us)) best = k;
-            if (best == 64u) return 0;
-            below = m->native[best].us;
-            *code = best;
-            if (!r) return idx < 88u ? below / 1000u : m->native[best].calls;
-        }
+        return f16_top_calls(m->native, 64, (idx - 80u) & 7u, idx >= 88u, code);
     }
+    if (idx >= 105u && idx < 113u)                  /* of INT 21h, by AH */
+        return f16_top_calls(m->dos, 128, (idx - 105u) & 3u, idx >= 109u, code);
     uint64_t native = 0;
     switch (idx) {
         case 0: return (timer_hw->timerawl - s->start_us) / 1000u;
@@ -463,7 +471,7 @@ static uint64_t f16_native_begin(uint32_t *t0)
     *t0 = timer_hw->timerawl;
     return f16_noted_us();
 }
-static void f16_native_end(uint8_t id, uint32_t t0, uint64_t noted)
+static void f16_native_end(uint8_t id, uint8_t ah, uint32_t t0, uint64_t noted)
 {
     const uint32_t all = timer_hw->timerawl - t0;
     const uint64_t inner = f16_noted_us() - noted;
@@ -472,6 +480,9 @@ static void f16_native_end(uint8_t id, uint32_t t0, uint64_t noted)
     id = id < 63u ? id : 63u;
     if (all > inner) m->native[id].us += (uint32_t)(all - inner);
     m->native[id].calls++;
+    if (id != 0x21u || ah >= 128u) return;
+    if (all > inner) m->dos[ah].us += (uint32_t)(all - inner);
+    m->dos[ah].calls++;
 }
 #define F16_STAT(...) __VA_ARGS__
 #else
