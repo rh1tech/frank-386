@@ -869,6 +869,11 @@ was reported in the captured benchmark round.
   (IR32.DLL, SYSTEM.INI's VIDC.xxxx), run on the emulated 386.
 - [ ] Try Intel's IR32.DLL itself: so far only a codec made for the tests
   (`OWVIDC.DRV`) was run. How fast it is on a board.
+- [ ] Try the faster start of a Win16 program and a film with its sound on
+  a board (CCHESS.EXE of the Mind Games pack): SBWAVE by the 8237's count,
+  a DIB's palette converted once, the NE loader's reads by 2 KB.
+- [ ] DIBs of 16, 24 and 32 bits: a colour not seen lately is still looked
+  up among all 256 of the palette.
 - [ ] MSVIDEO.DLL and MSACM.DLL for programs that call them (AVIFile,
   DrawDib, acmStream ...).
 - [ ] Win32: COMCTL32, OLE32 and OLEAUT32, WSOCK32, MPR, WINMM's

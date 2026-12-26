@@ -5,11 +5,10 @@
  * sound hardware is accessed directly.
  *
  * The DSP stays in auto-init mode for the entire stream.  The 8237 walks
- * an 8-KiB ring and the DSP raises an IRQ after each 4096 bytes of PCM.
- * The interrupt acknowledges a consumed half and makes it available for
- * the producer again; no 16-bit DMA cursor arithmetic or reissued B6/C6
- * commands are required at PCM block boundaries.  The SB16 emulates a
- * separate 4-KiB output FIFO, so a completed half is safe to reuse.
+ * a 16-KiB ring and the DSP raises an IRQ after each 4096 bytes of PCM.
+ * The IRQ says that there is something to look at; how many blocks went by
+ * since the last look is the 8237's count's to say: the DMA goes on while
+ * WINN is busy, and two IRQs that nobody took are one.
  * Never issue D9/DA between adjacent blocks: doing so stops DMA at every
  * packet and creates a periodic audio gap when the native task polls it.
  *
@@ -27,16 +26,20 @@
 #define SB_BASE      0x220u
 #define SB_IRQ       5u
 #define SB_DMA       1u
-#define SB_BUFSIZE   8192u              /* the ring */
+#define SB_BUFSIZE   16384u             /* the ring */
 #define SB_BLOCK     4096u              /* a block's most */
+#define SB_START     (2u * SB_BLOCK)    /* with so much in the ring it starts at once */
 #define SB_BLOCKS    16u                /* blocks in it at the most */
+#define SB_AHEAD     64u                /* the first byte written before the DMA, at a late submit */
 
 static void *low_block;
 static uint8_t *buffer;
-static uint32_t physical;
-static int opened, running, prepared;
+static uint32_t physical, ring;         /* the ring's address and size, 8 or 16 KiB */
+static int opened, running, prepared, paused;
 static unsigned running_bits, running_rate, running_channels;
-static uint32_t written, read_;       /* absolute byte positions; read_ = DMA consumed */
+static uint32_t written, read_;       /* absolute byte positions; read_: the blocks consumed by DMA */
+static uint32_t seen, seen_ms;        /* where the DMA was at the last look, and when */
+static uint32_t paused_ms;            /* paused: since then */
 static uint32_t ends[SB_BLOCKS];     /* completion of each client buffer */
 static unsigned blocks, first, played;  /* in it, the first's, played not yet told */
 
@@ -74,9 +77,7 @@ static int sb_open(void)
 {
     if (!sb_present() || opened)
         return 0;
-    /* 8 KiB alignment guarantees the 8-bit DMA transfer does not cross
-     * a 64 KiB physical boundary. Keep the original DOS block to free. */
-    low_block = dos_alloc_low(SB_BUFSIZE * 2u);
+    low_block = dos_alloc_low(SB_BUFSIZE);
     if (!low_block)
         return 0;
     uint32_t addr = dos_ptr_linear(low_block);
@@ -85,8 +86,15 @@ static int sb_open(void)
         low_block = NULL;
         return 0;
     }
-    physical = (addr + SB_BUFSIZE - 1u) & ~(SB_BUFSIZE - 1u);
-    if (physical + SB_BUFSIZE > 0x100000u) {
+    /* DMA does not cross a 64 KiB physical boundary: where the block does,
+     * the 8 KiB aligned half that is in it anyway. */
+    physical = addr;
+    ring = SB_BUFSIZE;
+    if ((addr ^ (addr + SB_BUFSIZE - 1u)) & 0xffff0000u) {
+        ring = SB_BUFSIZE / 2u;
+        physical = (addr + ring - 1u) & ~(ring - 1u);
+    }
+    if (physical + ring > 0x100000u) {
         dos_free_low(low_block);
         low_block = NULL;
         return 0;
@@ -99,7 +107,7 @@ static int sb_open(void)
         return 0;
     }
     opened = 1;
-    running = prepared = 0;
+    running = prepared = paused = 0;
     running_bits = 0;
     blocks = first = played = 0;
     written = read_ = 0;
@@ -122,7 +130,7 @@ static uint8_t quiet(void) { return running_bits == 16u ? 0 : 0x80; }
 static void ring_put(uint32_t at, const uint8_t *data, unsigned n, int silent)
 {
     while (n) {
-        unsigned off = at % SB_BUFSIZE, k = SB_BUFSIZE - off;
+        unsigned off = at % ring, k = ring - off;
         if (k > n)
             k = n;
         if (silent)
@@ -147,13 +155,10 @@ static void sb_stop(void)
     outp(0x0au, 0x04u | SB_DMA);
     outp(0xd4u, 0x05u);            /* mask high-DMA channel 5 */
     ack_irq();
-    /* The stream ran on past its samples: the SB16's output FIFO holds the
-     * ring's silence it read ahead, of this stream's format. An auto-init
-     * command does not flush it, so the next stream (another format: 8-bit
-     * silence as 16-bit samples, a click) would play it first; a reset does. */
+    /* a reset: the next stream begins with nothing of this one */
     if (running && dsp_reset())
         dsp_byte(0xd1u);           /* the speaker on again */
-    running = prepared = 0;
+    running = prepared = paused = 0;
     blocks = first = played = 0;
     written = read_ = 0;
 }
@@ -172,12 +177,11 @@ static void sb_close(void)
 
 /* The SB16 uses DMA1 (byte channel) for 8-bit samples and DMA5
  * (word channel, second 8237) for 16-bit samples, auto-initialised over
- * the ring. 8 KiB physical alignment prevents crossing either
- * controller's DMA page boundary. */
+ * the ring. */
 static void program_dma(unsigned bits)
 {
     if (bits == 16u) {
-        unsigned words = SB_BUFSIZE / 2u;
+        unsigned words = ring / 2u;
         outp(0xd4u, 0x05u);           /* mask DMA5 (controller channel 1) */
         outp(0xd8u, 0);               /* high controller flip-flop */
         outp(0xc4u, (uint8_t)(physical >> 1));
@@ -195,16 +199,28 @@ static void program_dma(unsigned bits)
         outp(0x02u, (uint8_t)(physical >> 8));
         outp(0x83u, (uint8_t)(physical >> 16));
         outp(0x0cu, 0);
-        outp(0x03u, (uint8_t)(SB_BUFSIZE - 1u));
-        outp(0x03u, (uint8_t)((SB_BUFSIZE - 1u) >> 8));
+        outp(0x03u, (uint8_t)(ring - 1u));
+        outp(0x03u, (uint8_t)((ring - 1u) >> 8));
         outp(0x0bu, 0x58u | SB_DMA);  /* single, auto-init, memory-to-device */
         outp(0x0au, SB_DMA);
     }
 }
 
-/* Start one auto-init stream.  The DSP's 4096-byte block IRQ, NOT the
- * DMA address, tells the producer which half of the 8192-byte ring is free.
- * This also avoids the half/whole-ring ambiguity of a polled 8237 cursor. */
+/* The DMA's position, absolute: at or after from, where that is less than a
+ * round of the ring behind. The count is of bytes or words still to go, less
+ * one. */
+static uint32_t dma_position(uint32_t from)
+{
+    const int high = running_bits == 16u;
+    const uint16_t port = high ? 0xc6u : 0x03u;
+    outp(high ? 0xd8u : 0x0cu, 0);    /* the flip-flop: the low byte first */
+    uint32_t count = inp(port);
+    count |= (uint32_t)inp(port) << 8;
+    const uint32_t left = (count + 1u) << high;
+    return from + ((ring - left - from) & (ring - 1u));
+}
+
+/* Start one auto-init stream, the DSP's interrupt after each block. */
 static int start_stream(void)
 {
     const uint8_t cmd = running_bits == 16u ? 0xb6u : 0xc6u;
@@ -224,13 +240,18 @@ static int start_stream(void)
         sb_stop();
         return 0;
     }
+    seen = 0;
+    seen_ms = GetTickCount();
     return 1;
 }
 
-/* An SB16 block IRQ means that the DMA has consumed one whole half-ring.
- * PCM already fetched is kept by the emulator's separate output FIFO.
- * A short application buffer can end within a half; complete it only
- * after DMA has copied that part.  Neither B6 nor D9 is reissued here. */
+/* An SB16 block IRQ: the DMA has consumed a block since the last look, or
+ * more, where WINN was busy for longer than a block plays (4096 bytes: 186 ms
+ * of a 22-kHz film's sound). Taken for one, the stream would be a block behind
+ * from then on, each new block written over the one that plays. The count says
+ * where in the ring the DMA is, the clock how many times round it went.
+ * A short application buffer can end within a block; it is complete with the
+ * block.  Neither B6 nor D9 is reissued here. */
 static void advance(void)
 {
     if (!running)
@@ -238,17 +259,24 @@ static void advance(void)
     outp(SB_BASE + 4u, 0x82u);
     if (!(inp(SB_BASE + 5u) & (running_bits == 16u ? 2u : 1u)))
         return;
-    ack_irq();
-    ring_put(read_, NULL, SB_BLOCK, 1);
-    read_ += SB_BLOCK;
+    uint32_t pos = dma_position(read_ + SB_BLOCK);
+    ack_irq();                      /* after the count: a block that ends now counts next time */
+    const uint32_t ms = paused ? paused_ms : GetTickCount();
+    const uint32_t bytes = (uint32_t)((uint64_t)(ms - seen_ms) * running_rate *
+                                      running_channels * (running_bits / 8u) / 1000u);
+    if (bytes > pos - seen)
+        pos += (bytes - (pos - seen) + ring / 2u) / ring * ring;
+    seen = pos;
+    seen_ms = ms;
+
+    const uint32_t to = pos & ~(SB_BLOCK - 1u);
+    ring_put(read_, NULL, to - read_ < ring ? to - read_ : ring, 1);
+    read_ = to;
     while (blocks && (int32_t)(read_ - ends[first]) >= 0) {
         first = (first + 1u) % SB_BLOCKS;
         --blocks;
         ++played;
     }
-    /* A producer that missed an entire half-ring cannot catch up by
-     * writing to memory already read by DMA.  Keep future writes aligned
-     * with the current ring position; the gap is PCM silence. */
     if ((int32_t)(read_ - written) > 0)
         written = read_;
 }
@@ -271,20 +299,32 @@ static int sb_submit(const uint8_t *data, unsigned n, unsigned rate,
         running_channels = channels;
         written = read_ = 0;
         first = blocks = 0;
-        ring_put(0, NULL, SB_BUFSIZE, 1);
+        ring_put(0, NULL, ring, 1);
         ack_irq();
         prepared = 1;
     }
-    if (blocks == SB_BLOCKS || n > SB_BUFSIZE - (written - read_))
+    if (blocks == SB_BLOCKS)
+        return 0;
+    /* Late: the DMA is past the samples there were. The next ones go right
+     * before it, not where it has been. */
+    if (running) {
+        const uint32_t pos = dma_position(read_);
+        if ((int32_t)(pos - written) >= 0) {
+            written = (pos + SB_AHEAD + 3u) & ~3u;
+            if (written - read_ > ring - n)
+                written = read_ + ring - n;
+        }
+    }
+    if (n > ring - (written - read_))
         return 0;
     ring_put(written, data, n, 0);
     written += n;
     ends[(first + blocks) % SB_BLOCKS] = written;
     ++blocks;
-    /* Let a burst of submit() calls fill the DMA ring before the DSP can
-     * prefetch the second half as silence.  For short last buffers,
-     * finished() starts a partly filled ring on the next service tick. */
-    if (!running && written - read_ == SB_BUFSIZE && !start_stream())
+    /* A burst of submit() calls fills two blocks before it starts.  For
+     * short last buffers, finished() starts a partly filled ring on the next
+     * service tick. */
+    if (!running && written >= SB_START && !start_stream())
         return 0;
     return 1;
 }
@@ -294,8 +334,13 @@ static int sb_room(void)
     if (!opened)
         return 0;
     advance();
-    unsigned free = prepared ? SB_BUFSIZE - (written - read_) : SB_BUFSIZE;
-    unsigned n = free / SB_BLOCK, left = SB_BLOCKS - blocks;
+    /* the whole ring for what goes through half of it in less than 0.4 s;
+     * of a slower stream half: a change of the volume is heard after it */
+    unsigned most = SB_START;
+    if (prepared && running_rate * running_channels * (running_bits / 8u) >= 22050u)
+        most = ring;
+    unsigned used = prepared ? written - read_ : 0;
+    unsigned n = used < most ? (most - used) / SB_BLOCK : 0, left = SB_BLOCKS - blocks;
     return (int)(n < left ? n : left);
 }
 
@@ -309,11 +354,18 @@ static int sb_finished(void)
     return (int)n;
 }
 
-static void sb_pause(int paused)
+static void sb_pause(int on)
 {
-    if (opened && running)
-        dsp_byte(paused ? (running_bits == 16u ? 0xd5u : 0xd0u)
-                        : (running_bits == 16u ? 0xd6u : 0xd4u));
+    if (!opened || !running || !on == !paused)
+        return;
+    const uint32_t ms = GetTickCount();
+    if (on)
+        paused_ms = ms;
+    else
+        seen_ms += ms - paused_ms;      /* the DMA stood still */
+    paused = on != 0;
+    dsp_byte(on ? (running_bits == 16u ? 0xd5u : 0xd0u)
+                : (running_bits == 16u ? 0xd6u : 0xd4u));
 }
 
 static const win_wave_driver device = {

@@ -71,26 +71,37 @@ static void syspal_upload(int first, int count)
     win_sys.disp->set_palette(first, count, rgb);
 }
 
-/* Small cache: the same few colours are asked for all the time. */
-static struct { COLORREF c; uint8_t idx; uint8_t valid; } color_cache[16];
+/* The colours asked for last, each in the slot its hash gives: 0xBBGGRR << 8
+ * | index. An empty slot has a colour whose slot is another one. */
+#define COLOR_CACHE_BITS 10
+#define COLOR_SLOT(c) ((uint32_t)(c) * 0x9E3779B1u >> (32 - COLOR_CACHE_BITS))
+static uint32_t color_cache[1 << COLOR_CACHE_BITS];
 
-static void color_cache_flush(void) { memset(color_cache, 0, sizeof(color_cache)); }
+static void color_cache_flush(void)
+{
+    memset(color_cache, 0, sizeof(color_cache));    /* black: slot 0's */
+    color_cache[0] = 0xFFFFFFu << 8;
+}
 
 static uint8_t nearest_index(COLORREF c)
 {
-    unsigned h = (unsigned)((c ^ (c >> 8) ^ (c >> 16)) & 15);
-    if (color_cache[h].valid && color_cache[h].c == c)
-        return color_cache[h].idx;
-    int r = GetRValue(c), g = GetGValue(c), b = GetBValue(c);
-    long best = 0x7FFFFFFF;
-    int bi = 0;
+    c &= 0xFFFFFFu;
+    uint32_t *const slot = &color_cache[COLOR_SLOT(c)];
+    if (*slot >> 8 == c)
+        return (uint8_t)*slot;
+    const int r = GetRValue(c), g = GetGValue(c), b = GetBValue(c);
+    int best = 0x7FFFFFFF, bi = 0;
     /* static colours first, so exact matches resolve to them and keep the
      * ~index = inverse property for XOR drawing */
     for (int k = 0; k < 256; k++) {
-        int i = k < 10 ? 246 + k : k - 10;
+        const int i = k < 10 ? 246 + k : k - 10;
         const PALETTEENTRY *e = &win_sys.syspal[i];
-        long dr = e->peRed - r, dg = e->peGreen - g, db = e->peBlue - b;
-        long d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
+        const int dg = e->peGreen - g;
+        int d = dg * dg * 4;
+        if (d >= best)                  /* most of them */
+            continue;
+        const int dr = e->peRed - r, db = e->peBlue - b;
+        d += dr * dr * 3 + db * db * 2;
         if (d < best) {
             best = d;
             bi = i;
@@ -98,9 +109,7 @@ static uint8_t nearest_index(COLORREF c)
                 break;
         }
     }
-    color_cache[h].c = c;
-    color_cache[h].idx = (uint8_t)bi;
-    color_cache[h].valid = 1;
+    *slot = (uint32_t)c << 8 | (uint32_t)bi;
     return (uint8_t)bi;
 }
 
@@ -397,18 +406,46 @@ COLORREF gdi_dib_pixel(const gdi_dib *b, int x, int y)
     return RGB(e[2], e[1], e[0]);
 }
 
-/* a bitmap's row y from the DIB's row sy (from the top): monochrome, or
- * the screen's palette indices */
-static void dib_row_to(const gdi_dib *b, int sy, wsurf *s, int y)
+/* what a bitmap's pixel is for a colour: monochrome, or the screen's
+ * palette index */
+static uint8_t dib_color_to(COLORREF c, int bpp)
+{
+    if (bpp != 1)
+        return nearest_index(c);
+    return GetRValue(c) + GetGValue(c) + GetBValue(c) >= 384;
+}
+
+/* ... and for each of a DIB's palette (none: a DIB of colours). Once for all
+ * of its rows: to look the colour of each pixel up took a film's frame
+ * longer than the sound that was there to play meanwhile. */
+static void dib_map(const gdi_dib *b, int bpp, uint8_t map[256])
+{
+    for (int i = 0; b->bpp <= 8 && i < 1 << b->bpp; i++) {
+        const uint8_t *e = b->pal + i * b->entry;
+        map[i] = dib_color_to(i < b->colors ? RGB(e[2], e[1], e[0]) : 0, bpp);
+    }
+}
+
+/* a bitmap's row y from the DIB's row sy (from the top) */
+static void dib_row_to(const gdi_dib *b, const uint8_t map[256], int sy, wsurf *s, int y)
 {
     uint8_t *row = s->bits + (size_t)y * (size_t)s->pitch;
+    const int w = b->w < s->width ? b->w : s->width;
+    if (b->bpp == 8 && s->bpp != 1) {
+        const uint8_t *p = b->bits + (size_t)(b->top_down ? sy : b->h - 1 - sy) * (size_t)b->pitch;
+        for (int x = 0; x < w; x++)
+            row[x] = map[p[x]];
+        return;
+    }
     if (s->bpp == 1)
         memset(row, 0, (size_t)s->pitch);
-    for (int x = 0; x < b->w && x < s->width; x++) {
-        COLORREF c = gdi_dib_pixel(b, x, sy);
+    for (int x = 0; x < w; x++) {
+        const uint32_t v = gdi_dib_value(b, 0, x, sy);
+        const uint8_t to = b->bpp <= 8 ? map[v]
+                                       : dib_color_to(RGB(v >> 16, (v >> 8) & 255, v & 255), s->bpp);
         if (s->bpp != 1)
-            row[x] = nearest_index(c);
-        else if (GetRValue(c) + GetGValue(c) + GetBValue(c) >= 384)
+            row[x] = to;
+        else if (to)
             row[x >> 3] |= (uint8_t)(0x80 >> (x & 7));
     }
 }
@@ -420,8 +457,10 @@ static HBITMAP bitmap_of_dib(const gdi_dib *b, int mono)
     wbitmap *bm = hb ? (wbitmap *)win_handle_get(hb, WOBJ_BITMAP) : NULL;
     if (!bm)
         return 0;
+    uint8_t map[256];
+    dib_map(b, bm->s.bpp, map);
     for (int y = 0; y < b->h; y++)
-        dib_row_to(b, y, &bm->s, y);
+        dib_row_to(b, map, y, &bm->s, y);
     return hb;
 }
 
@@ -544,11 +583,13 @@ int WINAPI SetDIBits(HDC h, HBITMAP hb, UINT start, UINT lines, const void *bits
         return 0;
     }
     int n = 0;
+    uint8_t map[256];
+    dib_map(&b, bm->s.bpp, map);
     for (int r = 0; r < b.h; r++) {
         int y = b.top_down ? (int)start + r : bm->s.height - 1 - ((int)start + (b.h - 1 - r));
         if (y < 0 || y >= bm->s.height)
             continue;
-        dib_row_to(&b, r, &bm->s, y);
+        dib_row_to(&b, map, r, &bm->s, y);
         n++;
     }
     win_free(tmp);
@@ -1005,7 +1046,7 @@ UINT WINAPI RealizePalette(HDC hdc)
     wpalette *p = dc_palette(dc);
     if (!p || p == win_handle_get(win_sys.stock[DEFAULT_PALETTE], WOBJ_PALETTE))
         return 0;
-    int next = 10;
+    int next = 10, lo = 256, hi = -1;       /* the entries that are others now */
     UINT changed = 0;
     for (int i = 0; i < p->n; i++) {
         const PALETTEENTRY *e = &p->e[i];
@@ -1019,17 +1060,34 @@ UINT WINAPI RealizePalette(HDC hdc)
         }
         if (found < 0 && next < 246) {
             found = next++;
-            win_sys.syspal[found] = *e;
-            win_sys.syspal[found].peFlags = 0;
-            changed++;
+            PALETTEENTRY *to = &win_sys.syspal[found];
+            const int same = to->peRed == e->peRed && to->peGreen == e->peGreen &&
+                             to->peBlue == e->peBlue;
+            if (!same) {
+                *to = *e;
+                to->peFlags = 0;
+                lo = found < lo ? found : lo;
+                hi = found;
+            }
+            changed += !same || !p->realized || p->map[i] != found;
+        } else if (found < 0) {
+            if (hi >= lo) {                 /* the cached colours are of the old entries */
+                color_cache_flush();
+                syspal_upload(lo, hi - lo + 1);
+                lo = 256;
+                hi = -1;
+            }
+            found = nearest_index(RGB(e->peRed, e->peGreen, e->peBlue));
         }
-        p->map[i] = (uint8_t)(found < 0
-            ? nearest_index(RGB(e->peRed, e->peGreen, e->peBlue)) : found);
+        p->map[i] = (uint8_t)found;
     }
     p->realized = 1;
-    color_cache_flush();
-    if (changed)
-        syspal_upload(10, 236);
+    /* A program realizes its palette before each picture it draws: nothing to
+     * do while that is the system's. */
+    if (hi >= lo) {
+        color_cache_flush();
+        syspal_upload(lo, hi - lo + 1);
+    }
     return changed;
 }
 
