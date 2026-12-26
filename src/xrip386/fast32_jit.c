@@ -52,6 +52,7 @@
 #define LOW_DATA    0x9F000u    /* conventional memory, as in fast32_m33.S */
 #define REACH       0x3000      /* one check is good for so many bytes on */
 #define SOFT        16u
+#define SOFT_KILLS  8u          /* so many traces go because a new one can write there itself */
 #define MIXED       32u
 #define STACKS      8u
 #define PAGES       2048u       /* that fast32p has */
@@ -333,6 +334,7 @@ static struct jit32_memory {
     uint32_t mixed[MIXED];      /* heads of loops whose checks failed often; instructions with such a look() */
     unsigned n_mixed;
     uint32_t soft[SOFT];        /* constants that the program patches */
+    uint8_t soft_kills[SOFT];
     unsigned n_soft, soft_direct;       /* bits: a trace writes it without a look at the others */
     uint32_t code_lo, code_hi;  /* that was translated since the last reset */
     /* With paging, for each page of offsets: what traces know of it, the
@@ -475,12 +477,13 @@ static void cover(uint32_t lo, uint32_t hi)
     }
     mark(lo, hi);
 }
-static bool is_soft(uint32_t address)
+static unsigned soft_number(uint32_t address)       /* SOFT: it is not one */
 {
     for (unsigned k = 0; k < J->n_soft; ++k)
-        if (J->soft[k] == address) return true;
-    return false;
+        if (J->soft[k] == address) return k;
+    return SOFT;
 }
+static bool is_soft(uint32_t address) { return soft_number(address) < SOFT; }
 
 bool jit32_written(uint32_t address, uint32_t size)
 {
@@ -494,7 +497,10 @@ bool jit32_written(uint32_t address, uint32_t size)
     address -= physical_of(0);
     if (size == 4u && is_soft(address)) return false;
     if (!code_written(address, address + size)) return false;
-    if (size == 4u && J->n_soft < SOFT) J->soft[J->n_soft++] = address;
+    if (size == 4u && J->n_soft < SOFT) {
+        J->soft_kills[J->n_soft] = 0;
+        J->soft[J->n_soft++] = address;
+    }
     return true;
 }
 
@@ -532,17 +538,27 @@ static void kill(unsigned k)
     jit32_stats.killed++;
 }
 
+/* A trace writes constant k that is patched, by C. Mostly it is older than
+ * that, and a new one does it itself: is it gone? */
+static bool outdated(unsigned k, uint32_t ret)
+{
+    if (k >= SOFT || J->soft_kills[k] >= SOFT_KILLS) return false;
+    const unsigned x = index_at(((ret & ~1u) - (uint32_t)(uintptr_t)arena) >> 2);
+    trace_t *const t = TRACE_AT(x);
+    if (!t->live || ++t->misses < 32u) return false;
+    J->soft_kills[k]++;
+    kill(x);
+    return true;
+}
 /* A write of a trace, of size bytes. If the trace ends here: how many
  * instructions it has left, and one; above that the next EIP. */
 uint64_t __attribute__((used)) jit32_store(uint32_t address, uint32_t value, uint32_t size, uint32_t ret)
 {
-    jit32_write(address, value, size);
-    if (size == 4u && address - jit32_code < jit32_code_size && is_soft(address)) {
-        /* The trace is older than that: a new one writes it itself. */
-        const unsigned k = index_at(((ret & ~1u) - (uint32_t)(uintptr_t)arena) >> 2);
-        trace_t *const t = TRACE_AT(k);
-        if (t->live && ++t->misses >= 32u) { kill(k); jit32_killed = 1; }
-    }
+    const unsigned k = size == 4u && address - jit32_code < jit32_code_size ? soft_number(address) : SOFT;
+    if (k < SOFT) {                                     /* its traces read it where it is */
+        memcpy(fast_memory + address, &value, 4);
+        if (outdated(k, ret)) jit32_killed = 1;
+    } else jit32_write(address, value, size);
     if (!jit32_killed) return 0;
     jit32_killed = 0;
     const site_t *const s = site_at(ret);
@@ -639,11 +655,7 @@ static bool access_page(uint32_t *r, uint32_t ret, uint32_t address, uint32_t *v
     jit32_killed = 0;           /* (no old one: a device must not see this twice) */
     jit32_write(address, *v, size);
     (void)f32p_look(address);
-    if (size == 4u && address - J->code_lo < J->code_hi - J->code_lo && is_soft(address)) {
-        const unsigned k = index_at(((ret & ~1u) - (uint32_t)(uintptr_t)arena) >> 2);
-        trace_t *const t = TRACE_AT(k);
-        if (t->live && ++t->misses >= 32u) { kill(k); jit32_killed = 1; }
-    }
+    if (size == 4u && address - J->code_lo < J->code_hi - J->code_lo && outdated(soft_number(address), ret)) jit32_killed = 1;
     if (!jit32_killed) return false;
     jit32_killed = 0;
     return true;                /* (the interpreter writes the same once more) */
@@ -1672,11 +1684,29 @@ static void put_stubs(void)
         if (!arm_patch_branch(E, back, s->back, C_AL)) T.failed = true;
     }
 }
+/* The constant that this instruction patches has its address in a register
+ * (Doom: MOV EAX, address; MOV [EAX], EBX, and the trace begins between
+ * them): it is that one, or the interpreter does it. */
+static void know_address(const pm32_insn_t *in)
+{
+    const unsigned g = in->ea.base;
+    if (in->op != PM32_MOV || g == PM32_NO_REG || T.is[g].known || in->ea.index != PM32_NO_REG || in->ea.scale ||
+        !is_soft(rec.ea[T.i]) || (in->ea.disp && soft_tail(in, in->ea.disp)))
+        return;
+    const uint32_t v = rec.ea[T.i] - in->ea.disp;
+    flags_lost();
+    arm_mov32(E, A_R12, v);
+    arm_dp_reg(E, DP_SUB, 1, A_PC, R(g), A_R12, SH_LSL, 0);
+    again_if(C_NE);
+    T.is[g].known = true;
+    T.is[g].value = v;
+}
 static void store(const pm32_insn_t *in, int size, int t)
 {
     if (t == A_R0 || t == A_R12) { T.failed = true; return; }
     if (!paged && in_video(rec.ea[T.i]) && store_open_video(in, size, t)) return;
     uint32_t a;
+    if (size == 32) know_address(in);
     if (size == 32 && constant_address(in, &a) && is_soft(a)) {     /* its traces read it where it is */
         for (unsigned k = 0; k < J->n_soft; ++k) if (J->soft[k] == a) J->soft_direct |= 1u << k;
         const int32_t off = paged ? point_plain(code_host + a, false) : point(ABSOLUTE, (int32_t)a, false);
@@ -3091,6 +3121,7 @@ static void translate(unsigned before, const int32_t *down, const int32_t *up)
                 const unsigned last = --J->n_soft;
                 J->soft_direct |= (J->soft_direct >> last & 1u) << k;
                 J->soft_direct &= ~(1u << last);
+                J->soft_kills[k] = J->soft_kills[last];
                 J->soft[k--] = J->soft[last];
             }
     }

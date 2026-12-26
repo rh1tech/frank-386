@@ -173,8 +173,9 @@ static void jump_field(unsigned size)
 }
 static void target(void) { jump_field(5); }     /* the address of a later instruction */
 /* Constants at the end of instructions, and stores into them */
-static unsigned soft_at[64], n_soft, soft_writes[16], n_soft_writes;
+static unsigned soft_at[64], n_soft, soft_writes[16], soft_less[16], n_soft_writes;     /* less: the displacement of the store */
 static unsigned same[8], same_next[8], n_same;      /* its own bytes read and written */
+static uint32_t code_ip;        /* the offset of code[0] */
 static bool soft_place[64], soft_write_place[16];       /* it is an address; the value written is one */
 static bool soft[sizeof(code)];
 static void soft32(uint32_t v, bool address)
@@ -396,7 +397,24 @@ static void instruction(void)
             default: put(0x68); target(); put(0xC3); return;
         }
     }
+    if (RUNS > 1 && !below(16) && n_soft_writes + 2u <= 16) {   /* by a register, and a trace begins between that and the store */
+        const unsigned to = ANY(0, 1, 2, 3, 6, 7), via = to < 4u ? (to + 1u + below(3)) & 3u : below(4), d = below(2) ? 0 : 1u + below(100);
+        for (unsigned k = 1u + below(2); k; --k) {          /* another one, by the flags */
+            put((uint8_t)(0xB8 | to));
+            soft_write_place[n_soft_writes] = false;
+            soft_less[n_soft_writes] = d;
+            soft_writes[n_soft_writes++] = code_len;
+            put32(0);
+            if (k > 1u) { put((uint8_t)(0x70 | below(16))); put(5); }
+        }
+        put((uint8_t)(0xB8 | via)); put32(code_ip + code_len + 6u);
+        put(0xFF); put((uint8_t)(0xE0 | via));
+        put(0x89); put((uint8_t)((d ? 0x40 : 0) | below(8) << 3 | to));
+        if (d) put((uint8_t)d);
+        return;
+    }
     if (RUNS > 1 && !below(12) && n_soft_writes < 16) {
+        soft_less[n_soft_writes] = 0;
         const bool address = soft_write_place[n_soft_writes] = rnd() & 1;
         if (address) { put(0xC7); put(0x05); soft_writes[n_soft_writes++] = code_len; put32(0); put32(place()); }
         else { put(0x89); put((uint8_t)(0x05 | below(8) << 3)); soft_writes[n_soft_writes++] = code_len; put32(0); }
@@ -765,6 +783,7 @@ static int program(uint32_t seed)
     for (int k = 0; k < 8; ++k)                     /* next to the code */
         if (!below(24)) t.gpr[k] = below(2) ? t.ip - 4u - below(0x80u) : t.ip + 0x80u + below(0x200u);
 
+    code_ip = t.ip;
     code_len = n_jumps = n_insns = n_soft = n_soft_writes = n_same = 0;
     memset(soft, 0, sizeof(soft));
     const unsigned count = 1 + below(24);
@@ -794,7 +813,7 @@ static int program(uint32_t seed)
     for (unsigned k = 0; k < n_soft_writes; ++k) {
         const unsigned s = n_soft ? below(n_soft) : 0;
         const bool fits = n_soft && (soft_write_place[k] || !soft_place[s]);
-        const uint32_t at = fits ? soft_at[s] : code_len + 4u + 4u * k, to = t.ip + at;
+        const uint32_t at = fits ? soft_at[s] : code_len + 4u + 4u * k, to = t.ip + at - soft_less[k];
         memcpy(code + soft_writes[k], &to, 4);
         if (fits) memset(soft + at, 1, 4);
     }
