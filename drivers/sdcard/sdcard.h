@@ -8,6 +8,7 @@
 #ifndef _SDCARD_H_
 #define _SDCARD_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -41,6 +42,11 @@ extern "C" {
 #ifndef SDCARD_PIN_SPI0_MISO
 #define SDCARD_PIN_SPI0_MISO   16
 #endif
+
+/* A read of the card stays open for the sectors that follow (disk_read_impl()).
+ * Call this now and then: it ends the read after a pause. */
+extern volatile bool sdcard_reading;
+void sdcard_idle(void);
 
 /* Enable or resize the FatFs write-through cache in SRAM that is no longer
  * used by core0 stack/config scratch. The caller owns the region and must

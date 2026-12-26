@@ -187,6 +187,9 @@ static void say_stats(const struct jit_shell *shell)
         say(shell, " %02X %lu/%lu", vector, (unsigned long)ms, (unsigned long)counted(88u + k));
     }
     say(shell, "\n");
+    if (counted(102))
+        say(shell, "SD card: %lu sectors read by %lu commands in %lu.%lu s\n", (unsigned long)counted(102), (unsigned long)counted(103),
+            S1(counted(104)));
     if (counted(99))                       /* clocks that somebody waited, and accesses */
         say(shell, "fast32: PSRAM+flash %lu.%lu s, SRAM %lu.%lu+%lu.%lu s; %lu M, %lu+%lu M\n", S1(counted(96)), S1(counted(97)),
             S1(counted(98)), (unsigned long)counted(99), (unsigned long)counted(100), (unsigned long)counted(101));

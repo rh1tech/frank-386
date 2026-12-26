@@ -457,6 +457,7 @@ typedef struct {
     uint32_t service_us, services, poll_us;     /* pc_service_impl(); of it the platform's poll */
     uint32_t room_us, rooms;            /* display memory was lent to the traces (vga_lend()) */
     uint64_t cached, hits;              /* accesses to PSRAM and flash, of both cores; found in the XIP cache */
+    uint32_t card_sectors, card_commands, card_us;      /* read from the SD card (sdcard.c), past its caches */
 } fast16_stats_t;
 extern fast16_stats_t fast16_stats;
 void fast16_stats_reset(bool all);        /* all: also the last program */
@@ -469,8 +470,8 @@ uint32_t fast16_bus_number(unsigned idx, uint64_t all_us);
 /* A number for JITMODE (fast16_stats_live()), and for the tops which opcode or INT: of the
  * last DOS program that ran for FAST16_STATS_LONG us or more, if any. */
 #define FAST16_STATS_LONG 3000000u
-#define FAST16_STATS_COUNT 102u
-#define FAST16_STATS_MEMORY 1536u       /* in PSRAM, with the traces' (NULL before that is there) */
+#define FAST16_STATS_COUNT 105u
+#define FAST16_STATS_MEMORY 1600u       /* in PSRAM, with the traces' (NULL before that is there) */
 void *fast16_stats_memory(void);
 bool fast16_stats_number(unsigned idx, uint32_t *value, unsigned *code);
 void fast16_stats_exec_start(void);

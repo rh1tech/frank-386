@@ -22,6 +22,7 @@
 #include "bios/bios.h"
 #include "bulk_bounce.h"
 #include "psram_init.h"
+#include "../drivers/sdcard/sdcard.h"
 #include "config_save.h"
 #include "csm_psg.h"
 #include "font8x14.h"
@@ -1346,6 +1347,8 @@ static void __not_in_flash_func(pc_service_impl)(PC *pc, bool full, bool poll)
     }
     if (netdrv_active)
         netdrv_service();
+    if (sdcard_reading)
+        sdcard_idle();
     if (full)
         kbd_step(pc->i8042);
     pc_dev_enter();

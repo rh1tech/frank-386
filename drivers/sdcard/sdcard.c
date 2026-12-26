@@ -17,6 +17,12 @@
 #include "profile_subsys.h"
 #include "diskcache.h"
 #include "mem.h"
+#if FAST16_STATS
+#include "fdos/xlat/xlat.h"
+#define CARD_COMMAND() ((void)fast16_stats.card_commands++)
+#else
+#define CARD_COMMAND() ((void)0)
+#endif
 
 
 /*--------------------------------------------------------------------------
@@ -62,6 +68,10 @@ DSTATUS Stat = STA_NOINIT;	/* Physical drive status */
 
 static
 BYTE CardType;			/* Card type flags */
+
+volatile bool sdcard_reading;	/* CMD18 goes on, CS# is low: next_sector comes next */
+static LBA_t next_sector = (LBA_t)-1;	/* behind the last one read */
+static uint32_t last_read;	/* [ms] */
 
 /*
  * Small direct-mapped FatFs disk-I/O cache backed by direct-addressable arenas.
@@ -858,6 +868,8 @@ DSTATUS disk_initialize (
 
 	if (drv) return STA_NOINIT;			/* Supports only drive 0 */
 	ff_stack_cache_invalidate_all();		/* Media/re-init invalidates cached sectors */
+	sdcard_reading = false;
+	next_sector = (LBA_t)-1;
 	init_spi();							/* Initialize SPI */
     sleep_ms(10);
 
@@ -866,6 +878,15 @@ DSTATUS disk_initialize (
 	FCLK_SLOW();
 	CS_LOW();
 	for (n = 10; n; n--) xchg_spi(0xFF);	/* Send 80 dummy clocks */
+	/* If the device was reset and the card was not, that can still be sending
+	 * the sectors of a read, and any answer could be a byte of them. There is
+	 * a token in so many bytes, whatever the data. */
+	for (UINT k = 0; k < 600; k++) {
+		if (xchg_spi(0xFF) == 0xFF) continue;
+		send_cmd(CMD12, 0);
+		for (UINT m = 0; m < 1024; m++) xchg_spi(0xFF);
+		break;
+	}
 
 	ty = 0;
 	if (send_cmd(CMD0, 0) == 1) {			/* Put the card SPI/Idle state */
@@ -924,6 +945,40 @@ DSTATUS disk_status (
 /* Read sector(s)                                                        */
 /*-----------------------------------------------------------------------*/
 
+/* A read of several sectors, or of the one behind the last read, is not
+ * stopped at its end: the card waits with the next sector, and the next read
+ * mostly asks for that. DOS, FatFs and INT 13h ask for a file in many small
+ * pieces, and each command costs a card more time than a sector takes on the
+ * bus. Every other command stops the read first (stop_read()), and
+ * sdcard_idle() after a pause. */
+#define READING_MS 50u
+
+static
+void stop_read (void)
+{
+	if (!sdcard_reading) return;
+	sdcard_reading = false;
+	send_cmd(CMD12, 0);				/* STOP_TRANSMISSION */
+	deselect();
+}
+
+void sdcard_idle (void)
+{
+	if (sdcard_reading && _millis() - last_read >= READING_MS) stop_read();
+}
+
+/* Sectors of the read that goes on: how many came */
+static
+UINT rcvr_sectors (
+	BYTE *buff,
+	UINT count
+)
+{
+	UINT n = 0;
+	while (n < count && rcvr_datablock(buff + n * 512u, 512)) n++;
+	return n;
+}
+
 static DRESULT disk_read_impl (
 	BYTE drv,		/* Physical drive number (0) */
 	BYTE *buff,		/* Pointer to the data buffer to store read data */
@@ -934,28 +989,43 @@ static DRESULT disk_read_impl (
 	if (drv || !count) return RES_PARERR;		/* Check parameter */
 	if (Stat & STA_NOINIT) return RES_NOTRDY;	/* Check if drive is ready */
 
-	if (!(CardType & CT_BLOCK)) sector *= 512;	/* LBA ot BA conversion (byte addressing cards) */
+	const bool follows = sector == next_sector;
+	const DWORD unit = CardType & CT_BLOCK ? 1 : 512;	/* LBA ot BA conversion (byte addressing cards) */
+	UINT n;
 
-	if (count == 1) {	/* Single sector read */
-		int tries = 5;
-		while (tries--) {	/* retry on CRC/token failure */
-			if ((send_cmd(CMD17, sector) == 0)	/* READ_SINGLE_BLOCK */
-				&& rcvr_datablock(buff, 512)) {
-				count = 0;
-				break;
+	next_sector = sector + count;
+	last_read = _millis();
+	if (sdcard_reading && follows) {
+		n = rcvr_sectors(buff, count);
+		if (n == count) return RES_OK;
+		buff += n * 512u; sector += n; count -= n;
+		stop_read();
+	} else {
+		stop_read();
+		if (follows || count > 1) {
+			CARD_COMMAND();
+			if (send_cmd(CMD18, sector * unit) == 0) {	/* READ_MULTIPLE_BLOCK */
+				sdcard_reading = true;
+				n = rcvr_sectors(buff, count);
+				if (n == count) return RES_OK;
+				buff += n * 512u; sector += n; count -= n;
+				stop_read();
 			}
 		}
 	}
-	else {				/* Multiple sector read */
-		if (send_cmd(CMD18, sector) == 0) {	/* READ_MULTIPLE_BLOCK */
-			do {
-				if (!rcvr_datablock(buff, 512)) break;
-				buff += 512;
-			} while (--count);
-			send_cmd(CMD12, 0);				/* STOP_TRANSMISSION */
-		}
+
+	/* One, or what is left after an error: each with a command of its own */
+	for (; count; count--, sector++, buff += 512) {
+		int tries = 5;	/* retry on CRC/token failure */
+		do {
+			CARD_COMMAND();
+			if (send_cmd(CMD17, sector * unit) == 0	/* READ_SINGLE_BLOCK */
+				&& rcvr_datablock(buff, 512)) break;
+		} while (--tries);
+		if (!tries) break;
 	}
 	deselect();
+	if (count) next_sector = (LBA_t)-1;
 
 	return count ? RES_ERROR : RES_OK;	/* Return result */
 }
@@ -1024,6 +1094,7 @@ static DRESULT disk_write_impl (
 	if (drv || !count) return RES_PARERR;		/* Check parameter */
 	if (Stat & STA_NOINIT) return RES_NOTRDY;	/* Check drive status */
 	if (Stat & STA_PROTECT) return RES_WRPRT;	/* Check write protect */
+	stop_read();
 
 	if (!(CardType & CT_BLOCK)) sector *= 512;	/* LBA ==> BA conversion (byte addressing cards) */
 
@@ -1070,6 +1141,7 @@ DRESULT disk_ioctl (
 	if (drv) return RES_PARERR;					/* Check parameter */
 	if (Stat & STA_NOINIT) return RES_NOTRDY;	/* Check if drive is ready */
 
+	stop_read();
 	res = RES_ERROR;
 
 	switch (cmd) {
@@ -1158,7 +1230,14 @@ DRESULT disk_read (BYTE drv, BYTE *buff, LBA_t sector, UINT count)
 	}
 
 	PROF_T(t_disk);
+#if FAST16_STATS
+	const uint32_t t0 = time_us_32();
+#endif
 	DRESULT r = disk_read_impl(drv, buff, sector, count);
+#if FAST16_STATS
+	fast16_stats.card_us += time_us_32() - t0;
+	fast16_stats.card_sectors += count;
+#endif
 #if SUBSYS_PROFILE
 	PROF_ADD(t_disk, disk);
 	g_prof.disk_ops++;
