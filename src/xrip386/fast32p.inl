@@ -113,7 +113,8 @@ static void f32p_accessed(uint32_t linear)      /* by code; the page is there */
  * not cross their end goes there directly, by C. A word: the number in
  * physical memory << 16 | that of the page << 2 | 2: to write, too | 1. */
 #define F32P_EDGES 16u
-#define f32p_edges (fast32p_tables - 46)        /* (.Ledge reads them, too) */
+extern uint32_t fast32p_edges[F32P_EDGES];      /* X_EDGES in fast32_m33.S (.Ledge reads them, too) */
+#define f32p_edges fast32p_edges
 static inline uint32_t *f32p_edge_at(uint32_t k) { return &f32p_edges[(k ^ k >> 4) & (F32P_EDGES - 1u)]; }
 static inline __attribute__((always_inline)) uint8_t *f32p_edge(uint32_t offset, uint32_t size, bool store)
 {

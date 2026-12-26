@@ -615,6 +615,10 @@ was reported in the captured benchmark round.
   RX implementation. Defer EXT6 loading at 60 MBd and physical-layer
   slew/phase tuning to the final coprocessor PCB; FAST slew trial r15
   lost the link and was reverted in r16.
+- [ ] `tools/fast16_test/run.sh --jit32 700 3` finds one difference: program
+  40000275 after 40000274 (`fast16_test-jit32 2 40000274`). With the x87 set to
+  24 bits (control word 007Fh) a result of fast32 with traces differs from
+  XRIP's in its last bit: 436B9CF7h, not 436B9CF8h.
 
 ## TODO: review findings (EXT HOST/SLAVE)
 
@@ -843,9 +847,9 @@ was reported in the captured benchmark round.
   way through the modem. A page is laid out for 80 columns while it arrives.
   It is in the memory for XMS, up to 1 MB of it, which is free again when
   `WEB` ends.
-- [ ] To verify on hardware: `WEB` with HTTP and HTTPS, Russian pages, a form
-  (the search on the first page), saving a file, ESC while a page loads, and
-  mTCP after `WEB`.
+- [x] Verified on hardware: `WEB` with a Russian page.
+- [ ] To verify on hardware: a form in `WEB` (the search on the first page),
+  saving a file, ESC while a page loads, and mTCP after `WEB`.
 - [ ] `WEB` has no cookies, so it stays logged out everywhere, and it takes no
   host names with other letters than Latin ones.
 

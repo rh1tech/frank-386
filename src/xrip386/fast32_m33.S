@@ -4056,6 +4056,10 @@ fast32p_sync:
     .section HOT_DATA, "aw", %progbits
     .balign 8
 #ifdef F32_PAGED
+    .global fast32p_edges
+    .type fast32p_edges, %object
+    .size fast32p_edges, 64
+fast32p_edges:
     .space  64                  /* X_EDGES */
 #endif
     .space  44                  /* the state, from X_MEMORY on */
@@ -4212,4 +4216,7 @@ fast32_table_66:
          T S, S, S, S, S, w_in, S, w_out
 /* F0 */ T S, S, w_rep, w_rep, S, S, S, S
          T S, S, S, S, S, S, S, w_ff
+/* Not in the firmware: its linker then asks for it in every library, too. */
+#ifdef __linux__
     .section .note.GNU-stack, "", %progbits
+#endif
