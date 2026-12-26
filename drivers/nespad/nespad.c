@@ -147,29 +147,37 @@ void nespad_read_finish(void)
     nespad_state2 = (raw >> 1) & 0x00555555u;
 }
 
-static bool reading;            /* nespad_poll() started one */
+/* The SM waits at its "irq wait 0", the flag is set, and the word of the last
+ * read is in the FIFO. The word is not enough to start the next read: the SM
+ * pushes it 11 us before it comes back to the wait. A flag cleared in between
+ * is set afterwards, and the SM would wait for a clear that never comes. */
+static inline bool nespad_idle(void)
+{
+    return pio_interrupt_get(pio, 0);
+}
 
-/* For a caller that comes back all the time: what the read that the last call
- * started has found, and the next one. A read takes some 200 us of the PIO. */
+/* For a caller that comes back all the time, every 4 ms between the guest's
+ * bursts or every few us from a native program: what the read that an earlier
+ * call started has found, and the next one. A read takes some 200 us of the
+ * PIO. */
 void nespad_poll(void)
 {
-    if (!pad_initialized || sm < 0)
+    if (!pad_initialized || sm < 0 || !nespad_idle())
         return;
-    if (reading) {
-        if (pio_sm_is_rx_fifo_empty(pio, sm))
-            return;
+    if (!pio_sm_is_rx_fifo_empty(pio, sm))
         nespad_read_finish();
-    }
-    reading = true;
     nespad_read_start();
 }
 
 /* Convenience: trigger + block. */
 void nespad_read(void)
 {
-    if (reading)
-        nespad_read_finish();   /* the FIFO is empty then */
-    reading = false;
+    if (!pad_initialized || sm < 0)
+        return;
+    for (int i = 0; i < 5000 && !nespad_idle(); i++)
+        tight_loop_contents();
+    if (!pio_sm_is_rx_fifo_empty(pio, sm))
+        nespad_read_finish();   /* of a read that nespad_poll() started */
     nespad_read_start();
     nespad_read_finish();
 }
