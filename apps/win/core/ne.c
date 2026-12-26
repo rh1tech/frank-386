@@ -30,17 +30,72 @@ static uint32_t rd32(const uint8_t *p)
 
 void (*win_ne_reading)(void);
 
-static int read_at(FILE *f, uint64_t size, uint64_t offset, void *dst, size_t n)
+/* An NE file, and the two places of it read last. Its tables are read in
+ * items of 1 to 64 bytes, a fixup here, the name it imports there. Each one
+ * of DOS was a seek, a read and a look at the mouse: 13 700 times, about 10 s,
+ * to start a program of 97 KB. */
+#define NE_WINDOW 2048u
+typedef struct {
+    FILE *f;
+    uint8_t *data;                      /* the windows; NULL, no memory: read as asked for */
+    uint64_t at[2];
+    size_t have[2];
+    unsigned last;                      /* the one used last */
+} ne_file;
+
+static ne_file *ne_open(ne_file *in, const char *path)
+{
+    memset(in, 0, sizeof(*in));
+    in->f = path ? fopen(path, "rb") : NULL;
+    if (!in->f)
+        return NULL;
+    in->data = (uint8_t *)malloc(2u * NE_WINDOW);
+    return in;
+}
+
+static void ne_close(ne_file *in)
+{
+    free(in->data);
+    fclose(in->f);
+}
+
+/* the file's length, -1 if it cannot be had */
+static long ne_length(ne_file *in)
+{
+    return fseek(in->f, 0, SEEK_END) ? -1L : ftell(in->f);
+}
+
+static size_t ne_read(ne_file *in, uint64_t offset, void *dst, size_t n)
 {
     if (win_ne_reading)
         win_ne_reading();
-    if (offset > size || n > size - offset || offset > LONG_MAX ||
-        fseek(f, (long)offset, SEEK_SET))
-        return 0;
-    return fread(dst, 1, n, f) == n;
+    return fseek(in->f, (long)offset, SEEK_SET) ? 0 : fread(dst, 1, n, in->f);
 }
 
-static int pascal(FILE *f, uint64_t size, uint64_t offset, char out[256])
+static int ne_has(const ne_file *in, unsigned k, uint64_t offset, size_t n)
+{
+    return offset >= in->at[k] && offset + n <= in->at[k] + in->have[k];
+}
+
+static int read_at(ne_file *in, uint64_t size, uint64_t offset, void *dst, size_t n)
+{
+    if (offset > size || n > size - offset || offset > LONG_MAX)
+        return 0;
+    if (!in->data || n > NE_WINDOW / 2u)
+        return ne_read(in, offset, dst, n) == n;
+    unsigned k = in->last;
+    if (!ne_has(in, k, offset, n) && !ne_has(in, k ^= 1u, offset, n)) {
+        in->at[k] = offset & ~(uint64_t)511u;       /* whole sectors */
+        in->have[k] = ne_read(in, in->at[k], in->data + k * NE_WINDOW, NE_WINDOW);
+        if (!ne_has(in, k, offset, n))
+            return 0;
+    }
+    in->last = k;
+    memcpy(dst, in->data + k * NE_WINDOW + (size_t)(offset - in->at[k]), n);
+    return 1;
+}
+
+static int pascal(ne_file *f, uint64_t size, uint64_t offset, char out[256])
 {
     uint8_t len;
     if (!read_at(f, size, offset, &len, 1) ||
@@ -50,7 +105,7 @@ static int pascal(FILE *f, uint64_t size, uint64_t offset, char out[256])
     return 1;
 }
 
-static int import_name(FILE *f, uint64_t size, uint64_t names,
+static int import_name(ne_file *f, uint64_t size, uint64_t names,
                        uint64_t at, char out[256])
 {
     return pascal(f, size, names + at, out);
@@ -64,7 +119,7 @@ int win_ne_scan(const char *path, win_ne_info *info,
     memset(info, 0, sizeof(*info));
     if (!path)
         return WIN_NE_NO_FILE;
-    FILE *f = fopen(path, "rb");
+    ne_file in, *f = ne_open(&in, path);
     if (!f)
         return WIN_NE_NO_FILE;
 
@@ -72,7 +127,7 @@ int win_ne_scan(const char *path, win_ne_info *info,
     uint64_t size;
     long end;
     uint8_t mz[64], hdr[NE_HDR_SIZE];
-    if (fseek(f, 0, SEEK_END) || (end = ftell(f)) < 0) {
+    if ((end = ne_length(f)) < 0) {
         rc = WIN_NE_IO_ERROR;
         goto done;
     }
@@ -189,7 +244,7 @@ int win_ne_scan(const char *path, win_ne_info *info,
     *info = found;
     rc = WIN_NE_OK;
 done:
-    fclose(f);
+    ne_close(f);
     return rc;
 }
 
@@ -267,7 +322,7 @@ static void ne_write_target(uint8_t *p, unsigned type, uint16_t sel,
  * An internal fixup with segment number 0xff references an entry ordinal.
  * Each movable bundle item has flags, an INT 3f stub word, segment and offset.
  * We do not implement NE constant (0xfe) entries here. */
-static int ne_entry_target(FILE *f, uint64_t size, uint64_t base,
+static int ne_entry_target(ne_file *f, uint64_t size, uint64_t base,
                            const uint8_t hdr[NE_HDR_SIZE], uint16_t ordinal,
                            const win_ne_image *img,
                            uint16_t *sel, uint16_t *off)
@@ -355,7 +410,7 @@ static int ne_os_fixup(win_ne_segment_image *seg, const uint8_t rec[NE_FIXUP_SIZ
 /* Resolve one fixup, then apply its target through all chain links. Read the
  * next link BEFORE overwriting its source. Chained records have a 16-bit
  * next-link even when their relocation source type is a single byte. */
-static int ne_apply_record(FILE *f, uint64_t file_size, uint64_t base,
+static int ne_apply_record(ne_file *f, uint64_t file_size, uint64_t base,
                            const uint8_t hdr[NE_HDR_SIZE], uint64_t modtab,
                            uint64_t nametab, uint16_t nmod,
                            win_ne_image *img, unsigned segno,
@@ -465,7 +520,7 @@ static int ne_apply_record(FILE *f, uint64_t file_size, uint64_t base,
 
 /* The NE header's tables (from base): the segment table, the module
  * references, the imported names; the alignment shift */
-static int ne_tables(FILE *f, uint64_t size, uint64_t base, const uint8_t h[NE_HDR_SIZE],
+static int ne_tables(ne_file *f, uint64_t size, uint64_t base, const uint8_t h[NE_HDR_SIZE],
                      uint64_t *segtab, uint64_t *modtab, uint64_t *nametab, uint16_t *shift)
 {
     uint16_t nseg = rd16(h + 0x1c), nmod = rd16(h + 0x1e);
@@ -483,7 +538,7 @@ static int ne_tables(FILE *f, uint64_t size, uint64_t base, const uint8_t h[NE_H
 
 /* Segment i's fixups applied to its data in image (its loader's and one
  * without any: nothing) */
-static int ne_relocate(FILE *f, uint64_t size, uint64_t base, const uint8_t h[NE_HDR_SIZE],
+static int ne_relocate(ne_file *f, uint64_t size, uint64_t base, const uint8_t h[NE_HDR_SIZE],
                        unsigned i, win_ne_image *image, win_ne_resolve_cb resolve, void *opaque)
 {
     uint64_t segtab, modtab, nametab;
@@ -521,7 +576,7 @@ static int ne_relocate(FILE *f, uint64_t size, uint64_t base, const uint8_t h[NE
 }
 
 /* The file's NE header (base its offset): 1 */
-static int ne_header(FILE *f, uint64_t size, uint64_t *base, uint8_t h[NE_HDR_SIZE])
+static int ne_header(ne_file *f, uint64_t size, uint64_t *base, uint8_t h[NE_HDR_SIZE])
 {
     uint8_t mz[64];
     if (!read_at(f, size, 0, mz, sizeof(mz)) || rd16(mz) != 0x5a4d)
@@ -537,7 +592,7 @@ int win_ne_load_segment(const char *path, const win_ne_info *info, unsigned segn
     if (!info || !segs || !data || !segno || segno > info->segment_count ||
         bytes != segs[segno].size)
         return WIN_NE_BAD_IMAGE;
-    FILE *f = fopen(path, "rb");
+    ne_file in, *f = ne_open(&in, path);
     if (!f)
         return WIN_NE_NO_FILE;
     int rc = WIN_NE_BAD_IMAGE;
@@ -548,7 +603,7 @@ int win_ne_load_segment(const char *path, const win_ne_info *info, unsigned segn
     uint16_t shift;
     win_ne_image image;
     image.segments = NULL;
-    if (fseek(f, 0, SEEK_END) || (file_end = ftell(f)) < 0) {
+    if ((file_end = ne_length(f)) < 0) {
         rc = WIN_NE_IO_ERROR;
         goto out;
     }
@@ -582,7 +637,7 @@ int win_ne_load_segment(const char *path, const win_ne_info *info, unsigned segn
     rc = ne_relocate(f, size, base, h, segno, &image, resolve, opaque);
 out:
     free(image.segments);
-    fclose(f);
+    ne_close(f);
     return rc;
 }
 
@@ -597,13 +652,13 @@ int win_ne_load_image(const char *path, win_ne_image *image,
     int rc = win_ne_scan(path, &info, NULL, NULL);
     if (rc)
         return rc;
-    FILE *f = fopen(path, "rb");
+    ne_file in, *f = ne_open(&in, path);
     if (!f)
         return WIN_NE_NO_FILE;
     rc = WIN_NE_BAD_IMAGE;
     long file_end;
     uint8_t mz[64], h[NE_HDR_SIZE];
-    if (fseek(f, 0, SEEK_END) || (file_end = ftell(f)) < 0) {
+    if ((file_end = ne_length(f)) < 0) {
         rc = WIN_NE_IO_ERROR;
         goto out;
     }
@@ -693,7 +748,7 @@ int win_ne_load_image(const char *path, win_ne_image *image,
     }
     rc = WIN_NE_OK;
 out:
-    fclose(f);
+    ne_close(f);
     if (rc)
         win_ne_free_image(image);
     return rc;
@@ -788,7 +843,7 @@ static uint16_t res_type_alias(const char *path, const char *type_name)
 
 /* A resource's id in the table: high bit, the number; else the offset of
  * its length-prefixed name from the table's start. */
-static int res_id_match(FILE *f, uint64_t size, uint64_t table, uint16_t v,
+static int res_id_match(ne_file *f, uint64_t size, uint64_t table, uint16_t v,
                         uint16_t id, const char *name, uint16_t alias)
 {
     if (v & 0x8000u)
@@ -827,13 +882,13 @@ static int find_resource(const char *path, uint16_t type, const char *type_name,
     }
     uint16_t alias = !type_name && name && nth < 0 ? res_name_alias(path, type, name) : 0;
     uint16_t type_alias = type_name ? res_type_alias(path, type_name) : 0;
-    FILE *f = path ? fopen(path, "rb") : NULL;
+    ne_file in, *f = ne_open(&in, path);
     if (!f)
         return WIN_NE_NO_FILE;
     int rc = WIN_NE_BAD_IMAGE;
     long end;
     uint8_t mz[64], h[NE_HDR_SIZE], w[2];
-    if (fseek(f, 0, SEEK_END) || (end = ftell(f)) < 0)
+    if ((end = ne_length(f)) < 0)
         goto out;
     uint64_t size = (uint64_t)end;
     if (!read_at(f, size, 0, mz, sizeof(mz)) || rd16(mz) != 0x5a4d)
@@ -893,7 +948,7 @@ static int find_resource(const char *path, uint16_t type, const char *type_name,
         }
     }
 out:
-    fclose(f);
+    ne_close(f);
     return rc;
 }
 
@@ -939,13 +994,13 @@ int win_ne_description(const char *path, char *buf, uint32_t cap)
     if (!buf || !cap)
         return 0;
     buf[0] = 0;
-    FILE *f = path ? fopen(path, "rb") : NULL;
+    ne_file in, *f = ne_open(&in, path);
     if (!f)
         return 0;
     long end;
     uint8_t mz[64], h[NE_HDR_SIZE], len = 0;
     int ok = 0;
-    if (!fseek(f, 0, SEEK_END) && (end = ftell(f)) >= 0) {
+    if ((end = ne_length(f)) >= 0) {
         uint64_t size = (uint64_t)end;
         uint64_t base;
         if (read_at(f, size, 0, mz, sizeof(mz)) && rd16(mz) == 0x5a4d &&
@@ -956,26 +1011,26 @@ int win_ne_description(const char *path, char *buf, uint32_t cap)
             buf[ok ? n : 0] = 0;
         }
     }
-    fclose(f);
+    ne_close(f);
     return ok;
 }
 
 /* the file and its NE header; NULL if it is none */
-static FILE *open_header(const char *path, uint64_t *size, uint64_t *base,
-                         uint8_t h[NE_HDR_SIZE])
+static ne_file *open_header(ne_file *in, const char *path, uint64_t *size, uint64_t *base,
+                            uint8_t h[NE_HDR_SIZE])
 {
-    FILE *f = path ? fopen(path, "rb") : NULL;
+    ne_file *f = ne_open(in, path);
     long end;
     uint8_t mz[64];
     if (!f)
         return NULL;
-    if (!fseek(f, 0, SEEK_END) && (end = ftell(f)) >= 0) {
+    if ((end = ne_length(f)) >= 0) {
         *size = (uint64_t)end;
         if (read_at(f, *size, 0, mz, sizeof(mz)) && rd16(mz) == 0x5a4d &&
             read_at(f, *size, *base = rd32(mz + 0x3c), h, NE_HDR_SIZE) && rd16(h) == 0x454e)
             return f;
     }
-    fclose(f);
+    ne_close(f);
     return NULL;
 }
 
@@ -984,7 +1039,7 @@ int win_ne_entry(const char *path, uint16_t ordinal, uint8_t *flags, uint16_t *s
 {
     uint64_t size, base;
     uint8_t h[NE_HDR_SIZE];
-    FILE *f = open_header(path, &size, &base, h);
+    ne_file in, *f = open_header(&in, path, &size, &base, h);
     if (!f)
         return WIN_NE_NO_FILE;
     int rc = WIN_NE_CANCELLED;          /* past the last */
@@ -1012,7 +1067,7 @@ int win_ne_entry(const char *path, uint16_t ordinal, uint8_t *flags, uint16_t *s
         current += count;
         at += (uint64_t)count * width;
     }
-    fclose(f);
+    ne_close(f);
     return rc;
 }
 
@@ -1021,7 +1076,7 @@ int win_ne_entries(const char *path, unsigned segment,
 {
     uint64_t size, base;
     uint8_t h[NE_HDR_SIZE];
-    FILE *f = open_header(path, &size, &base, h);
+    ne_file in, *f = open_header(&in, path, &size, &base, h);
     if (!f)
         return WIN_NE_NO_FILE;
     uint64_t at = base + rd16(h + 4), end = at + rd16(h + 6);
@@ -1039,13 +1094,13 @@ int win_ne_entries(const char *path, unsigned segment,
         }
         at += (uint64_t)count * width;
     }
-    fclose(f);
+    ne_close(f);
     return WIN_NE_OK;
 }
 
 /* a names table (length-prefixed names, each with its ordinal; a zero
  * length ends it; the first is the module's): the ordinal of name */
-static uint16_t names_ordinal(FILE *f, uint64_t size, uint64_t at, const char *name)
+static uint16_t names_ordinal(ne_file *f, uint64_t size, uint64_t at, const char *name)
 {
     size_t n = strlen(name);
     int first = 1;
@@ -1076,12 +1131,12 @@ uint16_t win_ne_ordinal(const char *path, const char *name)
 {
     uint64_t size, base;
     uint8_t h[NE_HDR_SIZE];
-    FILE *f = name ? open_header(path, &size, &base, h) : NULL;
+    ne_file in, *f = name ? open_header(&in, path, &size, &base, h) : NULL;
     if (!f)
         return 0;
     uint16_t o = names_ordinal(f, size, base + rd16(h + 0x26), name);
     if (!o && rd16(h + 0x20))
         o = names_ordinal(f, size, rd32(h + 0x2c), name);
-    fclose(f);
+    ne_close(f);
     return o;
 }

@@ -615,6 +615,10 @@ was reported in the captured benchmark round.
   RX implementation. Defer EXT6 loading at 60 MBd and physical-layer
   slew/phase tuning to the final coprocessor PCB; FAST slew trial r15
   lost the link and was reverted in r16.
+- [ ] `tools/fast16_test/run.sh --jit32 700 3` finds one difference: program
+  40000275 after 40000274 (`fast16_test-jit32 2 40000274`). With the x87 set to
+  24 bits (control word 007Fh) a result of fast32 with traces differs from
+  XRIP's in its last bit: 436B9CF7h, not 436B9CF8h.
 
 ## TODO: review findings (EXT HOST/SLAVE)
 
@@ -838,9 +842,16 @@ was reported in the captured benchmark round.
   too: ZiModem leaves PPP, opens the TLS connection itself (`ATCS`) and hands
   the data over in packets with a CRC-8 that are asked for one by one. About
   20 KB/s at 230400 baud. DOS programs have no network in that time.
-- [ ] To verify on hardware: `PING` by name and by address, a lost network;
-  `WGET` from GitHub (redirects), a file of a megabyte or more, ESC in
-  every phase, a packet driver program after a download.
+- [x] Verified on hardware: `PING` and `WGET`.
+- [x] `WEB` is a text browser (`web.c`, gzip in `inflate.c`) on top of `WGET`'s
+  way through the modem. A page is laid out for 80 columns while it arrives.
+  It is in the memory for XMS, up to 1 MB of it, which is free again when
+  `WEB` ends.
+- [x] Verified on hardware: `WEB` with a Russian page.
+- [ ] To verify on hardware: a form in `WEB` (the search on the first page),
+  saving a file, ESC while a page loads, and mTCP after `WEB`.
+- [ ] `WEB` has no cookies, so it stays logged out everywhere, and it takes no
+  host names with other letters than Latin ones.
 
 ## TODO: OSD
 
@@ -862,6 +873,11 @@ was reported in the captured benchmark round.
   (IR32.DLL, SYSTEM.INI's VIDC.xxxx), run on the emulated 386.
 - [ ] Try Intel's IR32.DLL itself: so far only a codec made for the tests
   (`OWVIDC.DRV`) was run. How fast it is on a board.
+- [ ] Try the faster start of a Win16 program and a film with its sound on
+  a board (CCHESS.EXE of the Mind Games pack): SBWAVE by the 8237's count,
+  a DIB's palette converted once, the NE loader's reads by 2 KB.
+- [ ] DIBs of 16, 24 and 32 bits: a colour not seen lately is still looked
+  up among all 256 of the palette.
 - [ ] MSVIDEO.DLL and MSACM.DLL for programs that call them (AVIFile,
   DrawDib, acmStream ...).
 - [ ] Win32: COMCTL32, OLE32 and OLEAUT32, WSOCK32, MPR, WINMM's

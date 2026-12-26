@@ -726,6 +726,14 @@ bool config_save_all(void) {
     char line[80];
 
     /*
+     * After a USB DEVICE session with the raw SD card the file system may be
+     * quite another one: writing with the old geometry and free space would
+     * damage it.
+     */
+    if (!disk_raw_sd_refresh_fs())
+        return false;
+
+    /*
      * The directory may legitimately disappear while the raw SD card is
      * exported over USB MSC, or may not exist yet on a fresh card.
      * Recreate it before trying to persist the configuration.

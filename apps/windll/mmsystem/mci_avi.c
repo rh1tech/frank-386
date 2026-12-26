@@ -167,7 +167,7 @@ typedef struct {
     /* playing */
     uint8_t playing, paused, repeat;
     uint32_t origin, started, end_frame, time_format, mode;
-    uint16_t timer;
+    uint16_t timer, sound_timer;
     HWND notify;
     /* the windows */
     HWND def, app;
@@ -305,8 +305,10 @@ static int read_index(index_state *s, uint32_t idx, uint32_t n, uint32_t movi) {
             base = 0;
     }
     for (uint32_t i = 0; i < count; i++) {
-        if (!read_at(idx + i * 16u, e, 16)) return 0;
-        uint32_t id = get32(e), flags = get32(e + 4), off = get32(e + 8), size = get32(e + 12);
+        const uint32_t in = i * 16u % STAGE, left = (count - i) * 16u;
+        if (!in && !read_at(idx + i * 16u, stage, left < STAGE ? left : STAGE)) return 0;
+        const uint8_t *p = stage + in;
+        uint32_t id = get32(p), flags = get32(p + 4), off = get32(p + 8), size = get32(p + 12);
         if (id == FOURCC('r', 'e', 'c', ' ') || (flags & 1u))   /* AVIIF_LIST */
             continue;
         if (!index_chunk(s, id, base + off + 8u, size, (flags & 0x10u) != 0))
@@ -693,11 +695,16 @@ static uint32_t now_frame(void) {
     uint32_t f = avi.origin + frame_of(GetTickCount() - avi.started);
     return f > avi.end_frame ? avi.end_frame : f;
 }
+static void stop_timers(void) {
+    if (avi.timer) KillTimer(0, avi.timer);
+    if (avi.sound_timer) KillSystemTimer(0, avi.sound_timer);
+    avi.timer = avi.sound_timer = 0;
+}
 static void halt(int report) {
     if (avi.playing) avi.position = now_frame();
     avi.playing = avi.paused = 0;
     avi.mode = MCI_MODE_STOP;
-    if (avi.timer) { KillTimer(0, avi.timer); avi.timer = 0; }
+    stop_timers();
     audio_close();
     if (report) abort_notify(MCI_NOTIFY_ABORTED);
 }
@@ -706,6 +713,11 @@ static void begin(void) {
     avi.started = GetTickCount();
     audio_start(avi.position);
     audio_pump();
+}
+/* the sound goes on while the program has messages before the picture's */
+static void CALLBACK sound_tick(HWND h, UINT m, UINT id, DWORD t) {
+    (void)h; (void)m; (void)id; (void)t;
+    if (avi.playing && owned()) audio_pump();
 }
 static void CALLBACK tick(HWND h, UINT m, UINT id, DWORD t) {
     (void)h; (void)m; (void)id; (void)t;
@@ -756,6 +768,7 @@ static uint32_t play(uint32_t flags, uint32_t from, uint32_t to, HWND cb, int re
     avi.mode = MCI_MODE_PLAY;
     avi.timer = SetTimer(0, 0, 10, tick);
     if (!avi.timer) { halt(0); return MCIERR_DEVICE_NOT_READY; }
+    avi.sound_timer = (uint16_t)SetSystemTimer(0, 0, 10, sound_tick);
     begin();
     draw();
     tick(0, 0, 0, 0);
@@ -767,7 +780,7 @@ static void do_pause(void) {
     if (!avi.playing) return;
     avi.position = now_frame();
     avi.playing = 0;
-    if (avi.timer) { KillTimer(0, avi.timer); avi.timer = 0; }
+    stop_timers();
     audio_close();
     avi.paused = 1;
     avi.mode = MCI_MODE_PAUSE;

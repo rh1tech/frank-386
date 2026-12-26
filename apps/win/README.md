@@ -868,13 +868,16 @@ emulator's Sound Blaster 16. The blocks are queued, the next submitted
 while one plays: waveOut fills each from the program's headers in turn
 (a block may end one and begin the next), MCI's waveaudio from the file.
 SBWAVE puts them one after another into a ring the DMA goes round
-(auto-initialised) and gives the DSP all that is there as one transfer
-that ends by itself (auto-init, then DA/D9), the next as soon as it ends,
-while the SB16 still plays what it has buffered: they play without a gap,
-and the SB16, which reads ahead of what it plays, never reads past the
-samples (a single-cycle transfer a block, as before, dropped what the
-SB16 had buffered of the one before). `host/test_sbwave` runs it on a
-model of the emulator's SB16 and DMA. The host's tests use
+(auto-initialised) for as long as there is something to play: 16 KB of
+conventional memory (the 8 KB of them that do not cross a 64 KB boundary
+where the block does), 0.74 s of a 22-kHz film's sound; the DSP interrupts
+after each 4 KB. The DMA goes on while WINN is busy and nobody asks, so the
+interrupt only says that there is something to look at: how many blocks went
+by the 8237's count says, how many rounds of the ring the clock. What was
+played is silence then, not the same sound again, and blocks that come too
+late go right before the DMA. `host/test_sbwave` runs it on a model of the
+emulator's SB16 and DMA, with a player that is away for up to several rounds.
+The host's tests use
 `HOSTWAVE.DLL` (`host/host_wave.c`): its blocks on stderr, the samples in
 HOSTWAVE.RAW.
 

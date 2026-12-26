@@ -102,6 +102,7 @@ bool ega128_paging_flush(void);
 #include "autotype.h"
 #include "bbprofile.h"
 #include "diskcache.h"
+#include "disk.h"
 #include "gameport.h"
 
 //=============================================================================
@@ -253,6 +254,11 @@ static uint8_t *framebuffer = NULL;
 
 // FatFS state
 static FATFS fatfs;
+
+bool sd_card_remount(void)
+{
+    return f_mount(&fatfs, "", 1) == FR_OK;
+}
 
 // Flag to track if VGA is initialized (for error display)
 static volatile bool vga_initialized = false;

@@ -24,6 +24,7 @@ The authoritative GPIO map is `src/board_config.h`. Board-specific Pico SDK head
 - The native command shell is FCOM (`src/fdos/fcom/`).
 - `WIFI` in the shell connects DOS programs to the network through a USB modem (ESP32 with ZiModem): it starts a packet driver at INT 60h, for mTCP and others. `/T` sets the clock from the Internet; the variable `TZ` is the time zone, `SET TZ=EET-2EEST` for example. `WIFI /?` shows the parameters; the modem has to be set to COM1 in the settings (Win+F11).
 - `PING` and `WGET` in the shell use the same modem without any DOS program: `WGET https://host/path` downloads a file. HTTPS is up to the modem, which does not check the server's certificate. `PING /?` and `WGET /?` show the parameters.
+- `WEB` is a text browser in the shell, also through this modem: `WEB https://host/path`, or `WEB` with words to search for. It shows text, links, tables and forms, in Russian too, and saves files. There are no pictures, scripts and logins. F1 shows the keys.
 - `JITMODE` and `JITMEM` in the shell control the translation of x86 code to ARM code and its memory (`docs/JIT-commands.md`): `JITMEM 0` gives the memory to a game that wants more XMS, `JITMODE` shows what ran the last program.
 - BIOS and DOS services are integrated into the firmware; the project is no longer the old “SeaBIOS + external VGA BIOS” layout described by earlier versions of this README.
 
@@ -187,6 +188,8 @@ Win+F11 - Hardware setup
 Win+F12 - Attached disks / USB-device setup
 Ctrl+Alt+Del - soft reset
 ```
+
+In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager highlights its row. It is the first there is of: the SD card if the **SD-CARD** row says `First`, FDD-0, FDD-1, the hard disk images ATA0-0 to ATA1-1, the SD card if the row says `Last`. CD-ROM drives and their images are never shown. If nothing is left to show, the SD card is switched on as `Last`.
 
 
 ## Source layout
