@@ -54,19 +54,34 @@ typedef struct {
 } bios_hdd_info_t;
 
 void disk_set_raw_sd_hdd(uint8_t mode);
-uint8_t disk_raw_sd_hdd_enabled(void);
 void disk_set_raw_usb_hdd(uint32_t sectors);
 uint8_t disk_raw_usb_hdd_enabled(void);
 uint8_t disk_raw_usb_gpt_projected(void);
 
-/* Whole-SD-card raw sector access for the USB MSC fallback (used when no
-   floppy/ATA image is attached). Only usable while the SD raw HDD option is
-   enabled by disk_set_raw_sd_hdd(). Sizes/LBA are in 512-byte sectors. */
+/* The one drive that USB DEVICE mode shows to the PC, the first there is of:
+ * the raw SD card if it is placed First, the floppies, the ATA HDD images,
+ * the raw SD card if it is placed Last. CD-ROM drives and the images in them
+ * are never exported. Both the USB side and the Disk Manager's highlight ask
+ * here, so they cannot disagree. */
+#define DISK_EXPORT_NONE (-1)
+#define DISK_EXPORT_FDD0 0   /* 0..1: floppy images */
+#define DISK_EXPORT_ATA0 2   /* 2..5: HDD images in the ATA slots */
+#define DISK_EXPORT_SD   6   /* the whole raw SD card */
+int disk_usb_export_drive(void);
+
+/* Whole-SD-card raw sector access for USB DEVICE mode. Only usable while the
+   SD raw HDD option is enabled by disk_set_raw_sd_hdd(). Sizes/LBA are in
+   512-byte sectors. */
 uint32_t disk_raw_sd_sectors(void);
 bool     disk_raw_sd_readonly(void);
 bool     disk_raw_sd_read(uint32_t lba, void *buf, uint32_t count);
 bool     disk_raw_sd_write(uint32_t lba, const void *buf, uint32_t count);
 bool     disk_raw_sd_sync(void);
+/* Mounts the card's file system anew if the PC has written to the card since
+   it was mounted: FatFs keeps the geometry and the free space of that time.
+   Every file open on the card is lost. Call it before writing files. */
+bool     disk_raw_sd_refresh_fs(void);
+bool     sd_card_remount(void);     /* main.c, owner of the FATFS object */
 uint8_t bios_hdd_count(void);
 bool bios_hdd_get_info(uint8_t bios_index, bios_hdd_info_t *info);
 bool bios_hdd_read(uint8_t bios_index, uint32_t lba, void *buf, uint16_t count);

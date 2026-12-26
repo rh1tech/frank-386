@@ -69,6 +69,7 @@ bool disk_image_is_cd(const char *filename)
 
 static uint8_t raw_sd_hdd_mode = RAW_SD_HDD_OFF;
 static uint32_t raw_sd_hdd_sectors = 0;
+static bool raw_sd_written = false;     /* by the PC, behind FatFs's back */
 static uint32_t raw_usb_hdd_sectors = 0;
 static uint8_t raw_usb_gpt_projection = 0;
 static uint8_t raw_usb_mbr_type = 0;
@@ -429,10 +430,6 @@ void disk_set_raw_sd_hdd(uint8_t mode) {
     }
 }
 
-uint8_t disk_raw_sd_hdd_enabled(void) {
-    return raw_sd_hdd_mode != RAW_SD_HDD_OFF;
-}
-
 static uint16_t usb_le16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
@@ -598,6 +595,20 @@ uint8_t disk_raw_usb_gpt_projected(void) {
     return raw_usb_gpt_projection;
 }
 
+int disk_usb_export_drive(void) {
+    if (raw_sd_hdd_mode == RAW_SD_HDD_FIRST)
+        return DISK_EXPORT_SD;
+    for (int i = 0; i < 2; ++i)
+        if (fdd[i].fil.obj.fs)
+            return DISK_EXPORT_FDD0 + i;
+    for (int i = 0; i < 4; ++i)
+        if (!ata[i].iscdrom && ata[i].fil.obj.fs)
+            return DISK_EXPORT_ATA0 + i;
+    if (raw_sd_hdd_mode == RAW_SD_HDD_LAST)
+        return DISK_EXPORT_SD;
+    return DISK_EXPORT_NONE;
+}
+
 uint32_t disk_raw_sd_sectors(void) {
     return raw_sd_hdd_mode != RAW_SD_HDD_OFF ? raw_sd_hdd_sectors : 0u;
 }
@@ -616,7 +627,15 @@ bool disk_raw_sd_write(uint32_t lba, const void *buf, uint32_t count) {
     if (raw_sd_hdd_mode == RAW_SD_HDD_OFF || !count) return false;
     if (disk_status(0) & STA_PROTECT) return false;
     if (lba >= raw_sd_hdd_sectors || count > raw_sd_hdd_sectors - lba) return false;
+    raw_sd_written = true;
     return disk_write(0, (const BYTE *)buf, (LBA_t)lba, count) == RES_OK;
+}
+
+bool disk_raw_sd_refresh_fs(void) {
+    if (!raw_sd_written) return true;
+    if (!sd_card_remount()) return false;
+    raw_sd_written = false;
+    return true;
 }
 
 bool disk_raw_sd_sync(void) {

@@ -107,7 +107,7 @@ static void eject_pending(void);
 static void apply_and_close(void);
 static void reset_pending(void);
 static void browser_close(void);
-static int first_attached_drive(void);
+static int usb_export_row(void);
 static void usb_device_exit_to_host(void);
 static void cycle_sd_card(int direction);
 static void toggle_usb_mode(void);
@@ -259,28 +259,17 @@ static void browser_close(void) {
 
 
 
-/*
- * Return the same first attached image that USB DEVICE mode exports:
- * FDD-0, FDD-1, then ATA0-0 .. ATA1-1.
- *
- * usbmsc_device_init() intentionally runs after diskui_open() during DEVICE
- * startup, so determine the row directly from the already opened disk FILs
- * instead of querying USB MSC state.
- */
-static int first_attached_drive(void) {
-    for (int i = 0; i < 2; ++i) {
-        FIL *fp = fdd_get_file((uint8_t)i);
-        if (fp && fp->obj.fs)
-            return DRIVE_FDD0 + i;
-    }
-
-    for (int i = 0; i < 4; ++i) {
-        FIL *fp = ata_get_file((uint8_t)i);
-        if (fp && fp->obj.fs)
-            return DRIVE_ATA0_0 + i;
-    }
-
-    return -1;
+/* The row of the drive that USB DEVICE mode exports, -1 if there is none.
+ * usbmsc_device_init() runs after diskui_open() and asks the same question. */
+static int usb_export_row(void) {
+    const int drive = disk_usb_export_drive();
+    if (drive == DISK_EXPORT_NONE)
+        return -1;
+    if (drive == DISK_EXPORT_SD)
+        return DRIVE_SD_CARD;
+    if (drive >= DISK_EXPORT_ATA0)
+        return DRIVE_ATA0_0 + (drive - DISK_EXPORT_ATA0);
+    return DRIVE_FDD0 + (drive - DISK_EXPORT_FDD0);
 }
 
 /*
@@ -344,20 +333,19 @@ void diskui_open(void) {
     reset_pending();
 
     if (config_get_usb_mode() == USB_MODE_DEVICE) {
-        int drive = first_attached_drive();
-        if (drive >= 0) {
-            selected_row = drive;
-        } else {
-            /* No image attached: auto-enable the raw SD card so USB DEVICE
-               still exports a drive, and move the highlight onto that row.
-               Enable it live (disk_set_raw_sd_hdd) because usbmsc_device_init()
-               binds the exported medium right after this call. */
+        int row = usb_export_row();
+        if (row < 0) {
+            /* Nothing to export (a CD-ROM does not count): auto-enable the raw
+               SD card so USB DEVICE still shows a drive.  Enable it live
+               (disk_set_raw_sd_hdd) because usbmsc_device_init() binds the
+               exported medium right after this call. */
             if (config_get_raw_sd_hdd() == RAW_SD_HDD_OFF) {
                 config_set_raw_sd_hdd(RAW_SD_HDD_LAST);
                 disk_set_raw_sd_hdd(RAW_SD_HDD_LAST);
             }
-            selected_row = disk_raw_sd_hdd_enabled() ? DRIVE_SD_CARD : DRIVE_FDD0;
+            row = usb_export_row();
         }
+        selected_row = row >= 0 ? row : DRIVE_FDD0;
     }
 
     /* Toggle rows start from the current (running) config. */

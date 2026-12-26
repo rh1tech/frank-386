@@ -189,6 +189,8 @@ Win+F12 - Attached disks / USB-device setup
 Ctrl+Alt+Del - soft reset
 ```
 
+In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager highlights its row. It is the first there is of: the SD card if the **SD-CARD** row says `First`, FDD-0, FDD-1, the hard disk images ATA0-0 to ATA1-1, the SD card if the row says `Last`. CD-ROM drives and their images are never shown. If nothing is left to show, the SD card is switched on as `Last`.
+
 
 ## Source layout
 

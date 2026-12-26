@@ -16,42 +16,26 @@ typedef struct {
     FIL *fp;              /* file-backed disk; NULL when is_sd */
     bool is_sd;           /* true = whole raw SD card (no FIL) */
     uint32_t sd_sectors;  /* SD size in 512-byte sectors (is_sd only) */
-    uint16_t block_size;
 } usbmsc_disk_t;
 
 static usbmsc_disk_t usb_disk;
 
+/* Which drive it is, disk_usb_export_drive() decides. CD-ROM images are never
+   exported, so every medium has 512-byte blocks. */
 static void bind_first_disk(void)
 {
     usb_disk.fp = NULL;
     usb_disk.is_sd = false;
     usb_disk.sd_sectors = 0;
-    usb_disk.block_size = USBMSC_BLOCK_DISK;
 
-    for (uint8_t i = 0; i < 2; ++i) {
-        FIL *fp = fdd_get_file(i);
-        if (fp && fp->obj.fs) {
-            usb_disk.fp = fp;
-            return;
-        }
-    }
-
-    for (uint8_t i = 0; i < 4; ++i) {
-        FIL *fp = ata_get_file(i);
-        if (fp && fp->obj.fs) {
-            usb_disk.fp = fp;
-            usb_disk.block_size = ata_is_cdrom(i) ? 2048u : USBMSC_BLOCK_DISK;
-            return;
-        }
-    }
-
-    /* No floppy/ATA image attached: fall back to exporting the whole SD card,
-       so the host still sees a drive (e.g. to copy images onto the card).
-       Available only while the SD raw HDD option is enabled. */
-    uint32_t sectors = disk_raw_sd_sectors();
-    if (sectors) {
+    const int drive = disk_usb_export_drive();
+    if (drive == DISK_EXPORT_SD) {
         usb_disk.is_sd = true;
-        usb_disk.sd_sectors = sectors;
+        usb_disk.sd_sectors = disk_raw_sd_sectors();
+    } else if (drive >= DISK_EXPORT_ATA0) {
+        usb_disk.fp = ata_get_file((uint8_t)(drive - DISK_EXPORT_ATA0));
+    } else if (drive >= DISK_EXPORT_FDD0) {
+        usb_disk.fp = fdd_get_file((uint8_t)(drive - DISK_EXPORT_FDD0));
     }
 }
 
@@ -88,11 +72,11 @@ static bool lun_info(uint8_t lun, uint32_t *block_count,
 
     FIL *fp = usb_disk.fp;
     FSIZE_t bytes = f_size(fp);
-    if (bytes < usb_disk.block_size)
+    if (bytes < USBMSC_BLOCK_DISK)
         return false;
 
-    *block_size = usb_disk.block_size;
-    *block_count = (uint32_t)(bytes / usb_disk.block_size);
+    *block_size = USBMSC_BLOCK_DISK;
+    *block_count = (uint32_t)(bytes / USBMSC_BLOCK_DISK);
     *writable = (fp->flag & FA_WRITE) != 0;
     return *block_count != 0;
 }
@@ -118,7 +102,7 @@ static bool lun_seek(uint8_t lun, uint32_t lba, uint32_t offset,
     if (!fp || !out || !bytes)
         return false;
 
-    const uint64_t pos = (uint64_t)lba * usb_disk.block_size + offset;
+    const uint64_t pos = (uint64_t)lba * USBMSC_BLOCK_DISK + offset;
     const uint64_t size = (uint64_t)f_size(fp);
 
     if (pos > size || bytes > size - pos)
