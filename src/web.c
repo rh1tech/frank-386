@@ -406,6 +406,15 @@ static uint8_t lower_case(uint8_t c)    /* of CP866 */
     return c >= 0xF0 && c <= 0xF7 ? c | 1u : c;
 }
 
+/* The font of the text mode has the Russian letters of CP866, but from 0xF0 on
+ * the signs of CP437. So the letter Yo looks like Ye here, and the number sign
+ * like N. Only on the screen: the text keeps what it has. */
+static uint8_t glyph(uint8_t c)
+{
+    static const uint8_t letters[8] = { 0x85, 0xA5, 0x85, 0xA5, 'I', 'i', 0x93, 0xE3 };
+    return c >= 0xF0 && c <= 0xF7 ? letters[c - 0xF0u] : c == 0xFC ? 'N' : c;
+}
+
 static bool is_space(uint32_t c)
 {
     return c == ' ' || (c >= 9 && c <= 13);
@@ -2225,7 +2234,7 @@ static uint8_t colour(uint8_t style, bool selected)
 
 static void screen_put(uint32_t x, uint32_t y, uint8_t ch, uint8_t attribute)
 {
-    pstore16(w->video + 2u * (y * WIDTH + x), (uint16_t)(attribute << 8 | ch));
+    pstore16(w->video + 2u * (y * WIDTH + x), (uint16_t)(attribute << 8 | glyph(ch)));
 }
 
 /* Text of CP866, then spaces up to `width` */
@@ -2625,7 +2634,8 @@ static void find_next(bool again)
             columns += ((const struct span *)(r + 1))[i].length;
         for (uint32_t x = 0; x + len <= columns && text + x + len <= end; ++x) {
             uint32_t n = 0;
-            while (n < len && lower_case(text[x + n]) == lower_case((uint8_t)w->find[n]))
+            while (n < len &&
+                   lower_case(glyph(text[x + n])) == lower_case(glyph((uint8_t)w->find[n])))
                 ++n;
             if (n < len)
                 continue;
