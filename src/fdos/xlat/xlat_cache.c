@@ -654,17 +654,13 @@ static void fast32_flat(void)
 #endif
     fast32_traces(l1, l1_size, false);
 }
-static bool fast32_paged;
-bool fast32_variant(bool paged)
+bool fast32_paged;
+uint8_t fast32_asked;
+bool fast32_other(bool paged)
 {
     /* Each time costs a copy of the code: not for a few instructions */
-    static uint8_t asked;
-    if (paged == fast32_paged) {
-        asked = 0;
-        return true;
-    }
-    if (jit16_busy || ++asked < 16u) return false;
-    asked = 0;
+    if (jit16_busy || ++fast32_asked < 16u) return false;
+    fast32_asked = 0;
     fast32_paged = paged;
     if (!paged) {
         fast32_flat();

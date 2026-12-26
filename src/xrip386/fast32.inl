@@ -306,6 +306,13 @@ uint32_t F32_HOT(f32_out)(uint16_t port, uint32_t size, uint32_t ip)
     return XRIP_IP != ip || !f32_ready(active_cpu) || active_cpu->native_done;
 }
 
+/* For the traces (f32j_in8): ports that neither look at the CPU nor change it */
+uint32_t F32_HOT(jit32_in8)(uint32_t port) { return port_read_sized((uint16_t)port, 1); }
+void F32_HOT(jit32_out)(uint32_t port, uint32_t value, uint32_t size)
+{
+    port_write_sized((uint16_t)port, size == 1 ? (uint8_t)value : (uint16_t)value, (uint8_t)size);
+}
+
 /* RCL and RCR by more than one: XRIP's own, on EFLAGS. */
 uint32_t F32_CODE(f32_rotate)(uint32_t field, uint32_t count, uint32_t value, uint32_t bits)
 {
@@ -316,10 +323,10 @@ uint32_t F32_CODE(f32_rotate)(uint32_t field, uint32_t count, uint32_t value, ui
     return op_grp2_16((uint8_t)count);
 }
 
-/* EDX:EAX by a dword; false: #DE. */
-uint32_t F32_CODE(f32_divide)(uint32_t by, uint32_t is_signed)
+/* EDX:EAX by a dword; false: #DE. r32: EAX, ECX, EDX */
+static inline __attribute__((always_inline)) uint32_t f32_quotient(uint32_t by, uint32_t is_signed, uint32_t *r32)
 {
-    const uint64_t n = (uint64_t)dwordregs[regdx] << 32 | dwordregs[regax];
+    const uint64_t n = (uint64_t)r32[2] << 32 | r32[0];
     if (!by) return false;
     const bool minus = is_signed && (int64_t)n < 0, other = is_signed && (int32_t)by < 0;
     const uint64_t a = minus ? 0u - n : n;
@@ -357,10 +364,13 @@ uint32_t F32_CODE(f32_divide)(uint32_t by, uint32_t is_signed)
         if (minus != other) q = 0u - q;
         if (minus) r = 0u - r;
     }
-    dwordregs[regax] = q;
-    dwordregs[regdx] = r;
+    r32[0] = q;
+    r32[2] = r;
     return true;
 }
+/* (fast32p has little room for traces: from flash there) */
+uint32_t F32_CODE(f32p_divide)(uint32_t by, uint32_t is_signed, uint32_t *r32) { return f32_quotient(by, is_signed, r32); }
+uint32_t F32_FLAT(f32_divide)(uint32_t by, uint32_t is_signed, uint32_t *r32) { return f32_quotient(by, is_signed, r32); }
 
 /* n bytes at a linear address that are RAM */
 static inline __attribute__((always_inline)) uint8_t *f32_direct(uint32_t address, uint32_t n)
@@ -441,9 +451,10 @@ static inline __attribute__((always_inline)) void f32_copy(uint8_t *d, const uin
     for (; k < bytes; ++k) d[k] = s[k];
 }
 
+static bool f32_elements(uint32_t opcode, uint32_t rep, uint32_t size, uint32_t count, uint32_t n);
 /* MOVS, STOS, LODS, CMPS, SCAS with ESI, EDI, ECX: up to max elements. True
  * when the instruction is complete. */
-bool F32_CODE(f32_string)(uint32_t opcode, uint32_t rep, uint32_t wide, uint32_t max)
+static inline __attribute__((always_inline)) bool f32_blocks(uint32_t opcode, uint32_t rep, uint32_t wide, uint32_t max)
 {
     CPU *const c = active_cpu;
 #define active_cpu c
@@ -453,8 +464,7 @@ bool F32_CODE(f32_string)(uint32_t opcode, uint32_t rep, uint32_t wide, uint32_t
     if (!count)
         return true;
     const uint32_t ds = DS_BASE, es = ES_BASE;      /* (DS has one only in 16-bit code) */
-    const int32_t step = df ? -(int32_t)size : (int32_t)size;
-    uint32_t si = ds + dwordregs[regsi], di = es + dwordregs[regdi];     /* (linear) */
+    const uint32_t si = ds + dwordregs[regsi], di = es + dwordregs[regdi];     /* (linear) */
     const uint32_t n = count < max ? count : max;
     const uint32_t bytes = n * size;
 
@@ -484,7 +494,19 @@ bool F32_CODE(f32_string)(uint32_t opcode, uint32_t rep, uint32_t wide, uint32_t
             return moved == count * size;
         }
     }
-
+    return f32_elements(opcode, rep, size, count, n);
+#undef active_cpu
+}
+bool F32_CODE(f32_string)(uint32_t opcode, uint32_t rep, uint32_t wide, uint32_t max) { return f32_blocks(opcode, rep, wide, max); }  /* fast16 */
+bool F32_FLAT(f32_string_near)(uint32_t opcode, uint32_t rep, uint32_t wide, uint32_t max) { return f32_blocks(opcode, rep, wide, max); }
+/* n of count elements, one by one */
+static bool F32_CODE(f32_elements)(uint32_t opcode, uint32_t rep, uint32_t size, uint32_t count, uint32_t n)
+{
+    CPU *const c = active_cpu;
+#define active_cpu c
+    const uint32_t kind = opcode & 0xFEu, ds = DS_BASE, es = ES_BASE;
+    const int32_t step = df ? -(int32_t)size : (int32_t)size;
+    uint32_t si = ds + dwordregs[regsi], di = es + dwordregs[regdi];     /* (linear) */
     bool stop = false;
     uint32_t a = 0, b = 0, done = 0;
     while (done < n && !stop) {

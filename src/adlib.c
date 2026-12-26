@@ -189,7 +189,9 @@ void adlib_write(void *opaque, uint32_t nport, uint32_t val)
     }
 }
 
-uint32_t adlib_read(void *opaque, uint32_t nport)
+/* In SRAM: programs read the status 6 and 35 times after each write, to
+ * wait (DMX: two million times in a demo of Doom). It has no timing here. */
+uint32_t __not_in_flash_func(adlib_read)(void *opaque, uint32_t nport)
 {
     AdlibState *s = opaque;
     /* Writes to a second chip reach the only one, but it has no status of its
@@ -197,18 +199,9 @@ uint32_t adlib_read(void *opaque, uint32_t nport)
      * Audio Spectrum and did not look for the Sound Blaster any more. */
     if (nport == 0x38a || nport == 0x38b)
         return 0xFF;
-    nport = adlib_canonical_port(nport);
-    switch (nport) {
-        case 0x388:
-        case 0x389:
-            if (!s->adlibregmem[4])
-                s->adlibstatus = 0;
-            else
-                s->adlibstatus = 0x80;
-            s->adlibstatus = s->adlibstatus
-                           + (s->adlibregmem[4] & 1) * 0x40
-                           + (s->adlibregmem[4] & 2) * 0x10;
-            return s->adlibstatus;
+    if (nport - 0x388u < 2u || nport - 0x220u < 2u || nport - 0x228u < 2u) {
+        const uint8_t timers = s->adlibregmem[4];
+        return s->adlibstatus = (timers ? 0x80 : 0) + (timers & 1) * 0x40 + (timers & 2) * 0x10;
     }
     return 0xFF;
 }

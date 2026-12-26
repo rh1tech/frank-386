@@ -31,7 +31,7 @@ if [[ "${1:-}" == --jit || "${1:-}" == --jit32 ]]; then
             -DPAST_WAIT=0u -DPAST_WAIT_MAX=0u -DPAST_LOOK=0u -DPAST_LOOKS=4u -DPAST_TIME=0u)     # (in no time)
     }
     shift
-    flags+=(-DFAST16_JIT=1 -DJIT16_EXACT=1 -DJIT16_HOT=1u -DXLAT=1 -DXLAT_HOST_TEST -DXLAT_ARENA_SIZE=524288u
+    flags+=(-DFAST16_JIT=1 -DJIT16_EXACT=1 -DJIT16_HOT=1u -DJIT32_HOT=1u -DXLAT=1 -DXLAT_HOST_TEST -DXLAT_ARENA_SIZE=524288u
         -DXLAT_SLICE_US=400u -DXLAT_TRACES=1 -DXLAT_HLE=1 -I../../src/fdos/xlat)
     sources+=(../../src/fdos/xlat/*.c ../../src/xrip386/fast16_jit.c ../../src/xrip386/fast32_jit.c)
     # a small arena: every trace makes room for itself; a large one: they stay

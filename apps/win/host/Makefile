@@ -143,6 +143,7 @@ xrip-%.o: ../../../src/xrip386/%.c
 endif
 xrip-host.o: x86run/xrip_host.c $(wildcard ../../../src/xrip386/*)
 	$(CC) $(XRIP_CFLAGS) -Ix86run -c -o $@ $<
+fast32p_m33.o: ../../../src/xrip386/fast32_m33.S
 %_m33.o: ../../../src/xrip386/%_m33.S
 	$(CC) $(XRIP_CFLAGS) -c -o $@ $<
 xrip-fpu.o: ../../../src/fpu.c

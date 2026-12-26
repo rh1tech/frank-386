@@ -98,8 +98,12 @@ uint32_t pc_guest_video_write(uint32_t s, const uint8_t *data, uint32_t d, uint3
 }
 uint32_t pc_guest_video_copy(uint32_t s, uint32_t d, uint32_t n) { return pc_guest_video_write(s, ram + s, d, n); }
 /* A native program that waits for some ports (WINN's bridge): the CPU stops
- * right after the instruction, and the answer changes registers. */
-static void port_waits(int p) { if ((p & 0x1F) == 6) active_cpu->native_done = true; }
+ * right after the instruction, and the answer changes registers. The ports
+ * that a trace has without the interpreter never do this. */
+static void port_waits(int p)
+{
+    if ((p & 0x1F) == 6 && (p & ~0x1F) != 0x3C0 && (p & ~3) != 0x388) active_cpu->native_done = true;
+}
 static void answer(void)
 {
     if (!active_cpu->native_done) return;
@@ -119,7 +123,7 @@ static uint32_t rng;
 static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 static uint32_t below(uint32_t n) { return rnd() % n; }
 
-static uint8_t code[1024];
+static uint8_t code[2048];
 static unsigned code_len;
 static void put(uint8_t b) { code[code_len++] = b; }
 static void put16(uint32_t v) { put((uint8_t)v); put((uint8_t)(v >> 8)); }
@@ -160,7 +164,7 @@ static void modrm(int field, bool memory_only)
 
 struct jump { unsigned at, size, insn; };
 static struct jump jumps[128];
-static unsigned n_jumps, starts[64], n_insns;
+static unsigned n_jumps, starts[256], n_insns;
 static bool shifts;             /* AF is not compared: nothing may store it */
 static void jump_field(unsigned size)
 {
@@ -172,7 +176,7 @@ static void target(void) { jump_field(5); }     /* the address of a later instru
 static unsigned soft_at[64], n_soft, soft_writes[16], n_soft_writes;
 static unsigned same[8], same_next[8], n_same;      /* its own bytes read and written */
 static bool soft_place[64], soft_write_place[16];       /* it is an address; the value written is one */
-static bool soft[1024];
+static bool soft[sizeof(code)];
 static void soft32(uint32_t v, bool address)
 {
     if (RUNS > 1 && n_soft < 64 && !below(4)) { soft_place[n_soft] = address; soft_at[n_soft++] = code_len; }
@@ -350,11 +354,36 @@ static void x87(void)
     if (shifts && code[from] >= 0xC0 && (op == 0xDA || op == 0xDB || op == 0xDF)) code[from] = 0xE0;    /* (no #UD, that stores AF) */
     else if (shifts && code[from] >= 0xC0) code[from] &= 0xDF;
 }
+/* MOV DX, a port of the display, of the AdLib, or beside them; IN or OUT */
+static void port(void)
+{
+    static const uint16_t beside[] = { 0x3BF, 0x3E0, 0x387, 0x38C, 0x3E6, 0x386, 0x13C5 };
+    const bool half = rnd() & 1;                /* the rest of EDX stays */
+    if (half) put(0x66);
+    put(0xBA); put16((uint16_t)(below(3) ? 0x3C0u + below(0x20) : below(2) ? 0x388u + below(4) : beside[below(7)]));
+    if (!half) put16(rnd());
+    if (!below(4)) put(0x66);
+    put((uint8_t)(0xEC | (rnd() & 3)));
+}
+/* DIV or IDIV by a register that mostly has a quotient */
+static void division(void)
+{
+    const uint8_t r = ANY(1, 3, 5, 6, 7);
+    const uint32_t by = !below(12) ? 0xFFFFFFFFu : value32() | 1u;
+    const bool sign = rnd() & 1;
+    put((uint8_t)(0xB8 | r)); put32(by);
+    if (below(3)) { put(0xB8); put32(rnd() >> below(32)); }
+    if (sign && below(4)) put(0x99);
+    else { put(0xBA); put32(below(3) ? 0 : (sign && by >> 31 ? 0u - by : by) >> (2 + below(20))); }
+    put(0xF7); put((uint8_t)(0xF0 | sign << 3 | r));
+}
 static void instruction(void)
 {
     if (with_fpu && (calm_fpu ? below(4) != 0 : !below(3))) { x87(); return; }
     if (!below(100)) { copy_to_screen(); return; }
     if (!below(40)) { rare_instruction(); return; }
+    if (!below(40)) { port(); return; }
+    if (!below(40)) { division(); return; }
     if (!below(14)) {                           /* transfers through a register or memory */
         const unsigned r = ANY(0, 1, 2, 3, 5, 6, 7);
         const uint32_t at = 0x101000u + below(0x3A000u);
@@ -414,8 +443,9 @@ static void instruction(void)
             case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5D: case 0x5E: case 0x5F:
             case 0x60: case 0x61: case 0x90: case 0x91: case 0x92: case 0x93: case 0x95:
             case 0x96: case 0x97: case 0x98: case 0x99: case 0xD7: case 0xF5: case 0xF8:
-            case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xEC: case 0xED: case 0xEE: case 0xEF:
+            case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD:
                 put(op); return;
+            case 0xEC: case 0xED: case 0xEE: case 0xEF: put(op); return;
             case 0x1F: case 0x07: case 0x17:    /* POP sreg */
                 if (w) continue;
                 put(0x6A); put(op == 0x07 && below(2) ? 0x20 : 0x10); put(op); return;
@@ -521,6 +551,28 @@ static void loop_load(const uint8_t *pointer, const uint8_t *value)
         default: put(0x8A); near_address((int)below(8), base); return;
     }
 }
+/* A port or a division; the results go to memory, the registers stay */
+static void loop_helper(uint32_t counter)
+{
+    const uint32_t to = 0x13B100u + 8u * below(16);
+    for (uint8_t r = 0; r < 3; ++r) { begin(); put(0x50 + r); }
+    begin(); put(0xA1); put32(counter);
+    begin(); put(0x69); put(0xC0); put32(rnd() | 1u);
+    begin();
+    if (rnd() & 1) port();
+    else {
+        const uint32_t by = !below(8) ? 1u : rnd() >> below(31) | 1u;
+        const bool sign = rnd() & 1;
+        put(0xB9); put32(sign && rnd() & 1 ? 0u - by : by);
+        begin();
+        if (sign && rnd() & 1) put(0x99);
+        else { put(0xBA); put32((sign && rnd() & 1 ? ~0u : 0u) ^ (below(3) ? by >> (2 + below(20)) : 0u)); }
+        begin(); put(0xF7); put((uint8_t)(0xF1 | sign << 3));
+    }
+    begin(); put(0xA3); put32(to);
+    begin(); put(0x89); put(0x15); put32(to + 4u);
+    for (uint8_t r = 3; r--;) { begin(); put(0x58 + r); }
+}
 static void a_loop(void)
 {
     uint8_t seven[7] = { 0, 1, 2, 3, 5, 6, 7 };           /* four pointers, three values */
@@ -538,6 +590,7 @@ static void a_loop(void)
         const unsigned p = pointer[below(4)], v = value[below(3)], w = value[below(3)];
         const bool half = !below(4);
         if (!below(3)) { loop_load(pointer, value); continue; }
+        if (!below(8)) { loop_helper(counter); continue; }
         begin();
         switch (below(14)) {
             case 0: put(0x88); near_address((int)below(8), p); break;

@@ -71,7 +71,7 @@ void *jit16_table(void);                /* cpu_state.f16.table */
 #endif
 /* With so much room in SRAM (jit32_move()) the tables are larger ones. */
 #ifndef JIT32_BIG
-#define JIT32_BIG 0x18000u
+#define JIT32_BIG 0xE000u
 #endif
 #ifndef JIT32_TRACES
 #define JIT32_TRACES 900u
@@ -79,8 +79,13 @@ void *jit16_table(void);                /* cpu_state.f16.table */
 #ifndef JIT32_SLOTS
 #define JIT32_SLOTS 1024u
 #endif
+/* As JIT16_HOT, JIT16_BATCH. 60 KB (JIT32_TIGHT and less) are full soon: a
+ * trace must be worth more there. */
 #ifndef JIT32_HOT
-#define JIT32_HOT 64u                   /* as JIT16_HOT, JIT16_BATCH */
+#define JIT32_HOT (arena_size < JIT32_TIGHT ? 120u : 64u)
+#endif
+#ifndef JIT32_TIGHT
+#define JIT32_TIGHT 0x18000u
 #endif
 #ifndef JIT32_BATCH
 #define JIT32_BATCH 2048u
@@ -135,7 +140,7 @@ extern uint32_t jit32_range[2];         /* from where, how much */
 #define jit32_code_size (jit32_range[1])
 /* Where a store needs no such look */
 extern uint32_t jit32_window, jit32_window_size, jit32_extended;
-void *jit32_slots(void);
+static inline void *jit32_slots(void) { return jit32_place.slot; }
 void jit32_stack(uint32_t base, uint32_t mask);         /* another stack segment for fast32 */
 bool jit32_traces(void);                /* does it have traces? */
 /* A write by anyone but fast32 */

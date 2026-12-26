@@ -51,7 +51,8 @@
 #define fast32_cold fast32p_cold
 #define fast32_tables fast32p_tables
 #define fast32_x87 fast32p_x87
-#define f32_string f32p_string
+#define f32_string_near f32p_string
+#define f32_divide f32p_divide
 #define f32_fpu f32p_fpu
 #define f32_in f32p_in
 #define f32_out f32p_out
@@ -60,6 +61,11 @@
 #define f32j_goto f32pj_goto
 #define f32j_again f32pj_again
 #define f32j_step f32pj_step
+#define f32j_in8 f32pj_in8
+#define f32j_out8 f32pj_out8
+#define f32j_out16 f32pj_out16
+#define f32j_div f32pj_div
+#define f32j_idiv f32pj_idiv
 #define f32j_slow f32pj_slow
 #define f32j_miss f32pj_miss
 #define f32j_compared f32pj_compared
@@ -1901,6 +1907,72 @@ fast32p_sync:
 2:  movs    r1, #1
     b       9b
 
+/* IN AL,DX; OUT DX,AL; OUT DX,AX: r0 = the port. The display's and the
+ * AdLib's do not look at the CPU, so its registers stay where they are; for
+ * any other as f32j_step. The EIP behind the call is for that. */
+.macro ONLY_PORTS
+    bic     r12, r0, #0x1F
+    cmp     r12, #0x3C0
+    itt     ne
+    bicne   r12, r0, #3
+    cmpne   r12, #0x388
+    bne     f32j_step
+    ldr     r12, =fast32_tables
+    ldr     r12, [r12, #X_PORTS]
+    cmp     r12, #0
+    beq     f32j_step
+    push    {r1-r3, lr}
+.endm
+    FN      f32j_in8
+    ONLY_PORTS
+    bl      jit32_in8
+    pop     {r1-r3, lr}
+    bfi     r1, r0, #0, #8
+    add     lr, lr, #4
+    bx      lr
+    FN      f32j_out16
+    ONLY_PORTS
+    movs    r2, #2
+    b       1f
+    FN      f32j_out8
+    ONLY_PORTS
+    movs    r2, #1
+1:  bl      jit32_out
+    pop     {r1-r3, lr}
+    add     lr, lr, #4
+    bx      lr
+
+/* DIV and IDIV by r0; the interpreter raises #DE */
+    FN      f32j_div
+    cbnz    r3, 2f
+    cmp     r0, #0
+    beq     f32j_step
+    udiv    r12, r1, r0
+1:  mls     r3, r12, r0, r1
+    mov     r1, r12
+    add     lr, lr, #4
+    bx      lr
+2:  push    {r1-r3, lr}         /* EAX, ECX, EDX: as in the CPU */
+    movs    r1, #0
+    b       3f
+    FN      f32j_idiv
+    cmp     r3, r1, asr #31
+    bne     2f
+    add     r12, r0, #1         /* by 0 or by -1: maybe too large */
+    cmp     r12, #1
+    itt     hi
+    sdivhi  r12, r1, r0
+    bhi     1b
+2:  push    {r1-r3, lr}
+    movs    r1, #1
+3:  mov     r2, sp
+    bl      f32_divide
+    pop     {r1-r3, lr}
+    cmp     r0, #0
+    beq     f32j_step
+    add     lr, lr, #4
+    bx      lr
+
 /* The interpreter runs the instruction at the EIP behind the call. */
     FN      f32j_step
     ldr     r0, [lr, #-1]
@@ -2144,7 +2216,7 @@ fast32p_sync:
     mov     r0, r3
     mov     r3, #512
     CAN_FAULT
-    bl      f32_string
+    bl      f32_string_near
     cbnz    r0, .Lstring_flags
 #ifdef F32_PAGED                /* the rest after a look at the IRQs */
     mov     r4, r6
@@ -2170,7 +2242,7 @@ fast32p_sync:
     mov     r2, r3
     movs    r3, #1
     CAN_FAULT
-    bl      f32_string
+    bl      f32_string_near
 .Lstring_flags:                 /* CMPS and SCAS left lazy flags */
     ldr     r3, [r7, #X_STATE]
     ldrb    r0, [r3, #S_FLAGSOP]
@@ -2960,6 +3032,7 @@ fast32p_sync:
     NEXT
 18: ubfx    r1, r1, #3, #1      /* 64 bits */
     mov     r0, r3
+    mov     r2, r5
     bl      f32_divide
     add     lr, r7, #T_EA
     cbz     r0, 19f

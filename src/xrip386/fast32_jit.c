@@ -33,6 +33,11 @@
  */
 #if FAST16_JIT && FAST32
 #include "platform.h"
+#if defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)         /* with fast32: only while that is loaded (fast32.inl) */
+#define JIT32_SRAM(name) __attribute__((noinline, used, section(".fast32.both"))) name
+#else
+#define JIT32_SRAM(name) name
+#endif
 #include "cpu.h"
 #include "fast16_jit.h"
 #include "../fdos/xlat/xlat_internal.h"
@@ -69,13 +74,15 @@ static const uint8_t host_reg[8] = { 1, 2, 3, 4, 5, 7, 9, 10 };
 
 /* fast32_m33.S */
 extern void f32j_refill(void), f32j_link(void), f32j_goto(void), f32j_again(void), f32j_step(void), f32j_slow(void), f32j_clean(void);
+extern void f32j_div(void), f32j_idiv(void), f32pj_div(void), f32pj_idiv(void);
+extern void f32j_in8(void), f32j_out8(void), f32j_out16(void), f32pj_in8(void), f32pj_out8(void), f32pj_out16(void);
 extern void f32j_vga8(void), f32j_vga16(void), f32j_vga32(void), f32j_miss(void), f32j_compared(void);
 extern void f32pj_refill(void), f32pj_link(void), f32pj_goto(void), f32pj_again(void), f32pj_step(void), f32pj_slow(void), f32pj_miss(void);
 extern void f32pj_look(void), f32pj_leave(void), f32pj_compared(void);
 extern void f32j_fld64(void), f32j_fld80(void), f32j_fst64(void), f32j_fst80(void), f32pj_fld64(void), f32pj_fld80(void), f32pj_fst64(void), f32pj_fst80(void);
-static const struct helpers { void (*refill)(void), (*link)(void), (*go)(void), (*again)(void), (*step)(void), (*slow)(void), (*miss)(void), (*compared)(void), (*fld64)(void), (*fld80)(void), (*fst64)(void), (*fst80)(void); }
-    flat_helpers = { f32j_refill, f32j_link, f32j_goto, f32j_again, f32j_step, f32j_slow, f32j_miss, f32j_compared, f32j_fld64, f32j_fld80, f32j_fst64, f32j_fst80 },
-    paged_helpers = { f32pj_refill, f32pj_link, f32pj_goto, f32pj_again, f32pj_step, f32pj_slow, f32pj_miss, f32pj_compared, f32pj_fld64, f32pj_fld80, f32pj_fst64, f32pj_fst80 };
+static const struct helpers { void (*refill)(void), (*link)(void), (*go)(void), (*again)(void), (*step)(void), (*slow)(void), (*miss)(void), (*compared)(void), (*fld64)(void), (*fld80)(void), (*fst64)(void), (*fst80)(void), (*in8)(void), (*out8)(void), (*out16)(void), (*div)(void), (*idiv)(void); }
+    flat_helpers = { f32j_refill, f32j_link, f32j_goto, f32j_again, f32j_step, f32j_slow, f32j_miss, f32j_compared, f32j_fld64, f32j_fld80, f32j_fst64, f32j_fst80, f32j_in8, f32j_out8, f32j_out16, f32j_div, f32j_idiv },
+    paged_helpers = { f32pj_refill, f32pj_link, f32pj_goto, f32pj_again, f32pj_step, f32pj_slow, f32pj_miss, f32pj_compared, f32pj_fld64, f32pj_fld80, f32pj_fst64, f32pj_fst80, f32pj_in8, f32pj_out8, f32pj_out16, f32pj_div, f32pj_idiv };
 static const struct helpers *H = &flat_helpers;
 bool jit32_paged;
 #define paged jit32_paged
@@ -364,9 +371,13 @@ _Static_assert(sizeof(struct jit32_memory) <= JIT32_MEMORY, "");
 #define UNLINKED(at, x) branch_bits(at, (uint32_t)(uintptr_t)H->link, true)
 /* An exit has its EIP behind the branch, linked or not. */
 static uint32_t helper(void (*f)(void)) { return (uint32_t)(uintptr_t)f & ~1u; }
-#define SKIP(hw2, to) ((to) - (uint32_t)(uintptr_t)arena < arena_size || ((to) & ~1u) == helper(H->link) || \
-                       ((to) & ~1u) == helper(H->again) || ((to) & ~1u) == helper(H->step) || \
-                       ((to) & ~1u) == helper(H->miss) ? 2u : 0u)
+static bool eip_behind(uint32_t to)
+{
+    void (*const f[])(void) = { H->link, H->again, H->step, H->miss, H->in8, H->out8, H->out16, H->div, H->idiv };
+    for (unsigned k = 0; k < sizeof(f) / sizeof(f[0]); ++k) if ((to & ~1u) == helper(f[k])) return true;
+    return false;
+}
+#define SKIP(hw2, to) ((to) - (uint32_t)(uintptr_t)arena < arena_size || eip_behind(to) ? 2u : 0u)
 /* Of each stack segment only its own traces can be found: the others have
  * their key and that of now in the upper bits of the tag. */
 static uint32_t stack_key, stack_base;
@@ -1682,18 +1693,22 @@ static void store(const pm32_insn_t *in, int size, int t)
     access(size == 8 ? S8 : size == 16 ? S16 : S32, t, &p);
 }
 
-/* The interpreter does it */
-static void step(void)
+/* f does it, or leaves it to the interpreter; after x87_spill() */
+static void step_by(void (*f)(void))
 {
-    x87_spill();
     T.soft_read = true;
-    call_out(H->step, true);
+    call_out(f, true);
     word(rec.in[T.i].ip);
     site_here();
     for (unsigned p = 0; p < 8u; ++p) if (T.x87.now.in[p] < 8u) T.x87.now.in[p] = 0;    /* (s16 to s23 stay) */
     T.x87.mode = 0;
     forget_registers();
     T.host = HOST_NONE;
+}
+static void step(void)
+{
+    x87_spill();
+    step_by(H->step);
 }
 
 /* ---- operands ---- */
@@ -2237,7 +2252,13 @@ static void multiply(const pm32_insn_t *in)
         put(&in->a, size, d);
         return;
     }
-    if (in->sub > 5 || in->a.width != 32) { step(); return; }
+    if (in->a.width != 32) { step(); return; }
+    if (in->sub > 5) {
+        x87_spill();
+        arm_mov(E, A_R0, value(in, &in->a, 32, A_LR, false));
+        step_by(in->sub == 6 ? H->div : H->idiv);
+        return;
+    }
     const int h = value(in, &in->a, 32, A_LR, false);
     arm_e32(E, (uint16_t)((in->sub == 4 ? 0xFBA0u : 0xFB80u) | (unsigned)R(AX)), (uint16_t)(R(AX) << 12 | R(DX) << 8 | h));
     wrote(AX);
@@ -2829,6 +2850,14 @@ static void translate_insn(const pm32_insn_t *in)
         put(&in->a, size, d);
         break;
     }
+    case PM32_IO:
+        if (in->a.kind != PM32_REG || (in->width != 8 && (in->width != 16 || !in->sub))) step();
+        else {
+            x87_spill();
+            arm_uxth(E, A_R0, R(DX));
+            step_by(!in->sub ? H->in8 : in->width == 8 ? H->out8 : H->out16);
+        }
+        break;
     case PM32_XCHG: {
         if (in->a.kind == PM32_MEM || in->b.kind == PM32_MEM || in->a.width != 32) { step(); break; }
         const unsigned a = in->a.reg, b = in->b.reg;
@@ -3274,7 +3303,7 @@ void jit32_stop(void)
     J = NULL;
     jit32_code_size = 0;
 }
-bool jit32_ready(uint32_t extended)
+bool JIT32_SRAM(jit32_ready)(uint32_t extended)
 {
     if (extended != jit32_extended) {
         jit32_extended = extended;
@@ -3288,13 +3317,17 @@ bool jit32_ready(uint32_t extended)
     if (stale) reset();
     return true;
 }
-void jit32_tick(uint32_t count)
+static __attribute__((noinline)) void cool_down(void)
 {
-    if (!J) return;
-    tick(count);
-    if (!ticks) for (unsigned k = 0; k < n_traces; ++k) TRACE_AT(k)->misses >>= 1;
+    ticks = JIT16_PERIOD;
+    tick(0);
+    for (unsigned k = 0; k < n_traces; ++k) TRACE_AT(k)->misses >>= 1;
 }
-void *jit32_slots(void) { return SLOTS; }
+void JIT32_SRAM(jit32_tick)(uint32_t count)
+{
+    ticks += count > 1024u ? count / 1024u : 1u;
+    if (ticks >= JIT16_PERIOD && J) cool_down();
+}
 void jit32_abandon(void) { if (J) rec.on = false; }
 #if F32_PAST_PAGES
 struct jit32_score *jit32_scores(void) { return J && paged ? J->score : NULL; }
@@ -3367,7 +3400,7 @@ void jit32_stack(uint32_t base, uint32_t mask)
     stack_base = base;
     stack_narrow = mask + 1u != 0u;
 }
-bool jit32_traces(void) { return stack_key != NO_KEY; }
+bool JIT32_SRAM(jit32_traces)(void) { return stack_key != NO_KEY; }
 
 #if defined(XLAT_HOST_TEST)
 #include <stdio.h>

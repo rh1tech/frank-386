@@ -487,7 +487,15 @@ bool fast32_keeps(void);        /* paging on or off does not unload it */
 bool fast32_load(uint32_t now);         /* now: instructions run so far */
 /* The interpreter of flat code with its traces, or that for paging and
  * segments with a base (fast32p_m33.S): is that one there? */
-bool fast32_variant(bool paged);
+extern bool fast32_paged;               /* the one that is loaded */
+extern uint8_t fast32_asked;
+bool fast32_other(bool paged);
+static inline bool fast32_variant(bool paged)
+{
+    if (paged != fast32_paged) return fast32_other(paged);
+    fast32_asked = 0;
+    return true;
+}
 #define F32P_TABLE_BYTES 8192u          /* the last of the arena, for fast32p */
 void fast32p_start(void);               /* fast32p.inl: it is in place */
 void fast32_unload(void);
