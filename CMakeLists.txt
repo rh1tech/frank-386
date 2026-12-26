@@ -251,12 +251,9 @@ message(STATUS "murm-386: Board=${BOARD}, CPU=${CPU_SPEED}MHz, PSRAM=${PSRAM_SPE
 include(pico_sdk_import.cmake)
 
 set(OUTPUT_DIR "${CMAKE_SOURCE_DIR}/bin/${CMAKE_BUILD_TYPE}")
-if(M2P2_HSTX_AUDIO)
-    # A standard build may be configured from the same source tree.
-    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lib")
-else()
-    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${OUTPUT_DIR}")
-endif()
+# The libraries stay in the build directory: in OUTPUT_DIR, builds for several
+# boards from the same source tree would link each other's drivers.
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lib")
 
 project(${BUILD_NAME} C CXX ASM)
 set(CMAKE_C_STANDARD 11)
@@ -1217,11 +1214,8 @@ message(STATUS "  Build Name:     ${BUILD_NAME}")
 message(STATUS "")
 
 # Create UF2 output
-if(M2P2_HSTX_AUDIO)
-    # Pico SDK uses this property for UF2 output, even on an executable.
-    set_property(TARGET ${BUILD_NAME} PROPERTY ARCHIVE_OUTPUT_DIRECTORY
-                 "${CMAKE_CURRENT_SOURCE_DIR}/bin/${CMAKE_BUILD_TYPE}")
-endif()
+# Pico SDK uses this property for UF2 output, even on an executable.
+set_property(TARGET ${BUILD_NAME} PROPERTY ARCHIVE_OUTPUT_DIRECTORY "${OUTPUT_DIR}")
 pico_add_extra_outputs(${BUILD_NAME})
 
 target_link_options(${BUILD_NAME} PRIVATE -Xlinker --print-memory-usage --data-sections -Wl,--gc-sections)
