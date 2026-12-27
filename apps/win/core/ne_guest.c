@@ -707,6 +707,7 @@ static const struct {
     { M_KERNEL, 144, "CreateDirectory", 8 },
     { M_KERNEL, 145, "RemoveDirectory", 4 },
     { M_KERNEL, 146, "DeleteFile", 4 },
+    { M_KERNEL, 136, "GetDriveType", 2 },
     { M_KERNEL, 149, "GetVersionEx", 4 },
     { M_KERNEL, 120, "UndefDynLink", 0 },
     /* a self-loading program's loader's (ne_guest_kernel.c) */

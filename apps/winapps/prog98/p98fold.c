@@ -256,10 +256,11 @@ static void read_items(fold_win *f)
         f->it = (fold_item *)p98_alloc(sizeof(fold_item) * (26 + 4));
         for (int d = 0; f->it && d < 26; d++) {
             UINT type = GetDriveType(d);
-            if (type != DRIVE_REMOVABLE && type != DRIVE_FIXED && type != DRIVE_REMOTE)
+            const char *name = type == DRIVE_REMOVABLE ? "Floppy (%c:)" : type == DRIVE_FIXED ? "Disk (%c:)" :
+                               type == DRIVE_CDROM ? "CD-ROM (%c:)" : type == DRIVE_REMOTE ? "Host (%c:)" : NULL;
+            if (!name)
                 continue;
-            wsprintf(t, type == DRIVE_REMOVABLE ? "Floppy (%c:)" : type == DRIVE_REMOTE ? "Host (%c:)" : "Disk (%c:)",
-                     'A' + d);
+            wsprintf(t, name, 'A' + d);
             put(f, T_DRIVE, t, (DWORD)d);
         }
         if (f->it) {
@@ -283,8 +284,9 @@ static void read_items(fold_win *f)
 
 static int own_icon_of(const fold_item *it)
 {
+    UINT drive = it->type == T_DRIVE ? GetDriveType((int)it->size) : 0;
     switch (it->type) {
-    case T_DRIVE:    return GetDriveType((int)it->size) == DRIVE_REMOVABLE ? ICO_FLOPPY : ICO_DRIVE;
+    case T_DRIVE:    return drive == DRIVE_REMOVABLE ? ICO_FLOPPY : drive == DRIVE_CDROM ? ICO_CDROM : ICO_DRIVE;
     case T_CONTROL:  return ICO_SETTINGS;
     case T_PRINTERS: return ICO_DOCS;
     case T_PROGRAMS:
@@ -312,8 +314,9 @@ static void type_name(const fold_item *it, char *out, int size)
                                          "System Folder", "Program Group", "Shortcut", "File Folder", "Application" };
     char t[24];
     const char *e = extension(it->name);
+    UINT drive = it->type == T_DRIVE ? GetDriveType((int)it->size) : 0;
     if (it->type < T_FILE)
-        lstrcpyn(t, it->type == T_DRIVE && GetDriveType((int)it->size) == DRIVE_REMOVABLE ? "Floppy Disk" :
+        lstrcpyn(t, drive == DRIVE_REMOVABLE ? "Floppy Disk" : drive == DRIVE_CDROM ? "CD-ROM Disc" :
                  names[it->type], sizeof(t));
     else if (it->link)
         lstrcpy(t, "Shortcut");

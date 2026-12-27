@@ -70,6 +70,8 @@ SKIP = {
     'AnsiUpperBuff', 'AnsiLowerBuff', 'GetKeyboardState', 'SetKeyboardState',
     # points and widths by the count, a global block's DIB: ne_guest_kernel.c
     'LPtoDP', 'DPtoLP', 'GetCharWidth', 'CreateDIBPatternBrush',
+    # a CD-ROM is a network's drive to a Win16 program: ne_guest_more.c
+    'GetDriveType',
     # the clipboard's data: global blocks of the program's and native ones
     'SetClipboardData', 'GetClipboardData', 'CloseClipboard', 'EmptyClipboard',
     # a spec changed in place, a selection's text (no size): ne_guest_call.c

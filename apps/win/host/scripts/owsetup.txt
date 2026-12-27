@@ -1,0 +1,20 @@
+# A setup program's DDE commands, sent (SendMessage): the group's window takes
+# the activation, the program yields in its WM_NCACTIVATE and goes on ("done 5"):
+#     ./winhost scripts/owsetup.txt PROG98
+wait 500
+click 20 390
+wait 100
+key R
+wait 100
+type CLOCK
+key RETURN
+wait 500
+click 20 390
+wait 100
+key R
+wait 100
+type C:\OWSETUP
+key RETURN
+wait 1500
+snap os_done.ppm
+exit

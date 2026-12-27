@@ -582,6 +582,8 @@ static __attribute__((noinline)) int shell_more(args *a, ne_user *u, unsigned op
         return 1;
     case 262:                           /* DriveType(drive): 0 = A: */
         *v = GetDriveType((int)dw(a, 4));
+        if (*v == DRIVE_CDROM)          /* as KERNEL's */
+            *v = DRIVE_REMOTE;
         return 1;
     }
     return 0;
@@ -679,6 +681,11 @@ static __attribute__((noinline)) int kernel_more(args *a, ne_user *u, uint16_t s
         *v = (uint16_t)ok;
         return 1;
     }
+    case 136:                           /* GetDriveType(int): a CD-ROM as Windows 3.1 has it, */
+        *v = GetDriveType((int)(int16_t)w(a, 4));   /* INT 2Fh 150Bh tells it */
+        if (*v == DRIVE_CDROM)
+            *v = DRIVE_REMOTE;
+        return 1;
     case 149: {                         /* GetVersionEx(OSVERSIONINFO FAR *): 3.10, as
                                          * GetVersion (Win32s' platform) */
         uint8_t o[20 + 128];

@@ -103,6 +103,9 @@ void pm_load(void)
     saved_groups = pm_ngroups;
 }
 
+/* What is in the file already is not written again (WritePrivateProfileString
+ * sees to that): a setup program's items come one by one, each saved, and the
+ * file is written as a whole. */
 BOOL pm_save(void)
 {
     char sec[16], key[16], val[128];
@@ -117,20 +120,21 @@ BOOL pm_save(void)
         if (shell->saving)
             shell->saving(gr);
         wsprintf(sec, "Group%d", g + 1);
-        if (!WritePrivateProfileString(sec, NULL, NULL, INI))
-            ok = FALSE;
         if (!WritePrivateProfileString(sec, "Name", gr->name, INI))
             ok = FALSE;
-        if (!IsRectEmpty(&gr->normal)) {
-            wsprintf(val, "%d %d %d %d %d", gr->normal.left, gr->normal.top,
-                     gr->normal.right, gr->normal.bottom, gr->state);
-            if (!WritePrivateProfileString(sec, "Window", val, INI))
-                ok = FALSE;
-        }
+        wsprintf(val, "%d %d %d %d %d", gr->normal.left, gr->normal.top,
+                 gr->normal.right, gr->normal.bottom, gr->state);
+        if (!WritePrivateProfileString(sec, "Window", IsRectEmpty(&gr->normal) ? NULL : val, INI))
+            ok = FALSE;
         for (int i = 0; i < gr->n; i++) {
             wsprintf(key, "Item%d", i + 1);
             wsprintf(val, "%s,%s", gr->it[i].desc, gr->it[i].cmd);
             if (!WritePrivateProfileString(sec, key, val, INI))
+                ok = FALSE;
+        }
+        for (int i = gr->n; i < MAXITEMS; i++) {          /* items deleted */
+            wsprintf(key, "Item%d", i + 1);
+            if (!WritePrivateProfileString(sec, key, NULL, INI))
                 ok = FALSE;
         }
     }

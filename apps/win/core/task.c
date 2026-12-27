@@ -66,6 +66,15 @@ wtask *task_set_dispatch_owner(wtask *owner)
     cur->dispatch_owner = owner;
     return previous;
 }
+/* The owner's procedure is about to run here (n 1), or has returned (-1).
+ * Not when the owner is the task running, in a call back to it (the
+ * procedure it has sent a message to sends it one): that is on its own
+ * stack, and were it to wait there, nothing would ever let it go on. */
+void task_lend(wtask *owner, int n)
+{
+    if (owner != cur)
+        owner->lent += n;
+}
 wtask *task_kernel(void) { return &kernel_task; }
 wtask *task_from_handle(HTASK h)
 {

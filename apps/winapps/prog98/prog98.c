@@ -764,8 +764,28 @@ static void desk_paint(HWND h)
     EndPaint(h, &ps);
 }
 
-static void run_minimized(const char *cmd)
+/* Clock, by its name, a path or a shortcut */
+static int is_clock(const char *cmd)
 {
+    char t[P98_PATH + 130];
+    int n = 0;
+    if (!p98_is_link(cmd))
+        lstrcpyn(t, cmd, sizeof(t));
+    else if (!p98_link_command(cmd, t, sizeof(t)))
+        return 0;                       /* p98_link_run tells of it */
+    while (t[n] && t[n] != ' ')
+        n++;
+    t[n] = 0;
+    cmd = p98_name_of(t);
+    return !lstrcmpi(cmd, "CLOCK.EXE") || !lstrcmpi(cmd, "CLOCK");
+}
+
+/* The Startup group is the Program Manager's too: its Clock is not started
+ * while the taskbar shows the time */
+static void run_startup_item(const char *cmd)
+{
+    if (p98.clock && is_clock(cmd))
+        return;
     if (p98_is_link(cmd))
         p98_link_run(p98.desk, cmd, NULL);
     else
@@ -906,7 +926,7 @@ static LRESULT CALLBACK DeskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_P98_STARTUP:
-        pm_run_startup(run_minimized);
+        pm_run_startup(run_startup_item);
         return 0;
     case WM_QUERYENDSESSION:
         return TRUE;

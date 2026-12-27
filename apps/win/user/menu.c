@@ -1404,16 +1404,25 @@ static void busy_command(HWND h, UINT cmd)
     }
 }
 
+/* the active window is one of the menu's program */
+static int menu_active(void)
+{
+    return U.active && IsWindow(T.owner->h) && U.active->task == T.owner->task;
+}
+
 /* level 0 must be set up by the caller */
 static void track_loop(void)
 {
+    /* another program's window that comes up active takes the keys: the menu
+     * ends, as Windows' does with WM_ACTIVATEAPP */
+    const int mine = menu_active();
     T.done = 0;
     T.have_cmd = 0;
     SetCapture(T.owner->h);
     if (!T.busy)
         SendMessage(T.owner->h, WM_INITMENU, T.lv[0].menu, 0);
     int first_up = (U.buttons & 1) != 0;
-    while (!T.done) {
+    while (!T.done && (!mine || !U.active || menu_active())) {
         MSG m;
         if (T.busy) {
             POINT pt;

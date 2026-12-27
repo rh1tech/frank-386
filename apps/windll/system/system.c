@@ -90,7 +90,10 @@ static DWORD WINAPI sys_inquire_system(WORD what, WORD drive)
 {
     switch (what) {
     case 0: return 54925;
-    case 1: return (DWORD)GetDriveType(drive);
+    case 1: {
+        UINT type = GetDriveType(drive);
+        return type == DRIVE_CDROM ? DRIVE_REMOTE : type;
+    }
     }
     return 0;
 }

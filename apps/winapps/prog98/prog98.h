@@ -18,7 +18,7 @@
 /* the icons of the program, in the order of CMakeLists.txt */
 enum { ICO_PROG98 = 1, ICO_COMPUTER, ICO_FOLDER, ICO_DOCUMENT, ICO_PROGRAM, ICO_DRIVE, ICO_FLOPPY,
        ICO_PROGRAMS, ICO_DOCS, ICO_SETTINGS, ICO_HELP, ICO_RUN, ICO_SHUTDOWN, ICO_TASKBAR, ICO_START,
-       ICO_VOLUME, ICO_BIN, ICO_BIN_FULL, ICO_ARROW };
+       ICO_VOLUME, ICO_BIN, ICO_BIN_FULL, ICO_ARROW, ICO_CDROM };
 #define p98_own_icon(n) LoadIcon(p98.inst, MAKEINTRESOURCE(n))
 
 /* another PROG98 started: the folder (lParam, a string; "" My Computer)

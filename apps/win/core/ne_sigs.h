@@ -227,7 +227,6 @@
     { M_KERNEL, 129, "WritePrivateProfileString", "i:ssss" },
     { M_KERNEL, 134, "GetWindowsDirectory", "w:Sw" },
     { M_KERNEL, 135, "GetSystemDirectory", "w:Sw" },
-    { M_KERNEL, 136, "GetDriveType", "w:i" },
     { M_KERNEL, 142, "GetProfileSectionNames", "i:Si" },
     { M_KERNEL, 143, "GetPrivateProfileSectionNames", "i:Sis" },
     { M_KERNEL, 147, "SetLastError", "v:d" },

@@ -57,7 +57,8 @@ button of such a window minimizes and restores it the same way, and has its
 system menu. The pointer follows the mouse every 5 ms, also between the 4 KB
 pieces a file is read by and during a large blit.
 A window only moved is copied on the screen, not painted again; so is what a
-menu covered, as it closes, unless it changed meanwhile.
+menu covered, as it closes, unless it changed meanwhile. A menu ends when another
+program's window (its message box, say) becomes the active one.
 
 A program can have windows of its own classes (by a name, or an atom's):
 `RegisterClass` registers them with a native window procedure that calls the program's (USER's
@@ -163,7 +164,8 @@ display combination, EGA's information, the mode), the equipment, 640K,
 the keyboard's shift state (no keys come this way), the clock (ticks, the
 RTC's time and date); nothing is set. So are DOS's others up to 33h
 (the program's IDT has them all): the multiplex INT 2Fh (Windows 3.10 in
-enhanced mode, 1600h and 160Ah; the idle calls; no XMS, no MSCDEX), DPMI
+enhanced mode, 1600h and 160Ah; the idle calls; MSCDEX's 1500h, 150Bh and
+150Ch, asked of the DOS below; no XMS), DPMI
 0.9's INT 31h as Windows gives it to a program (descriptors: allocate,
 free, a real mode segment's, base, limit, access rights, an alias, get and
 set the descriptor, 16- or 32-bit; DOS memory; linear memory; the version, the free memory, the virtual
@@ -556,7 +558,9 @@ starts or goes on.
 `NEFAULT.EXE`, `NEHANG.EXE`, `NEFPU.EXE` (the emulator's interrupts with
 their OS fixups, `__FPMATH`) and the `OW*.EXE`, built by Open Watcom, their sources in the
 script: `OWHELLO`, `OWBUSY`, `OWLOAD` (busy, its window sized and
-moved, its system menu opened meanwhile), `OWWIN`, `OWMENU` (resources), `OWSEGS` (three
+moved, its system menu opened meanwhile), `OWSETUP` (a setup program: a group
+and items by DDE's messages sent to the Program Manager, which sends one back
+that yields), `OWWIN`, `OWMENU` (resources), `OWSEGS` (three
 code segments), `OWDEMO` (many functions at once), `OWFILE` and `OWFILEL`
 (DOS through the C library, small and large model), `OWRES` (icons, a
 cursor, bitmaps, text, a superclass), `OWKERN` (KERNEL, COMMDLG, SHELL),
@@ -1142,7 +1146,9 @@ area again.
 Files and disks beyond KERNEL's `_l*` functions are native WINN calls:
 `WinFindFilesN` (entries with attributes, sizes and times),
 `DeleteFileN`, `MoveFileN`, `CreateDirectoryN`, `RemoveDirectoryN`,
-`GetDiskFreeSpaceN`, `GetCurrentDirectoryN`; `GetDriveType` is KERNEL's.
+`GetDiskFreeSpaceN`, `GetCurrentDirectoryN`; `GetDriveType` is KERNEL's
+(`DRIVE_CDROM` for a CD-ROM; a Win16 program gets `DRIVE_REMOTE` for it, as
+in Windows 3.1, and asks MSCDEX).
 DOS critical errors (a drive without a disk) fail the call instead of
 asking "Abort, Retry, Fail?".
 
@@ -1237,7 +1243,8 @@ After adding an API function, run `sdk/gen_exports.py` (it updates
   what is selected. Win+F9 to Win+F12 are the firmware's.
 
 Its Programs are the Program Manager's groups, the same `PROGMAN.INI`: what one
-shell changes the other has; Startup is run at the start. Its desktop is a
+shell changes the other has; Startup is run at the start, but for Clock while
+the taskbar shows the time (Show Clock in its properties). Its desktop is a
 window of the class Progman and a DDE server as the Program Manager's, so setup
 programs make their groups; those that ask SYSTEM.INI for `[boot] shell` are
 told `progman.exe` for `prog98.exe`. Run from the Program Manager
