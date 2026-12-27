@@ -319,7 +319,11 @@ static bool bios_09h_phase2(CPU* cpu, bios_callback_params_t* params)
         break;
     }
 
-    if (!is_up) {
+    /* Nothing above F12 has a BIOS code: SeaBIOS' table ends there. The
+     * Windows and Menu keys (E0 5B, 5C, 5D) are for those who take INT 15h/4Fh
+     * or the port; stored, INT 16h/00h gave them as Shift+F8..F10 (5B00h: a
+     * file deleted in Volkov Commander). */
+    if (!is_up && scan <= 0x58) {
         bool shift = (flags & (KBD_FLAG_LSHIFT | KBD_FLAG_RSHIFT)) != 0;
         bool ctrl  = (flags & KBD_FLAG_CTRL) != 0;
         bool caps  = (flags & KBD_FLAG_CAPS) != 0;
