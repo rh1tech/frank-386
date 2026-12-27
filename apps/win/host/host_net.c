@@ -314,6 +314,9 @@ static void url_file_name(char *name, const char *url)
     snprintf(name, 13, "%s", slash && slash[1] ? slash + 1 : "INDEX.HTM");
 }
 
+/* Of the C library of the system: WINWEB tells it when memory is short */
+size_t malloc_largest_block(void) { return 4u << 20; }
+
 static uint32_t inflate_size(void) { return sizeof(struct inflate); }
 static uint32_t html_size(void) { return sizeof(struct html); }
 

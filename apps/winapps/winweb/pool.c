@@ -41,6 +41,7 @@ struct pool {
 };
 
 bool (*pool_wants)(void);
+uint32_t pool_short;
 
 /* 16, 32 ... 256, then four between a power of two and the next */
 static unsigned size_of(uint32_t bytes)
@@ -69,8 +70,10 @@ static void *more(uint32_t bytes)
         if (rest)
             return at;
         free(at);
-        if (!pool_wants || !pool_wants())
+        if (!pool_wants || !pool_wants()) {
+            pool_short++;
             return NULL;
+        }
     }
 }
 

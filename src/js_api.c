@@ -6,11 +6,15 @@
  * upper block of the flash and has no memory of its own: 16 bytes besides what
  * the programs give it.
  *
- * It is as it comes but for two things, marked `murm386` in quickjs.c. A
- * function does not keep a copy of its text, as one in another would keep it
- * again: String(f) gives "[native code]". And compiled code is not tied to the
- * context it has been compiled in: each function made of it has its context,
- * so several pages (frames) can run one copy of a script.
+ * It is as it comes but for three things, marked `murm386` in quickjs.c and
+ * cutils.h. A function does not keep a copy of its text, as one in another
+ * would keep it again: String(f) gives "[native code]". Compiled code is not
+ * tied to the context it has been compiled in: each function made of it has its
+ * context, so several pages (frames) can run one copy of a script. And when the
+ * memory ends while a script is compiled, the engine stops there: as it comes,
+ * it goes on and writes to places in the code that it could not make, which are
+ * in somebody else's block. On the one heap that all programs of WINN share,
+ * that was the end of malloc() for all of them.
  */
 #include <errno.h>
 #include <inttypes.h>

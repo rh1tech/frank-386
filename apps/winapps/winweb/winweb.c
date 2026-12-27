@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "winweb.h"
+#include "pool.h"
 #include "commdlg.h"
 
 #define INI         "WINWEB.INI"
@@ -94,6 +95,11 @@ static bool closing;                    /* the user wants to end the program */
 static bool stop;                       /* what goes on now */
 static bool working;
 static bool pictures_on = true, styles_on = true, scripts_on = true, frames_on = true;
+static int bare;                        /* the page on display has too little memory for 1: scripts
+                                           and frames, 2: style sheets, too */
+static bool memory_told;                /* that some was missing */
+static bool no_page;                    /* the page on display says why there is none */
+#define NO_MEMORY   "There is not enough memory for this page."
 static bool keeps_files = true;         /* on the disk, for the next time */
 static bool clear_files;                /* the user wants them to go */
 static bool rest_stopped;               /* nothing more that belongs to this page */
@@ -112,9 +118,21 @@ static bool begins(const char *t, const char *with)      /* with: in lower case 
     return true;
 }
 
+static bool make_room(void);
+
+/* From malloc(), with room made for it */
+static void *take(size_t size)
+{
+    void *at;
+    while (!(at = malloc(size)) && make_room()) {}
+    if (!at)
+        pool_short++;
+    return at;
+}
+
 static char *copy_text(const char *t)
 {
-    char *to = (char *)malloc(strlen(t) + 1);
+    char *to = (char *)take(strlen(t) + 1);
     if (to)
         strcpy(to, t);
     return to;
@@ -901,6 +919,7 @@ static struct wish {
     bool guessed;                       /* https: the user has typed no scheme */
     bool automatic;                     /* <meta> has asked for it */
     bool instead;                       /* of the page on display, in the history */
+    uint8_t bare;                       /* there was not enough memory for all of it: see below */
 } wanted;
 
 static page *now;
@@ -1027,6 +1046,7 @@ typedef struct text {
     char *data;                         /* UTF-8, with a 0 at the end */
     uint32_t len, used;
     bool kept;                          /* on the disk */
+    bool done;                          /* the page has read it */
 } text;
 
 static text *texts;
@@ -1039,12 +1059,14 @@ static void text_free(text *t)
     free(t);
 }
 
-/* old: only one that the page on display has not had */
-static bool text_drop(bool old)
+/* OLD: only one that the page on display has not had; READ: or has read */
+enum { ANY, OLD, READ };
+static bool text_drop(int which)
 {
     text **oldest = NULL;
     for (text **t = &texts; *t; t = &(*t)->next)
-        if ((!old || (*t)->used != work_count) && (!oldest || (*t)->used < (*oldest)->used))
+        if ((which == ANY || (*t)->used != work_count || (which == READ && (*t)->done)) &&
+            (!oldest || (*t)->used <= (*oldest)->used))
             oldest = t;
     if (!oldest)
         return false;
@@ -1059,6 +1081,7 @@ static text *text_find(const char *url)
     for (text *t = texts; t; t = t->next)
         if (!strcmp(t->url, url)) {
             t->used = work_count;
+            t->done = false;
             return t;
         }
     return NULL;
@@ -1096,7 +1119,7 @@ static void texts_rest(void)
  * nothing more. */
 static bool make_room(void)
 {
-    return text_drop(true) || copy_drop() || picture_drop() || js_drop();
+    return text_drop(OLD) || copy_drop() || picture_drop() || text_drop(READ) || js_drop();
 }
 
 static bool leaves(void) { return (wanted.url || wanted.how == CONNECT) && !js_busy(); }
@@ -1135,7 +1158,7 @@ static const char *base_of(const page *p)
         q = page_frame(q)->up;          /* it is written there what is in the frame */
         own = own && *own ? own : page_base(q);
     }
-    if (!own || !*own || (!base && !(base = (char *)malloc(URL_SIZE))))
+    if (!own || !*own || (!base && !(base = (char *)take(URL_SIZE))))
         return url;
     return resolve(base, url, own) ? base : url;
 }
@@ -1149,7 +1172,7 @@ static void frame_wish(frame *f, const char *url, char *body, bool by_user);
  * is for. False: the address is not one for WinWeb. */
 static bool go(const page *p, const char *link, char *body, const char *where)
 {
-    char *url = (char *)malloc(URL_SIZE);
+    char *url = (char *)take(URL_SIZE);
     const bool good = url && resolve(url, p ? base_of(p) : base_url(), link);
     frame *const f = p ? frame_named(p, where) : NULL;
     if (good && f)
@@ -1178,7 +1201,7 @@ static void go_back(int step)
 
 static void go_home(void)
 {
-    char *url = (char *)malloc(URL_SIZE);
+    char *url = (char *)take(URL_SIZE);
     if (!url)
         return;
     GetPrivateProfileString("Settings", "Home", HOME, url, URL_SIZE, INI);
@@ -1189,7 +1212,7 @@ static void go_home(void)
 /* What has been typed: an address, a file, or words to search for */
 static void go_typed(const char *text)
 {
-    char *url = (char *)malloc(URL_SIZE), *utf8 = (char *)malloc(URL_SIZE);
+    char *url = (char *)take(URL_SIZE), *utf8 = (char *)take(URL_SIZE);
     char path[260];
     while (is_blank(*text))
         text++;
@@ -1714,7 +1737,7 @@ static void submit(node *form, const field *by)
         go(p, *action ? action : url_of(p), data, node_target(form));
         return;
     }
-    char *url = (char *)malloc(URL_SIZE);
+    char *url = (char *)take(URL_SIZE);
     if (!*action)
         action = url_of(p);
     const uint32_t n = until(action, "?#");
@@ -1814,7 +1837,7 @@ static void focus_show(const target *t)
         if (telling)
             js_tell(t->p, "focus", t->field, NULL);
     } else if (t->link) {
-        char *url = (char *)malloc(URL_SIZE);
+        char *url = (char *)take(URL_SIZE);
         if (url)
             say_hover(resolve(url, base_of(t->p), link_address(t->link)) ? url : link_address(t->link));
         free(url);
@@ -1984,8 +2007,10 @@ static int unpacked(void *context, const uint8_t *data, uint32_t len)
 
 static bool packed_begin(void)
 {
-    if (!in.z && !(in.z = (dos_net_inflate *)malloc(net->inflate_size())))
+    if (!in.z && !(in.z = (dos_net_inflate *)take(net->inflate_size()))) {
+        cut(NO_MEMORY);
         return false;
+    }
     net->inflate_start(in.z, DOS_NET_GZIP, unpacked, NULL);
     in.packed = true;
     return true;
@@ -2186,6 +2211,8 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
             messages[0] = 0;
     }
     absent = 0;
+    bare = in.of->bare;
+    no_page = false;
     if (in.reload)
         forget_silent();
     /* It goes before there is a new one: with its scripts it can have nearly all
@@ -2196,9 +2223,13 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
     page_drop(now);
     now = focused = NULL;
     now_id = 0;
-    while (!(now = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML, NULL)) && make_room()) {}
+    pool_short = 0;
+    memory_told = false;
+    while (!(now = page_new(charset, kind != KIND_TEXT, styles_on && bare < 2, scripts_on && !bare && kind == KIND_HTML, NULL)) &&
+           make_room()) {}
     focused = now;
     if (!now) {
+        put(line.said, sizeof(line.said), NO_MEMORY);
         view_changed();
         return false;
     }
@@ -2294,7 +2325,7 @@ static int net_begin(void *context, const dos_net_answer *answer)
         }
         in.kind = kind;
         if (in.to_page && !page_begin(answer->url, kind, net->charset_of(type))) {
-            cut("There is not enough memory for this page.");
+            cut(NO_MEMORY);
             return 0;
         }
     }
@@ -2392,12 +2423,42 @@ static void missed(const char *url)
     free(t);
 }
 
+/* Has something of the page been left out? */
+static bool memory_short(void)
+{
+    if (now && !pool_short && !page_full(now))
+        return false;
+    if (now && !memory_told) {
+        char t[160];
+        memory_told = true;
+        wsprintf(t, "There was not enough memory: the page has %lu KB, the largest free piece is %lu KB.",
+                 (unsigned long)(page_bytes(now) >> 10), (unsigned long)(malloc_largest_block() >> 10));
+        host_log(t);
+    }
+    return true;
+}
+
+static bool said_blank;                 /* that there is nothing to see */
+
 static void say_done(void)
 {
-    char t[80] = "Done.";
-    if (absent)
+    said_blank = false;
+    char t[120] = "Done.";
+    const bool small = memory_short();
+    if (!now || (small && page_blank(now)))
+        put(t, sizeof(t), NO_MEMORY);
+    else if (no_page)
+        put(t, sizeof(t), "The page could not be loaded.");
+    else if (bare)
+        wsprintf(t, "Done, without scripts%s: there is not enough memory for them.",
+                 (LPSTR)(bare > 1 ? " and style sheets" : ""));
+    else if (small)
+        put(t, sizeof(t), "Done, but there was not enough memory for all of this page: View, Page Messages.");
+    else if (absent)
         wsprintf(t, "Done, but %d file%s missing: View, Page Messages.", absent,
                  (LPSTR)(absent > 1 ? "s are" : " is"));
+    else if ((said_blank = page_blank(now) && begins(here_url(), "http")))
+        put(t, sizeof(t), "Done, but there is nothing to see on this page: View, Page Messages.");
     say(t);
 }
 
@@ -2652,7 +2713,7 @@ static bool only_watches(const char *url)
 
 /* A style sheet or a script: from memory, a file or the network. NULL: it has
  * not come. result: DOS_NET_*. */
-static const text *text_load(const char *link, const char *base, const char *accept, int *result)
+static text *text_load(const char *link, const char *base, const char *accept, int *result)
 {
     char *url = NULL;
     text *t;
@@ -2660,7 +2721,7 @@ static const text *text_load(const char *link, const char *base, const char *acc
     if (begins(link, "data:")) {
         url = copy_text(link);
     } else {
-        url = (char *)malloc(URL_SIZE);
+        url = (char *)take(URL_SIZE);
         if (url && !resolve(url, base, link)) {
             free(url);
             return NULL;
@@ -2714,7 +2775,7 @@ static const text *text_load(const char *link, const char *base, const char *acc
     uint32_t sum = t->len;
     for (const text *o = texts; o; o = o->next)
         sum += o->len;
-    while (sum > TEXTS_SIZE && text_drop(true)) {
+    while (sum > TEXTS_SIZE && text_drop(OLD)) {
         sum = t->len;
         for (const text *o = texts; o; o = o->next)
             sum += o->len;
@@ -2760,7 +2821,7 @@ static bool sheet_next(page *p)
         int i, count;
         page_sheets(p, &i, &count);
         wsprintf(line.of, "style sheet %d of %d", i + 1, count);
-        const text *t = text_load(link, base, "text/css,*/*;q=0.1", &result);
+        text *t = text_load(link, base, "text/css,*/*;q=0.1", &result);
         line.of[0] = 0;
         if (t)
             say("Reading style sheets...");
@@ -2776,6 +2837,10 @@ static bool sheet_next(page *p)
             }
             sheets_tell(p);
         }
+        if (t)
+            t->done = true;
+    } else {
+        sheet_ready(p, s, NULL, 0, NULL);       /* no memory: without it */
     }
     free(link);
     free(base);
@@ -2836,7 +2901,7 @@ static picture *picture_for(const page *of, const char *address, char *url, int 
 /* All of the page's: those that are here already are shown, the others wait */
 static void pictures_want(void)
 {
-    char *url = (char *)malloc(URL_SIZE);
+    char *url = (char *)take(URL_SIZE);
     int w, h, fit;
     if (!url || !now) {
         free(url);
@@ -3084,6 +3149,7 @@ static void show_error(const char *what)
     in.reload = in.reload || in.began;
     if (!page_begin(in.of->url, KIND_HTML, DOS_NET_CP1251))
         return;
+    no_page = true;
     fed = now;
     feed("<title>No page</title><h2>The page could not be loaded</h2><p><b>");
     feed_text(in.of->url);
@@ -3334,7 +3400,7 @@ bool host_frames(page *p)
     for (page *q = now; q; q = page_next(now, q))
         for (const frame *f = page_frames(q); f; f = f->next)
             count++;
-    return frames_on && depth < MAX_NESTED && count < MAX_FRAMES;
+    return frames_on && !bare && depth < MAX_NESTED && count < MAX_FRAMES;
 }
 
 static void frame_wants(frame *f, const char *url, char *body)
@@ -3354,7 +3420,7 @@ static void frame_start(frame *f, bool first)
 {
     struct loading *const o = f->own;
     const char *const src = frame_says(f, "src");
-    char *url = (char *)malloc(URL_SIZE);
+    char *url = (char *)take(URL_SIZE);
     if (!url)
         return;
     if (frame_says(f, "srcdoc"))
@@ -3377,7 +3443,7 @@ frame *host_frame(page *p, node *n)
 {
     if (!host_frames(p))
         return NULL;
-    char *url = (char *)malloc(URL_SIZE);
+    char *url = (char *)take(URL_SIZE);
     const bool good = url && (!resolve(url, base_of(p), link_address(n)) || (!only_watches(url) && !only_plays(url)));
     free(url);
     frame *f = good ? (frame *)calloc(1, sizeof(frame)) : NULL;
@@ -3548,7 +3614,7 @@ page *host_frame_blank(frame *f)
     return f->p;
 }
 
-bool host_scripts(const page *p) { return scripts_on && (!page_frame(p) || page_frame(p)->own->scripts); }
+bool host_scripts(const page *p) { return scripts_on && !bare && (!page_frame(p) || page_frame(p)->own->scripts); }
 
 /* Whether it is to be loaded: nobody sees some of them, but scripts may need these.
  * What another server shows further down (advertisements, most often) waits until it
@@ -3658,7 +3724,7 @@ static bool frame_load(frame *f)
         } else {
             uint8_t *const data = in.data;
             const uint32_t len = in.len;
-            char *full = (char *)malloc(URL_SIZE);
+            char *full = (char *)take(URL_SIZE);
             if (full) {
                 put(full, URL_SIZE, in.from ? in.from : url);
                 full[until(full, "#")] = 0;
@@ -3816,7 +3882,7 @@ static void load(void)                  /* what is wanted */
                 show_address();
             } else if (!in.began && w.guessed && result == DOS_NET_FAILED) {
                 /* Not every server has HTTPS */
-                char *url = (char *)malloc(URL_SIZE);
+                char *url = (char *)take(URL_SIZE);
                 if (url) {
                     put(url, URL_SIZE, "http");
                     append(url, URL_SIZE, w.url + 5);
@@ -3839,9 +3905,7 @@ static void load(void)                  /* what is wanted */
                         refreshes++;
                     refresh_later();
                 }
-                if (!now || page_full(now))
-                    say("There is not enough memory for all of this page.");
-                else if (!stop && result == DOS_NET_FAILED && line.said[0])
+                if (!stop && result == DOS_NET_FAILED && line.said[0])
                     say_said();
                 else if (stop)
                     say("Stopped.");
@@ -3855,6 +3919,27 @@ static void load(void)                  /* what is wanted */
     }
     free(w.url);
     free(w.body);
+}
+
+static void page_again(void);
+
+/* There is so little memory that nothing can be seen, or some of the text has
+ * not come: the page is read again without its scripts, then without its style
+ * sheets, too. */
+static bool plainer(bool ended)
+{
+    if (!now || here < 0 || !pool_short || bare > 1 || visits[here]->id != now_id || wanted.url ||
+        !(page_blank(now) || (ended && page_full(now))))
+        return false;
+    if (!copy_find(now_id) && visits[here]->body)       /* it would be sent once more */
+        return false;
+    const uint8_t less = !bare && (scripts_on || frames_on) ? 1 : 2;
+    if (less == 2 && !styles_on)
+        return false;
+    memory_short();
+    page_again();
+    wanted.bare = less;
+    return wanted.url != NULL;
 }
 
 /* ----------------------------------------- what script.c wants of the window */
@@ -3950,7 +4035,7 @@ static int dialogs;                     /* how many this page has shown */
 
 bool host_dialog(int kind, const char *text, const char *old, char **typed_text)
 {
-    char *t = (char *)malloc(URL_SIZE);
+    char *t = (char *)take(URL_SIZE);
     bool yes = false;
     if (!t || dialogs < 0 || leaving) {
         free(t);
@@ -3971,7 +4056,7 @@ bool host_dialog(int kind, const char *text, const char *old, char **typed_text)
             { 164, 64, 50, 14, IDCANCEL, BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, "BUTTON", "Cancel" },
             { 0, 0, 0, 0, -1, 0, "STATIC", "" },
         };
-        prompt_text = (char *)malloc(URL_SIZE);
+        prompt_text = (char *)take(URL_SIZE);
         if (prompt_text) {
             put_utf8(prompt_text, URL_SIZE, old);
             yes = DialogBoxIndirectN(hinst, &tpl, items, hmain, PromptProc) == IDOK;
@@ -4613,7 +4698,7 @@ static bool script_next(page *p)
         work(true);
         int i, count = js_files(p, &i);
         wsprintf(line.of, "script %d of %d", i, count);
-        const text *t = text_load(o->script, base_of(p), "*/*", &result);
+        text *t = text_load(o->script, base_of(p), "*/*", &result);
         line.of[0] = 0;
         if (!step_ended(result) && !t)
             return true;                /* the page goes, or it waits for the line */
@@ -4627,6 +4712,8 @@ static bool script_next(page *p)
         free(o->script);
         o->script = NULL;
         js_loaded(p, t ? t->data : NULL, t ? t->len : 0, t ? t->from : NULL);
+        if (t)
+            t->done = true;
     }
     return true;
 }
@@ -4900,7 +4987,7 @@ static void run(void)
             clear_files = false;
             files_start();              /* they may be there from before */
             cache_clear();
-            while (text_drop(false)) {}
+            while (text_drop(ANY)) {}
             say("The files on the disk are deleted.");
         }
         frames_sweep();
@@ -4910,11 +4997,17 @@ static void run(void)
         if (until_show() == 0 && !page_sheet(now)) {
             show_due();
             came = false;
+            if (said_blank && now && !page_blank(now))
+                say_done();             /* a script has made something */
         }
         if (step_next()) {
             came_more = true;
             continue;
         }
+        if (loaded || came_more)
+            show_due();
+        if (!rest_stopped && plainer(loaded || came_more))
+            continue;
         if (came_more && !rest_stopped)
             say_done();
         if (loaded && now && at_y == placed && how != SAVE && how != CONNECT) {
@@ -5038,7 +5131,7 @@ static void mark_put(int i, const char *t)
 
 static void marks_show(void)
 {
-    char *t = (char *)malloc(URL_SIZE);
+    char *t = (char *)take(URL_SIZE);
     for (int i = 0; i < mark_count; i++)
         DeleteMenu(marks_menu, (UINT)(IDM_MARK + i), MF_BYCOMMAND);
     mark_count = 0;
@@ -5054,7 +5147,7 @@ static void marks_show(void)
 
 static void mark_add(void)
 {
-    char *t = here >= 0 ? (char *)malloc(URL_SIZE) : NULL;
+    char *t = here >= 0 ? (char *)take(URL_SIZE) : NULL;
     if (!t)
         return;
     if (mark_count >= MAX_MARKS) {
@@ -5076,7 +5169,7 @@ static void mark_add(void)
 
 static void mark_open(int i)
 {
-    char *t = (char *)malloc(URL_SIZE);
+    char *t = (char *)take(URL_SIZE);
     if (t && mark_get(i, t, URL_SIZE) && t[until(t, "|")])
         go(NULL, t + until(t, "|") + 1, NULL, NULL);
     free(t);
@@ -5084,7 +5177,7 @@ static void mark_open(int i)
 
 static void mark_remove(int i)
 {
-    char *t = (char *)malloc(URL_SIZE);
+    char *t = (char *)take(URL_SIZE);
     for (; t && i < mark_count; i++)
         mark_put(i, i + 1 < mark_count && mark_get(i + 1, t, URL_SIZE) ? t : NULL);
     free(t);
@@ -5122,7 +5215,7 @@ static BOOL CALLBACK MarksProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
     } else if (msg != WM_INITDIALOG) {
         return FALSE;
     }
-    char *t = (char *)malloc(URL_SIZE);
+    char *t = (char *)take(URL_SIZE);
     SendMessage(list, LB_RESETCONTENT, 0, 0);
     for (int i = 0; t && i < mark_count && mark_get(i, t, URL_SIZE); i++) {
         t[until(t, "|")] = 0;
@@ -5178,7 +5271,7 @@ static void page_again(void)
 
 static void link_wish(const page *p, const char *address, int how)
 {
-    char *url = (char *)malloc(URL_SIZE);
+    char *url = (char *)take(URL_SIZE);
     if (url && p && resolve(url, base_of(p), address)) {
         if (how == IDM_LINK_COPY)
             to_clipboard(url);
@@ -5207,7 +5300,7 @@ static void command(int id)
         break;
     case IDM_SOURCE:
         if (here >= 0 && !begins(here_url(), SOURCE_OF)) {
-            char *url = (char *)malloc(URL_SIZE);
+            char *url = (char *)take(URL_SIZE);
             if (url) {
                 put(url, URL_SIZE, SOURCE_OF);
                 append(url, URL_SIZE, here_url());
@@ -5495,7 +5588,7 @@ static void view_hover(int x, int y)
         return;
     }
     if (t.link) {
-        char *url = (char *)malloc(URL_SIZE);
+        char *url = (char *)take(URL_SIZE);
         SetCursor(hand);
         if (url)
             say_hover(resolve(url, base_of(t.p), link_address(t.link)) ? url : link_address(t.link));
@@ -5747,7 +5840,7 @@ static bool field_key(HWND h, int vk)
 {
     if (h == haddress) {
         if (vk == VK_RETURN) {
-            char *t = (char *)malloc(URL_SIZE);
+            char *t = (char *)take(URL_SIZE);
             if (t) {
                 GetWindowText(h, t, URL_SIZE);
                 SetFocus(hview);
@@ -6170,6 +6263,7 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
         return 1;
     }
     work_goes_on = goes_on;
+    pool_wants = make_room;
     find_message = RegisterWindowMessage(FINDMSGSTRING);
     arrow = LoadCursor(0, IDC_ARROW);
     hourglass = LoadCursor(0, IDC_WAIT);
@@ -6255,7 +6349,7 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
     page_drop(now);
     now = NULL;
     now_id = 0;
-    while (make_room() || text_drop(false)) {}
+    while (make_room() || text_drop(ANY)) {}
     while (visit_count)
         visit_free(visits[--visit_count]);
     while (cookies) {

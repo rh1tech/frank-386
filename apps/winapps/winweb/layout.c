@@ -817,17 +817,28 @@ static void part_end(work *k, part all)
     k->size = all.size;
 }
 
+/* With the bands for all of them, so that what is there can be drawn */
+static bool places_more(page *p, uint32_t room)
+{
+    band *bands = (band *)pool_resize(p->mem, p->bands, (room / BAND + 1) * sizeof(band));
+    if (bands)
+        p->bands = bands;
+    place *more = bands ? (place *)pool_resize(p->mem, p->places, room * sizeof(place)) : NULL;
+    if (!more)
+        return false;
+    p->places = more;
+    p->places_room = room;
+    return true;
+}
+
 static place *place_add(page *p, uint8_t kind, node *n, int x, int y, int w, int h)
 {
     if (p->count == p->places_room) {
         const uint32_t room = p->places_room ? p->places_room * 2 : 256;
-        place *more = (place *)pool_resize(p->mem, p->places, room * sizeof(place));
-        if (!more) {
+        if (!places_more(p, room) && !places_more(p, p->places_room + 64)) {
             p->full = true;
             return NULL;
         }
-        p->places = more;
-        p->places_room = room;
     }
     place *at = &p->places[p->count++];
     memset(at, 0, sizeof(*at));
@@ -3367,6 +3378,16 @@ static void backs_find(page *p);
 
 /* ---------------------------------------------------------------- the page */
 
+/* Nothing of it can be seen */
+bool page_blank(const page *p)
+{
+    for (uint32_t i = 0; i < p->count; i++)
+        if (p->places[i].kind != P_BACK && p->places[i].kind != P_BOX && p->places[i].kind != P_GONE &&
+            p->places[i].w > 0 && p->places[i].h > 0)
+            return false;
+    return true;
+}
+
 /* An image, whose place depends on the page, may have another now */
 void page_layout(page *p, HDC dc, int width, int height)
 {
@@ -3408,16 +3429,10 @@ void page_layout(page *p, HDC dc, int width, int height)
     pool_put(p->mem, k.queue);
 
     backs_find(p);
-    const uint32_t bands = p->count / BAND + 1;
-    band *more = (band *)pool_resize(p->mem, p->bands, bands * sizeof(band));
-    if (more)
-        p->bands = more;
-    else
-        p->count = 0;
     p->width = 0;
-    for (uint32_t i = 0; more && i < bands; i++) {
-        more[i].top = WIDE * 1000;
-        more[i].bottom = 0;
+    for (uint32_t i = 0; p->count && i < p->count / BAND + 1; i++) {
+        p->bands[i].top = WIDE * 1000;
+        p->bands[i].bottom = 0;
     }
     for (uint32_t i = 0; i < p->count; i++) {
         place *at = &p->places[i];

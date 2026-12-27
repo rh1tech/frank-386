@@ -1271,6 +1271,14 @@ of scripts are not kept. Keep Files on Disk in the View menu switches it off
 and on, Delete Kept Files empties the directory; Page Messages tells how many
 files of the page came from the disk, and what is there.
 
+When the memory is not enough, WinWeb first gives up what it keeps for later:
+style sheets and scripts, copies of pages for Back, pictures. If a page still
+does not fit, it is shown without its scripts and frames, then without its style
+sheets, too, and the status line says so ("Done, without scripts: there is not
+enough memory for them."); Page Messages has the size of the page and of the
+largest free piece. A page of the network on which nothing can be seen gets
+"Done, but there is nothing to see on this page".
+
 `WINWEB.INI` in the Windows directory has `[Settings]` (`Home`, `Search`: the
 address that the words are appended to, `TextSize` 0..2, `Pictures`, `Styles`,
 `Scripts`, `Frames` and `Cache` 0 or 1, `CacheKB`: the most that the kept files may take,

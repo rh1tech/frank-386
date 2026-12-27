@@ -904,6 +904,13 @@ was reported in the captured benchmark round.
 - [x] WinWeb shows frames (`<iframe>`, `<frameset>`): pages with styles, scripts
   and a window of their own, `postMessage()` between them; the compiled code of
   a script is there once for all of them.
+- [x] The JavaScript engine wrote outside its blocks when the memory ended while
+  it compiled a script. That damaged the heap of WINN: from then on each page
+  was white, with "Done." in the status line, until WINN was left.
+- [x] WinWeb gives up what it keeps for later (texts, pictures, copies of pages)
+  when memory is missing. If that is not enough, it shows the page without
+  scripts, then without style sheets, and the status line says so.
+- [ ] Verify on hardware: Google's search and murmulator.ru after it.
 - [ ] Verify on hardware: frames, how much memory is left with several of them.
 - [ ] reCAPTCHA (two frames) in WinWeb has not been tried: whether it fits into
   the memory, and whether Google accepts it. Google Search asks for it after its

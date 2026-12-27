@@ -125,6 +125,7 @@ static bool js_mem_wanted(pool *mem)
     }
     pool_put(mem, engine.spare);
     engine.spare = NULL;
+    pool_short--;                       /* there is some after all */
     return true;
 }
 

@@ -247,6 +247,7 @@ COLORREF page_back(const page *p);
 int page_width(const page *p);          /* as laid out */
 int page_height(const page *p);
 bool page_full(const page *p);          /* there was not enough memory for all of it */
+bool page_blank(const page *p);         /* nothing of it can be seen */
 uint32_t page_bytes(const page *p);
 
 /* The text at y, and where it is after the page has been laid out again */
