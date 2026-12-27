@@ -104,6 +104,7 @@ bool ega128_paging_flush(void);
 #include "diskcache.h"
 #include "disk.h"
 #include "gameport.h"
+#include "boot_watch.h"
 #ifdef DIAG_ENABLED
 #include "diag.h"        /* on-device fault/hang catcher, gated by CMake */
 #endif
@@ -433,6 +434,7 @@ static void boot_halt_func(void) {
  * Can only display errors if VGA is initialized.
  */
 static void show_error_screen(const char *title, const char *message, const char *detail, void (*phalt_func)(void)) {
+    boot_watch_end();
     if (!vga_initialized) {
         // VGA not ready, just print to serial and halt
         printf("FATAL ERROR: %s\n", title);
@@ -1998,6 +2000,7 @@ static void wait_for_sd_card_func(void) {
 
 /* No guest or saved hardware parameters are applied on this path. */
 static void __attribute__((noreturn)) run_safe_setup(void) {
+    boot_watch_end();
     if (!config_ensure_data_dir() || !config_safe_load()) {
         show_error_screen(" Safe Setup ", "Could not read configuration.",
                           "Check SD card and restart.", boot_halt_func);
@@ -2054,15 +2057,36 @@ static void tune_memory_clocks(void) {
 #endif
 }
 
+#if BOOT_WATCH
+/* After a start that stopped: no more of the hardware than the picture needs */
+static void show_stopped_start(void) {
+    char what[56], how[56];
+    if (!boot_watch_failed(what, how)) return;
+    boot_watch_step(BOOT_REPORT);
+    configure_clocks();
+    multicore_launch_core1(core1_entry);
+    while (!vga_initialized)
+        qspi_yield();
+    show_error_screen(" Start Error ", what, how, boot_halt_func);
+}
+#endif
+
 static bool init_hardware(void) {
+#if BOOT_WATCH
+    show_stopped_start();
+#endif
+    boot_watch_step(BOOT_FLASH);
+
     // Before the overclock and before PSRAM: on flash shipped with QE=0
     // both fail (see flash_ensure_qe)
     flash_qe_fixup();
 
     // Configure clocks (including overclock if enabled)
+    boot_watch_step(BOOT_CLOCKS);
     configure_clocks();
 
     // Initialize PSRAM first
+    boot_watch_step(BOOT_PSRAM);
     DBG_PRINT("Initializing PSRAM...\n");
     uint psram_pin = get_psram_pin();
     DBG_PRINT("  PSRAM CS pin: GPIO%d\n", psram_pin);
@@ -2151,6 +2175,7 @@ static bool init_hardware(void) {
 
 #ifdef BOARD_HAS_PS2
     // Initialize physical input before video so boot-time video override can use it.
+    boot_watch_step(BOOT_PS2);
     DBG_PRINT("Initializing PS/2 (unified driver)...\n");
     if (board_is_rp2350pc()) {
         DBG_PRINT("Olimex RP2350pc: no PS/2 port, skipping PS/2\n");
@@ -2176,6 +2201,7 @@ static bool init_hardware(void) {
 
 #ifdef USB_HID_ENABLED
     // config.ini is not available yet: start HOST unconditionally for early keyboard input.
+    boot_watch_step(BOOT_USB);
     DBG_PRINT("Initializing early USB HID host...\n");
     usbkbd_early_host_init();
 #endif
@@ -2185,6 +2211,7 @@ static bool init_hardware(void) {
         // GPIO9, the pad's latch on the PICO-PC, is the SD chip select here
         DBG_PRINT("Olimex RP2350pc: skipping NES gamepad (pins in use)\n");
     } else {
+        boot_watch_step(BOOT_GAMEPAD);
         DBG_PRINT("Initializing NES gamepad...\n");
         DBG_PRINT("  CLK: GPIO%d, DATA: GPIO%d, LATCH: GPIO%d\n",
                   NESPAD_GPIO_CLK, NESPAD_GPIO_DATA, NESPAD_GPIO_LATCH);
@@ -2197,6 +2224,7 @@ static bool init_hardware(void) {
     }
 #endif
 
+    boot_watch_step(BOOT_KEYS);
     detect_boot_video_override();
 
     // Initialize SD card
@@ -2204,7 +2232,9 @@ static bool init_hardware(void) {
     DBG_PRINT("  SCK GPIO%d, MOSI GPIO%d, MISO GPIO%d, CS GPIO%d%s\n",
               SDCARD_PIN_SPI0_SCK, SDCARD_PIN_SPI0_MOSI, SDCARD_PIN_SPI0_MISO,
               SDCARD_PIN_SPI0_CS, board_is_rp2350pc() ? " (Olimex RP2350pc)" : "");
+    boot_watch_step(BOOT_SD);
     FRESULT res = f_mount(&fatfs, "", 1);
+    boot_watch_step(BOOT_FILES);
     if (res == FR_OK) {
         f_mkdir("tmp"); // to avoid it on any action
         config_safe_recover();
@@ -2256,10 +2286,12 @@ static bool init_hardware(void) {
 #endif
     }
 
+    boot_watch_step(BOOT_TUNE);
     if (res == FR_OK && !config_safe_setup)
         tune_memory_clocks();   // core 1 does not run yet
 
     // Initialize VGA early so we can show errors on screen
+    boot_watch_step(BOOT_VIDEO);
     multicore_launch_core1(core1_entry);
 
     while (!vga_initialized)
@@ -2318,6 +2350,7 @@ static bool init_hardware(void) {
     DBG_PRINT("  " SD_DATA_DIR_SLASH " directory ready\n");
 
     // Load murm-286-specific hardware settings from INI
+    boot_watch_step(BOOT_CONFIG);
     // This allows cpu_freq and psram_freq to be configured
     {
         FIL fp;
@@ -2369,6 +2402,7 @@ static bool init_hardware(void) {
         if (cfg_cpu != CPU_CLOCK_MHZ || cfg_psram != PSRAM_MAX_FREQ_MHZ ||
             cfg_flash != FLASH_MAX_FREQ_MHZ ||
             current_vreg_mv != vreg_to_mv(get_voltage_for_freq(cfg_cpu))) {
+            boot_watch_step(BOOT_RECLOCK);
             reconfigure_clocks(cfg_cpu, cfg_psram, psram_pin, cfg_flash);
             psram_use_tuned();
         }
@@ -3170,13 +3204,20 @@ int main(void) {
 #endif
     }
 
+    boot_watch_begin();
+#if QSPI_PSRAM_ALLOWED
+    /* Until here the pad's pull-down selects the PSRAM while the CPU reads
+     * flash over the same lines, and after a reset (not a power-on) it is
+     * still in quad mode and takes them for commands. CS# goes high now. */
+    gpio_set_function(get_psram_pin(), GPIO_FUNC_XIP_CS1);
+#endif
     boot_flash_rxdelay = (qmi_hw->m[0].timing & QMI_M0_TIMING_RXDELAY_BITS) >>
                          QMI_M0_TIMING_RXDELAY_LSB;
     boot_flash_mhz = clock_get_hz(clk_sys) / 1000000u;
 
     // Initialize stdio (USB Serial or UART depending on USB HID mode)
     stdio_init_all();
-    #ifdef PICO_DEFAULT_LED_PIN
+    #if defined(PICO_DEFAULT_LED_PIN) && !BOOT_WATCH
     gpio_init(PICO_DEFAULT_LED_PIN);
     gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
     #endif
@@ -3228,7 +3269,9 @@ int main(void) {
     DBG_PRINT("\n");
 
     // Initialize hardware
-    if (!init_hardware()) {
+    const bool hardware_ok = init_hardware();
+    boot_watch_end();
+    if (!hardware_ok) {
         printf("\nHardware initialization failed!\n");
         while (true) {
             sleep_ms(1000);
