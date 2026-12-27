@@ -24,6 +24,17 @@ _Static_assert(__builtin_offsetof(CPU, flags) == 40 && __builtin_offsetof(CPU, i
  * run_instructions(). */
 uint32_t fast16_run(uint32_t limit, CPU *cpu);
 
+/* cpu_state.f16.upper: upper memory (UMBs, ROM) lies in PC_RAM as conventional
+ * memory does. As far_direct_at(); without paging. */
+#if defined(NO_PAGING)
+#define F16_UPPER (phys_mem_size >= 0x100000u ? 0x40000u - 4u : 0u)
+#else
+#define F16_UPPER 0u
+#endif
+#if EMULATE_LTEMS
+_Static_assert(EMS_START == 0xD0000u && EMS_END == 0xE0000u, "fast16_m33.S: EMS_FIRST, EMS_BEHIND");
+#endif
+
 /* May it run now? Real mode, 16-bit code and stack, no single step, no
  * interrupt shadow, direct conventional memory. */
 static inline __attribute__((always_inline)) bool f16_ready(const CPU *c)
@@ -117,11 +128,18 @@ uint32_t F16_CODE(f16_call_seen)(void)
 static inline __attribute__((always_inline)) bool f16_direct(uint32_t address, uint32_t n)
 {
 #if FAST32
-    if (address >= F16_LIMIT) {
+    if (address >= 0x100000u) {
         address -= 0x100000u;
         return address < cpu_state.f16.extended && n <= cpu_state.f16.extended - address;
     }
 #endif
+    if (address >= F16_LIMIT) {
+#if EMULATE_LTEMS
+        if (address < EMS_END && address + n > EMS_START) return false;
+#endif
+        address -= 0xC0000u;
+        return address < cpu_state.f16.upper && n <= cpu_state.f16.upper - address;
+    }
     return address + n <= F16_LIMIT;
 }
 static __attribute__((noinline)) void f16_note_high(uint32_t address, uint32_t bytes) { JIT32_NOTE(address, bytes); }
@@ -147,7 +165,7 @@ bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32
         uint8_t *d = fast_memory + es + di;
         bool direct = true;
 #if XLAT
-        for (uint32_t b = es + di >= F16_LIMIT ? UINT32_MAX : (es + di) >> (XLAT_CODE_BLOCK_SHIFT + 3u);
+        for (uint32_t b = es + di >= 0x100000u ? UINT32_MAX : (es + di) >> (XLAT_CODE_BLOCK_SHIFT + 3u);
              b <= (es + di + bytes - 1u) >> (XLAT_CODE_BLOCK_SHIFT + 3u); ++b)
             if (xlat_code_map[b]) {
                 direct = false;
@@ -511,6 +529,7 @@ static __attribute__((noinline)) uint32_t jit16_record(CPU *c, uint32_t count)
             break;
         const unsigned long before = retired;
         cpu_state.f16.stack = SS_BASE;
+        cpu_state.f16.upper = F16_UPPER;
         if (how == 1u) retired += fast16_run(1, c);
         else run_instructions(1);
         if (retired == before) {
@@ -530,10 +549,10 @@ static __attribute__((noinline)) uint32_t jit16_record(CPU *c, uint32_t count)
 #if XLAT
 #define F16_CODE_MAP xlat_code_map
 #elif defined(F16_TEST_MARKS)   /* tools/fast16_test: every write by a call, as in marked blocks */
-static const uint8_t no_code[F16_LIMIT >> 9] = { [0 ... (F16_LIMIT >> 9) - 1] = 0xFF };
+static const uint8_t no_code[0x100000u >> 9] = { [0 ... (0x100000u >> 9) - 1] = 0xFF };
 #define F16_CODE_MAP no_code
 #else
-static const uint8_t no_code[F16_LIMIT >> 9];
+static const uint8_t no_code[0x100000u >> 9];
 #define F16_CODE_MAP no_code
 #endif
 
@@ -695,6 +714,7 @@ static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
         cpu_state.f16.code_map = F16_CODE_MAP;
         cpu_state.f16.armed = 0;
         cpu_state.f16.extended = extended_memory_size ? extended_memory_size - 4u : 0u;     /* (none with paging) */
+        cpu_state.f16.upper = extended_memory_size ? F16_UPPER : 0u;
 #if FAST16_JIT
         cpu_state.f16.table = NULL;
         cpu_state.f16.killed = 0;
@@ -702,7 +722,7 @@ static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
         cpu_state.f16.stack = f16_stack();
         const uint32_t limit = stack32 && count > F16_STACK_BATCH ? F16_STACK_BATCH : count;
         ran = fast16_run(limit, c);
-        cpu_state.f16.extended = 0;
+        cpu_state.f16.extended = cpu_state.f16.upper = 0;
         retired += ran;
         again = ran >= limit;
         if (cpu_state.f16.cut) {                /* another ESP: from the start */
@@ -804,6 +824,7 @@ static __time_critical_func() void run_guest(uint32_t count)
 #endif
         F16_STAT(const uint32_t t0 = timer_hw->timerawl;)
         cpu_state.f16.stack = SS_BASE;
+        cpu_state.f16.upper = F16_UPPER;
         const uint32_t ran = fast16_run(count, c);
         F16_JIT(if (traces) jit16_busy = false;)
         retired += ran;

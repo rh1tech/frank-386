@@ -79,10 +79,13 @@
 #define S_MAPH    172
 #define S_EXT     176
 #define S_STACK   180
-#define S_SEG     184           /* the selectors */
+#define S_UPPER   184
+#define S_SEG     188           /* the selectors */
 
 #include "fast16_jit.h"
 
+#define EMS_FIRST  0xD0000      /* the page frame (ems.h), with EMULATE_LTEMS */
+#define EMS_BEHIND 0xE0000
 #define LIMIT8    0xA0000       /* conventional memory, read and written directly; */
 #define LIMIT16   0x9F000       /* words: an immediate below it, the rest by calls */
 #define MARGIN    976
@@ -414,12 +417,8 @@ fast16_run:
     ldr     r8, [r6, #S_KEPT]
 1:  ldr     r1, [r6, #S_CS]
     rsbs    r2, r1, #0xA0000
-#if FAST32
     bls     .Lrebase_high
 .Lrebased:
-#else
-    bls     .Lleave             /* code above conventional memory */
-#endif
     cmp     r2, #0x10000
     it      hi
     movhi   r2, #0x10000
@@ -433,9 +432,22 @@ fast16_run:
     ldr     r9, [r6, #S_DS]
     ldr     r10, [r6, #S_SS]
     NEXT
+.Lrebase_high:                  /* code above conventional memory: drivers and */
+    ldr     r3, [r6, #S_UPPER]  /* programs in upper memory, ROM */
+    sub     r2, r1, #0xC0000
+    cmp     r2, r3
+    bhs     1f
+    rsb     r2, r1, #0x100000
+#if EMULATE_LTEMS
+    cmp     r1, #EMS_BEHIND
+    bhs     .Lrebased
+    rsbs    r2, r1, #EMS_FIRST
+    bls     .Lleave
+#endif
+    b       .Lrebased
+1:
 #if FAST32
-.Lrebase_high:                  /* code above conventional memory: ROM, or, in */
-    ldr     r2, [r6, #S_EXT]    /* protected mode only, extended memory */
+    ldr     r2, [r6, #S_EXT]    /* in protected mode only: extended memory */
     cmp     r2, #0x10000
     bls     .Lleave
     subs    r2, r2, #0x10000
@@ -444,6 +456,8 @@ fast16_run:
     bhs     .Lleave
     mov     r2, #0x10000
     b       .Lrebased
+#else
+    b       .Lleave
 #endif
 
 .Lbatch:
@@ -1901,14 +1915,34 @@ fast16_run:
     NEXT_
 
 /* ---- calls of the C side ---- */
-.macro HIGH ls, v, limit        /* 16-bit protected mode: extended memory */
-#if FAST32
+.macro HIGH ls, v               /* upper memory; 16-bit protected mode: extended memory */
+    cmp     r0, #0xC0000        /* (video memory is a device) */
+    blo     3f
     push    {r1, lr}
+#if FAST32
     ldr     r1, [r6, #S_EXT]
     sub     lr, r0, #0x100000
     cmp     lr, r1
+    blo     2f
+#endif
+    ldr     r1, [r6, #S_UPPER]
+    sub     lr, r0, #0xC0000
+    cmp     lr, r1
     bhs     1f
-#if FAST16_JIT
+#if EMULATE_LTEMS
+    sub     lr, r0, #EMS_FIRST - 0x1000     /* (and a word that ends there) */
+    cmp     lr, #EMS_BEHIND - EMS_FIRST + 0x1000
+    blo     1f
+#endif
+    .ifc \v, r2                 /* as WR8 */
+    ldr     r1, [r6, #S_MAP]
+    lsr     lr, r0, #9
+    ldrb    r1, [r1, lr]
+    cmp     r1, #0
+    bne     1f
+    .endif
+2:
+#if FAST32 && FAST16_JIT
     .ifc \v, r2                 /* not into the code of a trace of fast32 */
     ldr     lr, =jit32_range
     ldrd    lr, r1, [lr]
@@ -1921,7 +1955,7 @@ fast16_run:
     add     lr, r7, #T_EA
     pop     {r1, pc}
 1:  pop     {r1, lr}
-#endif
+3:
 .endm
 .Lread8:                        /* r12 = [r0], the others stay */
     HIGH    ldrb, r12
@@ -2527,6 +2561,9 @@ f16_movzx_m:
 .Lj_seen:                       /* a jump of the interpreter */
     ldr     r1, [r6, #S_OVR]
     cbnz    r1, 1f
+    ldr     r1, [r6, #S_CS]     /* (no traces of code in upper memory) */
+    cmp     r1, #0xA0000
+    bhs     1f
     ldrb    r1, [r5, #C_FLAGS + 1]
     lsls    r1, r1, #29         /* DF */
     bmi     1f

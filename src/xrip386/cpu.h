@@ -137,6 +137,7 @@ typedef struct {
         uint32_t code_map_host; // code_map for host addresses
         uint32_t extended; // protected mode: so much from 1 MB on is direct; else 0
         uint32_t stack; // SP counts from here: the base of SS, with ESP and the upper half of it
+        uint32_t upper; // so much from C0000 on is direct, too (but the EMS window); 0 with paging
     } f16;
 #endif
     uint16_t selector[6];
@@ -172,7 +173,8 @@ _Static_assert(__builtin_offsetof(cpu_state_t, f16.result) == 96 &&
                __builtin_offsetof(cpu_state_t, f16.code_map_host) == 172 &&
                __builtin_offsetof(cpu_state_t, f16.extended) == 176 &&
                __builtin_offsetof(cpu_state_t, f16.stack) == 180 &&
-               __builtin_offsetof(cpu_state_t, selector) == 184,
+               __builtin_offsetof(cpu_state_t, f16.upper) == 184 &&
+               __builtin_offsetof(cpu_state_t, selector) == 188,
                "fast16_m33.S uses these offsets");
 #endif
 #endif

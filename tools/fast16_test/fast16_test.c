@@ -13,12 +13,19 @@
  */
 #include <sys/mman.h>
 #include <string.h>
+#if EMULATE_LTEMS
+#include <stdint.h>
+uint32_t pload32(uint32_t a);
+void pstore8(uint32_t a, uint8_t v);
+void pstore32(uint32_t a, uint32_t v);
+#endif
 #include "../../src/xrip386/cpu.c"
 
 /* ---- the machine around the CPU ---- */
 #define RAM_SIZE 0x200000u
 #define LOW_USED 0x40000u       /* what a program reaches, saved and compared; */
 #define ALL_USED 0xA0000u       /* with CS near the end of conventional memory: all of it */
+#define UPPER_USED 0x110000u    /* with segments in upper memory */
 unsigned long phys_mem_size = RAM_SIZE;
 static uint64_t pc_block[0x20000 / 8];
 void *g_pc = pc_block;
@@ -63,6 +70,19 @@ static void bus_read_note(uint32_t v) { last_read = v; }
     type iomem_read##bits(void *o, uint32_t a) { (void)o; bus_read_note(a ^ (bits) << 24); return (type)(a * 0x9e3779b1u >> 7); } \
     void iomem_write##bits(void *o, uint32_t a, type v) { (void)o; bus_note(last_read); bus_note(a ^ (bits) << 26); bus_note(v); }
 IOMEM(8, uint8_t) IOMEM(16, uint16_t) IOMEM(32, uint32_t)
+#if EMULATE_LTEMS       /* the page frame of EMS: as the VGA, not RAM */
+#define EMS_BYTES(bits, type) \
+    static type ems_r##bits(uint32_t a) { return iomem_read##bits(NULL, a); } \
+    static void ems_w##bits(uint32_t a, type v) { iomem_write##bits(NULL, a, v); } \
+    ems_read##bits##_fn ems_mem_read##bits = ems_r##bits; ems_write##bits##_fn ems_mem_write##bits = ems_w##bits;
+EMS_BYTES(8, uint8_t) EMS_BYTES(16, uint16_t) EMS_BYTES(32, uint32_t)
+ems_span_ptr_fn ems_mem_span_ptr;
+uint8_t ems_pages[4];
+uint32_t ems_backing_linear_base;
+uint32_t pload32(uint32_t a) { return VGA_WINDOW(a) || EMS_WINDOW(a) ? iomem_read32(NULL, a) : *(uint32_t *)(PC_RAM + a); }
+void pstore8(uint32_t a, uint8_t v) { if (VGA_WINDOW(a) || EMS_WINDOW(a)) iomem_write8(NULL, a, v); else { guest_note_write_n(a, 1u); PC_RAM[a] = v; } }
+void pstore32(uint32_t a, uint32_t v) { if (VGA_WINDOW(a) || EMS_WINDOW(a)) iomem_write32(NULL, a, v); else { guest_note_write_n(a, 4u); *(uint32_t *)(PC_RAM + a) = v; } }
+#endif
 #if FAST16_JIT
 /* What a port handler may do in the firmware: all code goes (A20, paging,
  * a mode of the machine) while a trace or the interpreter waits for it. */
@@ -565,6 +585,14 @@ static int program(uint32_t seed)
     if (!below(12)) t0.seg[reges] = 0xA000;
     if (!below(30)) t0.seg[regds] = 0xA000;
     if (!below(40)) t0.seg[regcs] = (uint16_t)(0x9000 | below(0x1000));     /* the end of the window */
+#ifndef PROTECTED
+    const bool upper = !below(8);
+    for (int k = 0; upper && k < 6; ++k)
+        if (rnd() & 1) t0.seg[k] = (uint16_t)(0xC000u | (rnd() & 0x3FFFu));
+#if EMULATE_LTEMS       /* no stack in the page frame, a device here: a RET would go anywhere */
+    if (t0.seg[regss] >= 0xC000u) t0.seg[regss] |= 0x2000u;
+#endif
+#endif
     for (int k = 0; k < 6; ++k) t0.base[k] = (uint32_t)t0.seg[k] << 4;
 #ifdef PROTECTED
     set_level(rnd() & 1 ? 3 : 0);
@@ -591,10 +619,24 @@ static int program(uint32_t seed)
 #endif
     if (t0.base[regcs] < 0xA0000u && t0.base[regcs] + t0.ip > 0x9FC00u) t0.ip = (0x9FC00u - t0.base[regcs]) & 0xFFFF;
 
+#ifndef PROTECTED
+    if (t0.base[regcs] >= 0xC0000u) {
+        uint32_t at = (t0.base[regcs] + t0.ip) & 0xFFFFFu;
+        if (at < 0xC0000u || at > 0xFFC00u) at = 0xC0000u + below(0x8000u);
+#if EMULATE_LTEMS
+        if (at >= 0xCFC00u && at < 0xE0000u) at = 0xE0000u + below(0x8000u);
+#endif
+        if (at < t0.base[regcs] || at - t0.base[regcs] > 0xFD00u) {
+            t0.seg[regcs] = (uint16_t)((at - 0x100u) >> 4);
+            t0.base[regcs] = (uint32_t)t0.seg[regcs] << 4;
+        }
+        t0.ip = at - t0.base[regcs];
+    }
+#endif
 #ifdef PROTECTED
     used = RAM_SIZE;
 #else
-    used = t0.seg[regcs] >= 0x7000 ? ALL_USED : LOW_USED;
+    used = upper ? UPPER_USED : t0.seg[regcs] >= 0x7000 ? ALL_USED : LOW_USED;
 #endif
     code_len = n_jumps = n_insns = 0;
     const unsigned count = 1 + below(24);

@@ -18,6 +18,7 @@
  *     -S        a Sound Blaster 16 (220h, IRQ 5, DMA 1 and 5) and AdLib, silent
  *     -E -M     no EMS, no XMS (default: a 64 KB EMS frame at E000, XMS)
  *     -K N      the end of conventional memory, KB (640)
+ *     -U        the program in upper memory, C0100 to F9000 (with -E)
  *     -X N      XMS, KB (all above the HMA)
  *     -Z SEED   random bytes in memory at the start (0: zeros)
  *     -b N      instructions between device services (4096, as pc_step());
@@ -526,7 +527,7 @@ bool rp2350_bios_handler(CPU *c, uint8_t id)
 static int exit_code;
 static const char *directory = ".";
 static int files[20];
-#define PSP 0x1000u
+static uint32_t PSP = 0x1000u;          /* -U: in upper memory */
 static uint32_t top_paragraph = 0x9FFFu;
 static struct { uint16_t at, size; } blocks[1024];    /* owned, sorted */
 static unsigned n_blocks;
@@ -582,7 +583,7 @@ static int host_open(const char *name, int access)
     return host_path(name, path, sizeof(path)) ? open(path, access) : -1;
 }
 /* INT 21h AH=4Eh and 4Fh: how many were found already is in the DTA */
-static uint32_t dta = PSP * 16u + 0x80u;
+static uint32_t dta;
 static char found_pattern[128];
 static bool host_find(void)
 {
@@ -1070,6 +1071,7 @@ static bool load_program(int argc, char **argv, int a)
         load_segment(regcs, PSP); XRIP_IP = 0x100; load_segment(regss, PSP); cpu->gprx[4].r32 = 0xFFFC;
     }
     load_segment(regds, PSP); load_segment(reges, PSP);
+    dta = PSP * 16u + 0x80u;
     x86_flags.value = 0x0202;
     return true;
 }
@@ -1115,6 +1117,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[a], "-J")) shuffle_every = (unsigned)atoi(argv[++a]);
         else if (!strcmp(argv[a], "-P")) policy_at = strtoul(argv[++a], NULL, 0) * 1000000ul;
 #endif
+        else if (!strcmp(argv[a], "-U")) { PSP = 0xC010u; top_paragraph = 0xF900u; }
         else if (!strcmp(argv[a], "-K")) top_paragraph = strtoul(argv[++a], NULL, 0) * 64u - 1u;
         else if (!strcmp(argv[a], "-G")) sscanf(argv[++a], "%x,%u,%u", &counter, &count_from, &count_to);
         else if (!strcmp(argv[a], "-H")) histogram = argv[++a];
