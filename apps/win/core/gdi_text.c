@@ -653,7 +653,7 @@ int WINAPI GetTextFace(HDC h, int n, LPSTR face)
 static void draw_char(wdc *dc, const wclip *c, const wreal *r, const wfont *f, int x, int y,
                       unsigned char ch, uint8_t color)
 {
-    int base = r->italic ? y + r->ascent : 0;
+    int base = r->italic ? y + r->ascent : DIB_UPRIGHT;
     if (!r->face) {
         unsigned g = glyph_of(f, ch);
         const uint8_t *src = &win_font8x16[g * CELL_H];

@@ -83,6 +83,7 @@ typedef struct picture {
     const char *text;
     char *own_text;
     uint32_t text_len;
+    uint32_t finished;          /* how often picture_finish() has done something */
     float ratio;                /* width / height, 0 any */
     struct picture *others;     /* as it is drawn in one size, or several of it in one */
     COLORREF colour;            /* of one of these */
@@ -92,7 +93,7 @@ typedef struct picture {
 void colours_make(HDC dc);
 HPALETTE colours_palette(void);         /* 0: the display has none */
 int colours_miss(COLORREF c);
-void colours_own(const COLORREF *want, int n);
+bool colours_own(const COLORREF *want, int n);
 COLORREF colours_solid(COLORREF c);     /* for an area of one colour */
 /* data: the whole file. False: it is damaged, of another kind or too large. */
 bool picture_read(picture *p, const uint8_t *data, uint32_t len);
@@ -103,6 +104,7 @@ void picture_of_text(picture *p, const char *text);     /* a drawing that is in 
 void picture_draw(HDC dc, picture *p, int x, int y, int w, int h, COLORREF colour, COLORREF under);
 void picture_tile(HDC dc, picture *p, const RECT *area, int x, int y, int w, int h, bool across, bool down,
                   COLORREF colour, COLORREF under);
+uint32_t picture_sum(const picture *p);  /* another one if it looks different */
 /* Draws what took too long while the window was painted. False: there was nothing. */
 bool picture_finish(picture *p);
 uint32_t picture_bytes(const picture *p);
@@ -213,11 +215,16 @@ int page_marked(const page *p, const char *mark);       /* its y, or -1 */
 
 /* The part of it that `clip` shows, with the point x, y at the corner */
 void page_draw(page *p, HDC dc, const RECT *clip, int x, int y);
+/* A number for each part of a window of w x h, row by row, never 0: where it is
+ * the same as before, page_draw() would draw the same. dc: to measure with. */
+enum { TILE_W = 64, TILE_H = 32 };
+void page_sums(page *p, HDC dc, int w, int h, int x, int y, uint32_t *sums);
 bool page_at(page *p, int x, int y, target *t);
 int page_anchor(page *p, const char *name);     /* its y, or -1 */
 /* The next link or field after the focus (dir 1), or before it (-1). from: y
  * where to begin without a focus. False: there is none. */
 bool page_focus(page *p, int dir, int from, target *t);
+bool node_autofocus(const node *n);     /* the page wants it to have the focus at first */
 node *page_focused(const page *p, target *t);
 void page_focus_on(page *p, node *n);    /* a link or a field; NULL: none */
 /* The field that the user is filling in: NULL then, if it goes */
@@ -252,7 +259,6 @@ const char *back_address(const page *p, int i, int *w, int *h, int *fit, COLORRE
 picture *back_picture(const page *p, int i, int *y);
 void back_set(page *p, int i, picture *pic);
 /* The next place where it is. from: 0 at first */
-bool back_place(const page *p, int i, uint32_t *from, RECT *r);
 void image_ready(page *p, const node *image);   /* its picture has come */
 int image_y(const node *image);
 bool image_tell(node *image);            /* true once: it has come, or it never will */

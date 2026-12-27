@@ -26,6 +26,7 @@ typedef struct wscroll {
     int min, max, pos;
     UINT off;                    /* EnableScrollBar's: ESB_DISABLE_LTUP, _RTDN */
     int page;                    /* what is seen at once (SetScrollInfo's); 0 not known */
+    int stale;                   /* set, but not drawn since then */
 } wscroll;
 
 typedef struct wwnd {

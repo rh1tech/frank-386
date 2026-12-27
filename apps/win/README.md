@@ -1190,6 +1190,22 @@ Not there: frames (their pages are links), WebP, other letters than those of
 Windows-1251. Pages (1 MB), pictures (2 MB), style sheets and scripts
 (1.5 MB) stay in memory for Back; cookies are forgotten when it ends.
 
+The keys: F6, Alt+D or Ctrl+L go to the address (it has the focus when WinWeb
+starts with its home page), Tab and Shift+Tab to the next link or field and
+the one before; the address is before the first and after the last one. F4 is
+the next text field, a page's `autofocus` counts, too. A text field that is
+gone to takes letters at once, Enter sends its form, ESC leaves it. Backspace
+and Alt+Left are Back, Alt+Right Forward, Alt+Home the home page. The Menu key
+and Shift+F10 open the menu of the right button for the link that has the
+focus. F1 shows them all.
+
+Only what looks different now is drawn again: for each part of the window of
+64 x 32 points there is a number made of all that is drawn there
+(`page_sums()` in `layout.c`: the same way through the page as for drawing),
+and only the parts with another number are invalidated. What is drawn goes
+into a bitmap in memory first, 64 rows at a time, and from there into the
+window; the buttons and the status line, too.
+
 `style.c` reads the style sheets, those of the page and those it links to:
 selectors up to `:is()` and `:not()`, variables, `calc()`, media queries;
 blocks, floats, positions, flexible boxes and grids are laid out. Background
@@ -1544,7 +1560,9 @@ modal dialog: to the dialog); Ctrl+Esc, or the Windows key, opens PROG98's
 Start menu; without its taskbar Ctrl+Esc (as a double click on the desktop)
 opens the Task List, `TASKMAN.EXE` or SYSTEM.INI [boot] `taskman.exe`, whose Cascade, Tile and Arrange Icons work on the desktop
 through `CascadeChildWindows`, `TileChildWindows` and
-`ArrangeIconicWindows`. With SYSTEM.INI [debug] `trace=1`,
+`ArrangeIconicWindows`. The Menu key sends WM_CONTEXTMENU to the window with the
+focus (with the look of Windows 95 Shift+F10 does, too); an edit control shows
+Undo, Cut, Copy, Paste, Delete and Select All then. With SYSTEM.INI [debug] `trace=1`,
 Ctrl+Alt+Shift+Esc writes `WINNTRAC.LOG` in the Windows directory: the last 256
 calls Win16 programs made of WINN's (the task, the caller's CS:IP, the
 call, DX:AX; one repeated from the same place counted), where their

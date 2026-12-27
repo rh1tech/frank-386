@@ -6984,6 +6984,22 @@ static void __hfa_func(fcom_net_video)(void *context, uint16_t ax, uint16_t bx,
   fcom_intcall(cpu, c->command_psp, 0x10, "FCOM network screen");
 }
 
+static void __hfa_func(fcom_net_mouse)(void *context, uint16_t registers[4])
+{
+  const fcom_net_context *c = (const fcom_net_context *)context;
+  CPU *cpu = c->cpu;
+
+  CPU_AX = registers[0];
+  CPU_BX = registers[1];
+  CPU_CX = registers[2];
+  CPU_DX = registers[3];
+  fcom_intcall(cpu, c->command_psp, 0x33, "FCOM network mouse");
+  registers[0] = CPU_AX;
+  registers[1] = CPU_BX;
+  registers[2] = CPU_CX;
+  registers[3] = CPU_DX;
+}
+
 static bool __hfa_func(fcom_net_set_clock)(void *context, const netdrv_clock *clock)
 {
   const fcom_net_context *c = (const fcom_net_context *)context;
@@ -7076,7 +7092,7 @@ __hfa_func(fcom_net_recover)(CPU *cpu, UWORD command_psp, const fcom_guest_ref &
                                fcom_net_set_clock, NULL,
                                fcom_net_open, fcom_net_read, fcom_net_write,
                                fcom_net_close, fcom_net_remove,
-                               fcom_net_key, fcom_net_video };
+                               fcom_net_key, fcom_net_video, fcom_net_mouse };
 
   if (netdrv_abandoned())
     netdrv_recover(&shell);
@@ -7100,7 +7116,7 @@ static int __hfa_func(builtin_net)(CPU *cpu, UWORD command_psp,
                                fcom_net_set_clock, time_zone,
                                fcom_net_open, fcom_net_read, fcom_net_write,
                                fcom_net_close, fcom_net_remove,
-                               fcom_net_key, fcom_net_video };
+                               fcom_net_key, fcom_net_video, fcom_net_mouse };
 
   g.errorlevel() = (UBYTE)(wifi ? netdrv_command(cpu, &shell, args)
                          : ping ? netdrv_ping(&shell, args)

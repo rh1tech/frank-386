@@ -56,6 +56,8 @@ struct netdrv_shell {
     uint16_t (*key)(void *context);
     /* INT 10h with these registers */
     void (*video)(void *context, uint16_t ax, uint16_t bx, uint16_t cx, uint16_t dx);
+    /* INT 33h with AX, BX, CX and DX, which it changes */
+    void (*mouse)(void *context, uint16_t registers[4]);
 };
 /* They return the ERRORLEVEL */
 int netdrv_command(struct CPU *cpu, const struct netdrv_shell *shell, char *args);

@@ -56,6 +56,7 @@
 
 #define TOOLS       32                  /* the height of the tool bar */
 #define BUTTON      26
+#define TOOLS_W     (4 * BUTTON + 8)    /* its buttons */
 #define LINE        24                  /* what an arrow scrolls */
 
 enum {
@@ -63,7 +64,8 @@ enum {
     IDM_BACK, IDM_FORWARD, IDM_HOME, IDM_STOP, IDM_RELOAD, IDM_SMALL, IDM_MEDIUM, IDM_LARGE,
     IDM_PICTURES, IDM_SET_HOME, IDM_ADD_MARK, IDM_EDIT_MARKS, IDM_KEYS, IDM_ABOUT, IDM_ADDRESS,
     IDM_LINK_OPEN, IDM_LINK_SAVE, IDM_LINK_COPY, IDM_PICTURE_SHOW, IDM_PICTURE_SAVE,
-    IDM_PICTURE_COPY, IDM_STYLES, IDM_SCRIPTS, IDM_MESSAGES, IDM_KEEP, IDM_KEEP_CLEAR, IDM_MARK = 200
+    IDM_PICTURE_COPY, IDM_STYLES, IDM_SCRIPTS, IDM_MESSAGES, IDM_KEEP, IDM_KEEP_CLEAR,
+    IDM_FIELD, IDM_MARK = 200
 };
 
 enum { ID_ADDRESS = 1, ID_VIEW, ID_EDITOR, ID_CHOICES };
@@ -1187,11 +1189,13 @@ static void go_typed(const char *text)
 
 static void show_title(void)
 {
-    char t[140];
+    char t[140], old[140];
     put(t, 120, here >= 0 && visits[here]->title[0] ? visits[here]->title : here_url());
     if (strcmp(t, "WinWeb"))
         append(t, sizeof(t), " - WinWeb");
-    SetWindowText(hmain, t);
+    GetWindowText(hmain, old, sizeof(old));
+    if (strcmp(t, old))
+        SetWindowText(hmain, t);
 }
 
 static void show_address(void)
@@ -1205,7 +1209,7 @@ static void tools_changed(void)
     RECT r;
     GetClientRect(hmain, &r);
     r.bottom = TOOLS;
-    r.right = 4 * BUTTON + 8;
+    r.right = TOOLS_W;
     InvalidateRect(hmain, &r, FALSE);
 }
 
@@ -1215,11 +1219,61 @@ static void work(bool on)
         return;
     working = on;
     tools_changed();
-    UpdateWindow(hmain);
+    draw_status();
 }
 
 static int most_y(void) { return now && page_height(now) > view_h ? page_height(now) - view_h : 0; }
 static int most_x(void) { return now && page_width(now) > view_w ? page_width(now) - view_w : 0; }
+
+/* What is in the window, as page_sums() gives it; 0: not known */
+static struct {
+    uint32_t *sum;
+    int across, down;
+} tiles;
+
+static uint32_t *tiles_now(int *across, int *down)
+{
+    RECT r;
+    GetClientRect(hview, &r);
+    *across = (r.right + TILE_W - 1) / TILE_W;
+    *down = (r.bottom + TILE_H - 1) / TILE_H;
+    uint32_t *const sum = now && *across && *down ?
+        (uint32_t *)malloc((size_t)(*across * *down) * sizeof(*sum)) : NULL;
+    if (sum) {
+        HDC dc = GetDC(hview);
+        page_sums(now, dc, r.right, r.bottom, at_x, at_y, sum);
+        ReleaseDC(hview, dc);
+    }
+    return sum;
+}
+
+static void tiles_forget(void)
+{
+    free(tiles.sum);
+    tiles.sum = NULL;
+}
+
+/* The page may look different now: that is drawn again, and nothing else */
+static void view_changed(void)
+{
+    int across, down;
+    uint32_t *const sum = tiles_now(&across, &down), *const was = tiles.sum;
+    if (sum && was && across == tiles.across && down == tiles.down) {
+        for (int y = 0; y < down; y++)
+            for (int x = 0, from; x < across; x++) {
+                for (from = x; x < across && sum[y * across + x] != was[y * across + x]; x++) {}
+                const RECT r = { from * TILE_W, y * TILE_H, x * TILE_W, (y + 1) * TILE_H };
+                if (x > from)
+                    InvalidateRect(hview, &r, FALSE);
+            }
+    } else {
+        InvalidateRect(hview, NULL, FALSE);
+    }
+    free(was);
+    tiles.sum = sum;
+    tiles.across = across;
+    tiles.down = down;
+}
 
 static bool scrolled, resized;          /* the scripts are to hear of it */
 static char *messages;                  /* of the page's scripts, what has not been loaded; Windows-1251 */
@@ -1234,6 +1288,9 @@ static void scroll_to(int x, int y)
     if (x == at_x && y == at_y)
         return;
     scrolled = true;
+    const bool known = now && !page_changed(now);
+    if (known)
+        view_changed();                 /* what is not drawn yet moves along */
     const int dx = at_x - x, dy = at_y - y;
     at_x = x;
     at_y = y;
@@ -1246,6 +1303,9 @@ static void scroll_to(int x, int y)
             ScrollWindow(hview, dx, dy, NULL, NULL);    /* they move with the page */
         InvalidateRect(hview, NULL, FALSE);
     }
+    tiles_forget();
+    if (known)
+        tiles.sum = tiles_now(&tiles.across, &tiles.down);
     UpdateWindow(hview);
 }
 
@@ -1264,7 +1324,8 @@ static void show(void)
     job_end();
     ReleaseDC(hview, dc);
     COLORREF own[16];
-    colours_own(own, page_colours(now, own, 16));       /* all of it is drawn again below */
+    if (colours_own(own, page_colours(now, own, 16)))
+        tiles_forget();
     const int marked = mark ? page_marked(now, mark) : -1;
     if (marked >= 0)
         at_y = marked - below;
@@ -1285,7 +1346,7 @@ static void show(void)
             MoveWindow(h, t.rect.left - at_x, (heditor ? t.rect.top : t.rect.bottom) - at_y,
                        r.right - r.left, r.bottom - r.top, TRUE);
     }
-    InvalidateRect(hview, NULL, FALSE);
+    view_changed();
     shown_at = GetTickCount();
     shown_for = shown_at - start;
 }
@@ -1317,14 +1378,6 @@ static void reveal(const RECT *r)
     if (r->left < x)
         x = r->left - 8;
     scroll_to(x, y);
-}
-
-static void redraw(const RECT *in_page)
-{
-    RECT r = *in_page;
-    OffsetRect(&r, -at_x, -at_y);
-    InflateRect(&r, 3, 3);
-    InvalidateRect(hview, &r, FALSE);
 }
 
 /* -------------------------------------------------------- fields being edited */
@@ -1395,7 +1448,7 @@ static void editor_close(bool keep)
     DestroyWindow(h);
     if (had_focus)
         SetFocus(hview);
-    InvalidateRect(hview, NULL, FALSE);
+    view_changed();
     if (telling && (changed || chosen))
         js_tell(now, "change", n, chosen ? n : NULL);   /* a list: "input" as well */
 }
@@ -1508,7 +1561,7 @@ static void activate(node *n)
     case FIELD_CHECK:
     case FIELD_RADIO:
         field_click(now, f);
-        InvalidateRect(hview, NULL, FALSE);
+        view_changed();
         break;
     case FIELD_SUBMIT:
     case FIELD_IMAGE:
@@ -1516,7 +1569,7 @@ static void activate(node *n)
         break;
     case FIELD_RESET:
         form_reset(now, field_form(now, n));
-        InvalidateRect(hview, NULL, FALSE);
+        view_changed();
         break;
     case FIELD_BUTTON:
         break;
@@ -1540,36 +1593,81 @@ static void click(node *at, int x, int y, int times)
         activate(n);
 }
 
-static void focus_next(int dir)
+static bool takes_text(const field *f)
 {
-    target old, t;
-    editor_close(true);
-    node *const last = page_focused(now, &old);
-    const bool had = last != NULL;
-    if (last && telling)
-        js_tell(now, "blur", last, NULL);
-    if (!page_focus(now, dir, at_y, &t)) {
-        page_focus_on(now, NULL);
-        InvalidateRect(hview, NULL, FALSE);
-        SetFocus(haddress);
-        return;
-    }
-    if (had)
-        InvalidateRect(hview, NULL, FALSE);
-    reveal(&t.rect);
-    InvalidateRect(hview, NULL, FALSE);
-    if (t.field) {
-        const uint8_t type = node_field(t.field)->type;
-        if (type == FIELD_TEXT || type == FIELD_PASSWORD || type == FIELD_AREA)
-            editor_open(t.field);
+    return f && (f->type == FIELD_TEXT || f->type == FIELD_PASSWORD || f->type == FIELD_AREA);
+}
+
+/* What page_focus() has found: it comes in sight, and a text field takes
+ * letters at once */
+static void focus_show(const target *t)
+{
+    reveal(&t->rect);
+    view_changed();
+    if (t->field) {
+        if (takes_text(node_field(t->field)))
+            editor_open(t->field);
         if (telling)
-            js_tell(now, "focus", t.field, NULL);
-    } else if (t.link) {
+            js_tell(now, "focus", t->field, NULL);
+    } else if (t->link) {
         char *url = (char *)malloc(URL_SIZE);
         if (url)
-            say_hover(resolve(url, base_url(), link_address(t.link)) ? url : link_address(t.link));
+            say_hover(resolve(url, base_url(), link_address(t->link)) ? url : link_address(t->link));
         free(url);
     }
+}
+
+static void focus_leave(void)
+{
+    target t;
+    editor_close(true);
+    node *const last = page_focused(now, &t);
+    if (last && telling)
+        js_tell(now, "blur", last, NULL);
+}
+
+/* The next link or field, or the one before. False: there is no more. */
+static bool focus_next(int dir)
+{
+    static int ended = -1;              /* where the page was after the last one: around it goes */
+    target t;
+    if (!now)
+        return false;
+    focus_leave();
+    const bool there = page_focus(now, dir, at_y == ended ? 0 : at_y, &t);
+    ended = -1;
+    if (there) {
+        focus_show(&t);
+    } else {
+        ended = at_y;
+        page_focus_on(now, NULL);
+        view_changed();
+    }
+    return there;
+}
+
+/* The next text field of the page, after the last one the first; `first`: only
+ * one that the page wants to have the focus */
+static void focus_text(bool first)
+{
+    target t;
+    if (!now)
+        return;
+    node *const was = first ? NULL : page_focused(now, &t);
+    if (!first)
+        focus_leave();
+    page_focus_on(now, was);
+    for (int turn = was ? 0 : 1; turn < 2; turn++) {
+        while (page_focus(now, 1, 0, &t))
+            if (t.field && takes_text(node_field(t.field)) && (!first || node_autofocus(t.field))) {
+                focus_show(&t);
+                return;
+            }
+        page_focus_on(now, NULL);
+    }
+    view_changed();
+    if (!first)
+        say("There is no text field on this page.");
 }
 
 /* ---------------------------------------------------- what the network brings */
@@ -1728,12 +1826,13 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
     /* It goes before there is a new one: with its scripts it can have nearly all
      * of the memory. Its pictures may go then, too. */
     const uint32_t old = now_id;
+    tiles_forget();
     page_free(now);
     now = NULL;
     now_id = 0;
     while (!(now = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML)) && make_room()) {}
     if (!now) {
-        InvalidateRect(hview, NULL, FALSE);
+        view_changed();
         return false;
     }
     in.kind = kind;
@@ -2418,21 +2517,10 @@ static void pictures_tell(void)
 /* It has come, or looks different now */
 static void picture_shown(const picture *p, bool new)
 {
-    RECT r;
-    int y;
-    for (node *n = NULL; (n = page_images(now, n)) != NULL; )
-        if (image_picture(n) == p) {
-            if (new)
-                image_ready(now, n);
-            if (node_place(now, n, &r))
-                redraw(&r);
-        }
-    for (int i = 0; i < page_backs(now); i++) {
-        uint32_t from = 0;
-        if (back_picture(now, i, &y) == p)
-            while (back_place(now, i, &from, &r))
-                redraw(&r);
-    }
+    for (node *n = NULL; new && (n = page_images(now, n)) != NULL; )
+        if (image_picture(n) == p)
+            image_ready(now, n);
+    view_changed();
 }
 
 /* For picture_next(): one of the page's, at y */
@@ -2546,7 +2634,8 @@ static const char home_text[] =
     "<li><a href=https://www.wikipedia.org/>Wikipedia</a>"
     "<li><a href=http://68k.news/>68k.news</a> - headlines"
     "<li><a href=https://github.com/DnCraptor/murm386>murm386</a> - this project</ul>"
-    "<p>An address goes into the line above: <b>F6</b>. Words with a space between them are "
+    "<p>An address goes into the line above, where the cursor is; from a page <b>F6</b> or <b>Alt+D</b> "
+    "goes there, and <b>Tab</b> to the links and fields of the page. Words with a space between them are "
     "searched for. <b>C:\\DIR\\X.HTM</b> is a file."
     "<p><font size=2>Pages come faster without their scripts and style sheets: the <b>View</b> menu. "
     "There are only a few megabytes for a page; the scripts of a large one may stop. The modem encrypts HTTPS, but it does not check who the server is: this is "
@@ -2555,17 +2644,22 @@ static const char home_text[] =
 static const char keys_text[] =
     "<title>Keys</title><h2>Keys</h2><table border=1 cellspacing=0 cellpadding=3>"
     "<tr><td>Arrows, PgUp, PgDn, Space, Home, End<td>Move in the page"
-    "<tr><td>Tab, Shift+Tab<td>To the next link or field, or the one before"
-    "<tr><td>Enter<td>Opens the link, fills in the field. Enter in a field sends the form"
-    "<tr><td>Backspace, Alt+Left<td>Back"
+    "<tr><td>F6, Alt+D, Ctrl+L<td>Another address: the line above the page. ESC goes back to the page"
+    "<tr><td>Tab<td>To the next link or field; after the last one to the address"
+    "<tr><td>Shift+Tab<td>To the link or field before"
+    "<tr><td>F4<td>To the next text field: a search, a name"
+    "<tr><td>Letters<td>Go into the text field that has the cursor. ESC leaves it"
+    "<tr><td>Enter<td>Opens the link, presses the button; in a text field sends the form"
+    "<tr><td>Backspace, Alt+Left<td>Back (in a text field only Alt+Left)"
     "<tr><td>Alt+Right<td>Forward again"
-    "<tr><td>F6, Ctrl+L<td>Another address"
+    "<tr><td>Alt+Home<td>The home page"
     "<tr><td>F5, Ctrl+R<td>Loads the page again"
     "<tr><td>ESC<td>Stops loading, and the scripts"
     "<tr><td>Ctrl+F, F3<td>Finds text in the page, and the next place with it"
     "<tr><td>Ctrl+D<td>A bookmark for this page"
     "<tr><td>Ctrl+O, Ctrl+S<td>Opens a file, saves the page as one"
-    "<tr><td>Right mouse button<td>What can be done with a link or a picture</table>";
+    "<tr><td>Menu key, Shift+F10, right mouse button<td>What can be done with a link, a picture or a text"
+    "<tr><td>F10, Alt<td>The menus<tr><td>F1<td>This page</table>";
 
 static void feed(const char *t) { page_data(now, t, (uint32_t)strlen(t)); }
 
@@ -3197,11 +3291,6 @@ void host_view(int to[6])
 
 void host_scroll(int x, int y) { scroll_to(x, y); }
 
-static bool takes_text(const field *f)
-{
-    return f && (f->type == FIELD_TEXT || f->type == FIELD_PASSWORD || f->type == FIELD_AREA);
-}
-
 void host_focus(node *n)
 {
     RECT r;
@@ -3215,7 +3304,7 @@ void host_focus(node *n)
         editor_close(true);
     }
     page_focus_on(now, n);
-    InvalidateRect(hview, NULL, FALSE);
+    view_changed();
 }
 
 void host_activate(node *n)
@@ -3235,7 +3324,6 @@ void host_submit(node *form, node *by)
 /* The window over it has another text now, too */
 void host_field(node *n)
 {
-    RECT r;
     if (heditor && n == page_edited(now)) {
         const int size = GetWindowTextLength(heditor) + 1;
         char *t = (char *)malloc((size_t)size);
@@ -3247,8 +3335,8 @@ void host_field(node *n)
         }
         free(t);
         typed = false;
-    } else if (node_place(now, n, &r)) {
-        redraw(&r);
+    } else {
+        view_changed();
     }
 }
 
@@ -3873,6 +3961,9 @@ static void run(void)
             if (page_changed(now))
                 show();
             page_place(how);            /* it may be elsewhere now */
+            target t;
+            if (how == NEW && !at_y && GetFocus() == hview && !page_focused(now, &t))
+                focus_text(true);
         }
         if (loaded || came_more) {
             texts_rest();
@@ -3915,7 +4006,7 @@ static void find(bool again)
     else
         MessageBox(hfind ? hfind : hmain, again ? "There is no other place with this text." :
                    "The text is not on this page.", "WinWeb", MB_OK | MB_ICONINFORMATION);
-    InvalidateRect(hview, NULL, FALSE);
+    view_changed();
 }
 
 static void to_clipboard(const char *t)
@@ -4126,6 +4217,9 @@ static void link_wish(const char *address, int how)
 
 static void command(int id)
 {
+    if (GetFocus() == haddress && (id == IDM_BACK || id == IDM_FORWARD || id == IDM_HOME ||
+                                   id == IDM_RELOAD || id == IDM_KEYS || id == IDM_FIELD || id >= IDM_MARK))
+        SetFocus(hview);                /* it is about the page, and the address may be another one then */
     if (id >= IDM_MARK && id < IDM_MARK + MAX_MARKS) {
         mark_open(id - IDM_MARK);
         return;
@@ -4277,6 +4371,9 @@ static void command(int id)
         SetFocus(haddress);
         SendMessage(haddress, EM_SETSEL, 0, MAKELPARAM(0, -1));
         break;
+    case IDM_FIELD:
+        focus_text(false);
+        break;
     case IDM_LINK_OPEN:
         if (menu_target.link)
             go(link_address(menu_target.link), NULL, NEW);
@@ -4308,8 +4405,20 @@ static void command(int id)
 
 /* ----------------------------------------------------- the window of the page */
 
+/* Part of the page, r, into a DC that has x, y of the page at 0, 0 */
+static void view_draw(HDC dc, const RECT *r, int x, int y)
+{
+    SetBkColor(dc, now ? colours_solid(page_back(now)) : RGB(255, 255, 255));
+    ExtTextOut(dc, 0, 0, ETO_OPAQUE, r, NULL, 0, NULL);
+    if (now)
+        page_draw(now, dc, r, x, y);
+}
+
+/* Not straight into the window, where one would see it come: the background
+ * first, then what is on it */
 static void view_paint(HWND h)
 {
+    enum { ROWS = 2 * TILE_H };
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
     const HPALETTE palette = colours_palette();
@@ -4318,10 +4427,28 @@ static void view_paint(HWND h)
         old = SelectPalette(dc, palette, FALSE);
         RealizePalette(dc);
     }
-    SetBkColor(dc, now ? colours_solid(page_back(now)) : RGB(255, 255, 255));
-    ExtTextOut(dc, 0, 0, ETO_OPAQUE, &ps.rcPaint, NULL, 0, NULL);
-    if (now)
-        page_draw(now, dc, &ps.rcPaint, at_x, at_y);
+    const RECT *const all = &ps.rcPaint;
+    const int left = all->left & ~7, width = all->right - left;
+    HDC mem = all->right > all->left && all->bottom > all->top ? CreateCompatibleDC(dc) : 0;
+    HBITMAP rows = mem ? CreateCompatibleBitmap(dc, width, ROWS) : 0;
+    if (rows) {
+        const HGDIOBJ was = SelectObject(mem, rows);
+        if (palette)
+            SelectPalette(mem, palette, FALSE);
+        for (int top = all->top / ROWS * ROWS; top < all->bottom; top += ROWS) {
+            const RECT r = { all->left, top, all->right, top + ROWS }, in = { 0, 0, width, ROWS };
+            if (!RectVisible(dc, &r))
+                continue;
+            view_draw(mem, &in, at_x + left, at_y + top);
+            BitBlt(dc, left, top, width, ROWS, mem, 0, 0, SRCCOPY);
+        }
+        SelectObject(mem, was);
+        DeleteObject(rows);
+    } else {
+        view_draw(dc, all, at_x, at_y);
+    }
+    if (mem)
+        DeleteDC(mem);
     if (old)
         SelectPalette(dc, old, TRUE);
     EndPaint(h, &ps);
@@ -4354,6 +4481,22 @@ static void view_menu_at(int x, int y)
     ClientToScreen(hview, &pt);
     TrackPopupMenu(m, TPM_LEFTALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hmain, NULL);
     DestroyMenu(m);
+}
+
+/* The Menu key: for the link or field that has the focus */
+static void view_menu(void)
+{
+    target t;
+    int x = 8, y = 8;
+    editor_close(true);
+    if (now && page_focused(now, &t)) {
+        const int left = t.rect.left - at_x + 4, middle = (t.rect.top + t.rect.bottom) / 2 - at_y;
+        if (left >= 0 && left < view_w && middle >= 0 && middle < view_h) {
+            x = left;
+            y = middle;
+        }
+    }
+    view_menu_at(x, y);
 }
 
 static void view_hover(int x, int y)
@@ -4424,9 +4567,9 @@ static bool view_key(int vk)
     case VK_END:
         scroll_to(at_x, most_y());
         break;
-    case VK_TAB:
-        if (now)
-            focus_next(shift ? -1 : 1);
+    case VK_TAB:                        /* the address is before the first and after the last */
+        if (!focus_next(shift ? -1 : 1))
+            command(IDM_ADDRESS);
         break;
     case VK_RETURN:
         if (now && (n = page_focused(now, &t)) != NULL)
@@ -4513,6 +4656,9 @@ static LRESULT CALLBACK ViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         editor_close(true);
         view_menu_at(x, y);
         return 0;
+    case WM_CONTEXTMENU:                /* only from the keyboard */
+        view_menu();
+        return 0;
     case WM_COMMAND:
         if ((heditor && (HWND)LOWORD(lp) == heditor && HIWORD(lp) == EN_KILLFOCUS) ||
             (hchoices && (HWND)LOWORD(lp) == hchoices && HIWORD(lp) == LBN_KILLFOCUS))
@@ -4523,8 +4669,9 @@ static LRESULT CALLBACK ViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         else if (heditor && (HWND)LOWORD(lp) == heditor && HIWORD(lp) == EN_CHANGE)
             typed = true;
         return 0;
-    case WM_USER:
-        editor_close(true);
+    case WM_USER:                       /* not one that has been opened since */
+        if (HIWORD(lp) == LBN_SELCHANGE || (GetFocus() != heditor && GetFocus() != hchoices))
+            editor_close(true);
         return 0;
     default:
         break;
@@ -4552,6 +4699,7 @@ static bool field_key(HWND h, int vk)
             command(IDM_STOP);
         } else if (vk == VK_TAB) {
             SetFocus(hview);
+            focus_next(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
         } else {
             return false;
         }
@@ -4561,7 +4709,8 @@ static bool field_key(HWND h, int vk)
         return false;
     field *const f = node_field(page_edited(now));
     if (vk == VK_TAB) {
-        focus_next(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+        if (!focus_next(GetKeyState(VK_SHIFT) < 0 ? -1 : 1))
+            command(IDM_ADDRESS);
     } else if (vk == VK_ESCAPE) {
         editor_close(false);
     } else if (vk == VK_RETURN && f->type != FIELD_AREA) {
@@ -4656,14 +4805,9 @@ static bool button_works(int i)
     return i == 0 ? here > 0 : i == 1 ? here + 1 < visit_count : true;
 }
 
-static void main_paint(HWND h)
+static void buttons_draw(HDC dc)
 {
-    PAINTSTRUCT ps;
-    RECT r;
-    HDC dc = BeginPaint(h, &ps);
-    GetClientRect(h, &r);
-    box(dc, 0, 0, r.right, TOOLS - 1, COLOR_BTNFACE);
-    box(dc, 0, TOOLS - 1, r.right, 1, COLOR_WINDOWFRAME);
+    box(dc, 0, 0, TOOLS_W, TOOLS - 1, COLOR_BTNFACE);
     for (int i = 0; i < 4; i++) {
         const int x = 4 + i * BUTTON, y = 3, down = i == button_down && button_in;
         const int w = BUTTON - 1;
@@ -4681,9 +4825,58 @@ static void main_paint(HWND h)
                         sign[row][from] == '.' ? COLOR_BTNHIGHLIGHT : colour);
             }
     }
-    const int top = r.bottom - line_height;
-    box(dc, 0, top, r.right, 1, COLOR_WINDOWFRAME);
-    status_text(dc, hover[0] ? hover : status);
+}
+
+static void status_draw(HDC dc)
+{
+    RECT r;
+    status_rect(&r);
+    box(dc, 0, r.top, r.right, 1, COLOR_WINDOWFRAME);
+    const char *const t = hover[0] ? hover : status;
+    status_text(dc, t);
+    if (!working) {                     /* there is time to learn the keys */
+        static const char hint[] = "F6: address   Tab: links and fields   F1: keys";
+        const HGDIOBJ old = SelectObject(dc, small_font);
+        const int wide = LOWORD(GetTextExtent(dc, hint, sizeof(hint) - 1));
+        if (LOWORD(GetTextExtent(dc, t, (int)strlen(t))) + wide + 40 < r.right)
+            TextOut(dc, r.right - wide - 6, r.top + 3, hint, sizeof(hint) - 1);
+        SelectObject(dc, old);
+    }
+}
+
+/* These change often: not one thing after the other in the window */
+static void draw_whole(HDC dc, const RECT *r, void (*draw)(HDC dc))
+{
+    if (!RectVisible(dc, r))
+        return;
+    const int w = r->right - r->left, h = r->bottom - r->top;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP all = mem ? CreateCompatibleBitmap(dc, w, h) : 0;
+    if (all) {
+        const HGDIOBJ was = SelectObject(mem, all);
+        SetViewportOrg(mem, -r->left, -r->top);
+        draw(mem);
+        BitBlt(dc, r->left, r->top, w, h, mem, r->left, r->top, SRCCOPY);
+        SelectObject(mem, was);
+        DeleteObject(all);
+    } else {
+        draw(dc);
+    }
+    if (mem)
+        DeleteDC(mem);
+}
+
+static void main_paint(HWND h)
+{
+    const RECT buttons = { 0, 0, TOOLS_W, TOOLS - 1 };
+    PAINTSTRUCT ps;
+    RECT r;
+    HDC dc = BeginPaint(h, &ps);
+    draw_whole(dc, &buttons, buttons_draw);
+    status_rect(&r);
+    draw_whole(dc, &r, status_draw);
+    box(dc, TOOLS_W, 0, r.right - TOOLS_W, TOOLS - 1, COLOR_BTNFACE);
+    box(dc, 0, TOOLS - 1, r.right, 1, COLOR_WINDOWFRAME);
     EndPaint(h, &ps);
 }
 
@@ -4873,8 +5066,9 @@ static void menu_make(void)
     m = popup(bar, "&Go");
     AppendMenu(m, MF_STRING, IDM_BACK, "&Back\tAlt+Left");
     AppendMenu(m, MF_STRING, IDM_FORWARD, "&Forward\tAlt+Right");
-    AppendMenu(m, MF_STRING, IDM_HOME, "&Home Page");
+    AppendMenu(m, MF_STRING, IDM_HOME, "&Home Page\tAlt+Home");
     AppendMenu(m, MF_STRING, IDM_ADDRESS, "&Address\tF6");
+    AppendMenu(m, MF_STRING, IDM_FIELD, "Text F&ield\tF4");
     AppendMenu(m, MF_SEPARATOR, 0, NULL);
     AppendMenu(m, MF_STRING, IDM_SET_HOME, "&Use This Page as Home Page");
     marks_menu = popup(bar, "&Bookmarks");
@@ -4882,7 +5076,7 @@ static void menu_make(void)
     AppendMenu(marks_menu, MF_STRING, IDM_EDIT_MARKS, "&Edit...");
     AppendMenu(marks_menu, MF_SEPARATOR, 0, NULL);
     m = popup(bar, "&Help");
-    AppendMenu(m, MF_STRING, IDM_KEYS, "&Keys");
+    AppendMenu(m, MF_STRING, IDM_KEYS, "&Keys\tF1");
     AppendMenu(m, MF_SEPARATOR, 0, NULL);
     AppendMenu(m, MF_STRING, IDM_ABOUT, "&About WinWeb...");
 }
@@ -4890,6 +5084,8 @@ static void menu_make(void)
 int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
 {
     static const ACCEL_N accelerators[] = {
+        { FVIRTKEY, VK_F1, IDM_KEYS }, { FVIRTKEY, VK_F4, IDM_FIELD },
+        { FVIRTKEY | FALT, 'D', IDM_ADDRESS }, { FVIRTKEY | FALT, VK_HOME, IDM_HOME },
         { FVIRTKEY, VK_F3, IDM_FIND_NEXT }, { FVIRTKEY, VK_F5, IDM_RELOAD },
         { FVIRTKEY, VK_F6, IDM_ADDRESS }, { FVIRTKEY | FCONTROL, 'O', IDM_OPEN },
         { FVIRTKEY | FCONTROL, 'S', IDM_SAVE }, { FVIRTKEY | FCONTROL, 'F', IDM_FIND },
@@ -4978,6 +5174,7 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
             go_typed(cmd);
     } else {
         go_home();
+        SetFocus(haddress);             /* where one goes from here is not known yet */
     }
     if (!wanted.url)
         go_home();

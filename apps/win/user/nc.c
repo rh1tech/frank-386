@@ -662,20 +662,30 @@ static int track_box(wwnd *w, int hit)
 
 /* ---------------------------------------------------------------- scroll bars */
 
+/* Programs set it again and again, also as it is: that must not be seen */
+static void scroll_draw(wwnd *w, int bar, int redraw)
+{
+    wscroll *s = bar_info(w, bar);
+    if (!redraw || !s->stale || !user_is_visible(w))
+        return;
+    HDC dc = user_get_dc(w, 1, NULL);
+    draw_scrollbar(dc, w, bar, 0);
+    ReleaseDC(w->h, dc);
+    s->stale = 0;
+}
+
 void user_scroll_set(wwnd *w, int bar, int min, int max, int pos, int redraw)
 {
     wscroll *s = bar_info(w, bar);
-    s->min = min;
-    s->max = max;
     if (pos < min) pos = min;
     if (pos > max) pos = max;
+    if (s->min != min || s->max != max || s->pos != pos)
+        s->stale = 1;
+    s->min = min;
+    s->max = max;
     s->pos = pos;
     if (bar == SB_CTL) {
-        if (redraw && user_is_visible(w)) {
-            HDC dc = user_get_dc(w, 1, NULL);
-            draw_scrollbar(dc, w, SB_CTL, 0);
-            ReleaseDC(w->h, dc);
-        }
+        scroll_draw(w, bar, redraw);
         return;
     }
     DWORD bit = bar == SB_VERT ? WS_VSCROLL : WS_HSCROLL;
@@ -689,11 +699,8 @@ void user_scroll_set(wwnd *w, int bar, int min, int max, int pos, int redraw)
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         return;
     }
-    if (redraw && (w->style & bit) && user_is_visible(w)) {
-        HDC dc = user_get_dc(w, 1, NULL);
-        draw_scrollbar(dc, w, bar, 0);
-        ReleaseDC(w->h, dc);
-    }
+    if (w->style & bit)
+        scroll_draw(w, bar, redraw);
 }
 
 int WINAPI SetScrollPos(HWND h, int bar, int pos, BOOL redraw)

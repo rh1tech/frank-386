@@ -170,6 +170,15 @@ static struct web {
     uint8_t video_page;
     uint32_t row_at[HEIGHT_MAX], shown;
     char message[WIDTH + 1u];
+    const struct hint *hints;           /* what the last line shows of keys, or NULL */
+    uint32_t hints_at;
+    uint16_t left;                      /* the text field that ESC has left: Tab goes on there */
+    uint32_t caret;                     /* where a click was in a text field, or NONE */
+    /* The mouse. x, y: of its last click */
+    bool mouse, pointer;                /* there is one; it is shown */
+    bool repeats;                       /* the click goes on while the button is down */
+    uint8_t buttons;
+    uint32_t mouse_x, mouse_y, next_mouse, next_repeat;
     char input[TEXT_SIZE];              /* CP866 */
     char find[64];
     uint32_t found, found_at, found_len;    /* row, column */
@@ -1785,6 +1794,13 @@ static const dos_net_html_events text_events = { on_text, NULL, NULL };
 
 /* ---- The screen --------------------------------------------------------- */
 
+/* ASCII or CP866; the others have 0x100 and their scan code */
+enum { KEY_F1 = 0x13B, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10,
+       KEY_HOME = 0x147, KEY_UP, KEY_PAGE_UP, KEY_LEFT = 0x14B, KEY_RIGHT = 0x14D,
+       KEY_END = 0x14F, KEY_DOWN, KEY_PAGE_DOWN, KEY_DELETE = 0x153, KEY_BACK_TAB = 0x10F,
+       KEY_ALT_LEFT = 0x19B, KEY_ALT_RIGHT = 0x19D, KEY_CLICK = 0x200,
+       KEY_ESC = 27, KEY_ENTER = 13, KEY_TAB = 9, KEY_BACKSPACE = 8 };
+
 static uint8_t colour(uint8_t style, bool selected)
 {
     static const uint8_t colours[] = { 0x07, 0x0F, 0x0E, 0x0B, 0x03, 0x17, 0x70, 0x30, 0x60 };
@@ -1794,8 +1810,29 @@ static uint8_t colour(uint8_t style, bool selected)
     return (w->mono ? mono : colours)[style];
 }
 
+/* INT 33h; r: AX to DX. The pointer is a cell of the screen that the driver
+ * has changed: it goes before anything is drawn, read_key() shows it again. */
+static void mouse(uint16_t r[4], unsigned ax, unsigned bx)
+{
+    r[0] = (uint16_t)ax;
+    r[1] = (uint16_t)bx;
+    r[2] = r[3] = 0;
+    w->shell->mouse(w->shell->context, r);
+}
+
+static void show_pointer(bool show)
+{
+    uint16_t r[4];
+    if (!w->mouse || w->pointer == show)
+        return;
+    w->pointer = show;
+    mouse(r, show ? 1 : 2, 0);
+}
+
 static void screen_put(uint32_t x, uint32_t y, uint8_t ch, uint8_t attribute)
 {
+    if (w->pointer)
+        show_pointer(false);
     pstore16(w->video + 2u * (y * WIDTH + x), (uint16_t)(attribute << 8 | glyph(ch)));
 }
 
@@ -1875,20 +1912,107 @@ static void draw_row(uint32_t y, uint32_t at)
     screen_text(x, y, WIDTH - x, "", colour(STYLE_TEXT, false));
 }
 
+/* What a click can stand for in the first and the last line: a key */
+struct button {
+    uint8_t x, width;
+    uint16_t key;
+};
+
+/* Those of the first line */
+static unsigned title_buttons(struct button b[4])
+{
+    const struct visit *v = here();
+    unsigned n = 0;
+    uint8_t x = 1;
+    if (w->now) {
+        b[n++] = (struct button){ x, 7, KEY_BACKSPACE };
+        x += 8;
+    }
+    if (w->now + 1u < w->visits)
+        b[n++] = (struct button){ x, 5, KEY_F8 };
+    if (w->shown && (v->top != first_row(v) || next_row(v, w->row_at[w->shown - 1u]) != NONE)) {
+        b[n++] = (struct button){ WIDTH - 7u, 3, KEY_PAGE_UP };
+        b[n++] = (struct button){ WIDTH - 4u, 3, KEY_PAGE_DOWN };
+    }
+    return n;
+}
+
 static void draw_title(void)
 {
     const struct visit *v = here();
+    struct button b[4];
+    uint32_t from = 1, to = WIDTH - 1u;
     char right[16] = "";
     const uint32_t last = w->shown ? w->row_at[w->shown - 1u] : 0;
     if (v->size && next_row(v, last) != NONE)
         snprintf(right, sizeof(right), " %u%%", (unsigned)(last * 100ull / v->size));
     else if (v->size && v->top != first_row(v))
         snprintf(right, sizeof(right), " End");
+    for (unsigned i = 0, n = title_buttons(b); i < n; ++i) {
+        const bool scrolls = b[i].key == KEY_PAGE_UP || b[i].key == KEY_PAGE_DOWN;
+        screen_text(b[i].x, 0, b[i].width, b[i].key == KEY_BACKSPACE ? "[\x11" "Bksp]" :
+                    b[i].key == KEY_F8 ? "[\x10" "F8]" : b[i].key == KEY_PAGE_UP ? "[\x1E]" : "[\x1F]",
+                    colour(STYLE_BAR, false));
+        if (!scrolls)
+            from = b[i].x + b[i].width + 1u;
+        else if (b[i].x < to)
+            to = b[i].x;
+    }
     const uint32_t n = (uint32_t)strlen(right);
     screen_put(0, 0, ' ', colour(STYLE_BAR, false));
-    screen_text(1, 0, WIDTH - 2u - n, v->title[0] ? v->title : v->address,
+    screen_put(from - 1u, 0, ' ', colour(STYLE_BAR, false));
+    screen_text(from, 0, to - n - from, v->title[0] ? v->title : v->address,
                 colour(STYLE_BAR, false));
-    screen_text(WIDTH - 1u - n, 0, n + 1u, right, colour(STYLE_BAR, false));
+    screen_text(to - n, 0, n, right, colour(STYLE_BAR, false));
+    screen_put(WIDTH - 1u, 0, ' ', colour(STYLE_BAR, false));
+}
+
+/* The keys that the last line shows: alone, and beside what Enter does */
+struct hint {
+    uint16_t key;
+    const char *text;
+};
+
+static const struct hint page_hints[] = {
+    { KEY_F1, "F1 Help  " }, { KEY_F6, "F6 Address  " }, { KEY_F7, "F7 Find  " },
+    { KEY_LEFT, "\x1B" }, { KEY_RIGHT, "\x1A Links  " }, { KEY_ENTER, "Enter Open  " },
+    { KEY_BACKSPACE, "Backspace Back  " }, { KEY_F10, "F10 Exit" }, { 0, NULL }
+};
+static const struct hint field_hints[] = {
+    { KEY_ENTER, "Enter Send  " }, { KEY_TAB, "Tab Next  " }, { KEY_BACK_TAB, "Shift+Tab Previous  " },
+    { KEY_ESC, "ESC Leave  " }, { KEY_F6, "F6 Address  " }, { KEY_ALT_LEFT, "Alt+\x1B Back" },
+    { 0, NULL }
+};
+
+static const struct hint more_hints[] = {
+    { KEY_LEFT, "\x1B" }, { KEY_RIGHT, "\x1A Links  " }, { KEY_F6, "F6 Address  " },
+    { KEY_F1, "F1 Help" }, { 0, NULL }
+};
+
+static bool is_text(const struct field *f)
+{
+    return f->type == FIELD_TEXT || f->type == FIELD_PASSWORD;
+}
+
+/* The key that a place in the first or the last line stands for, or 0 */
+static unsigned key_at(uint32_t x, uint32_t y)
+{
+    struct button b[4];
+    if (!y)
+        for (unsigned i = 0, n = title_buttons(b); i < n; ++i)
+            if (x - b[i].x < b[i].width)
+                return b[i].key;
+    if (y == w->height - 1u) {
+        uint32_t from = w->hints_at;
+        for (const struct hint *h = w->hints; h && h->text; from += (uint32_t)strlen(h++->text)) {
+            uint32_t n = (uint32_t)strlen(h->text);
+            while (h->text[n - 1u] == ' ')
+                --n;
+            if (x - from < n)
+                return h->key;
+        }
+    }
+    return 0;
 }
 
 /* The last line: a message, how the loading goes on, or where a link leads */
@@ -1898,6 +2022,8 @@ static void draw_status(void)
     char text[WIDTH + 1u];
     uint32_t received, speed;
     text[0] = 0;
+    w->hints = page_hints;
+    w->hints_at = 1;
     if (w->message[0]) {
         snprintf(text, sizeof(text), "%s", w->message);
     } else if (w->loading && w->begun) {
@@ -1910,18 +2036,33 @@ static void draw_status(void)
                  (unsigned)(received / 1024u), total, (unsigned)(speed / 1024u));
     } else if (v->selected && w->shown) {
         const uint32_t at = find_object(v, v->selected, w->row_at[w->shown - 1u]);
-        if (at != NONE && record(v, at)->kind == REC_LINK)
-            show_utf8(text, sizeof(text), (const char *)(record(v, at) + 1));
-        else if (at != NONE)
-            snprintf(text, sizeof(text), field_of(v, at)->type == FIELD_TEXT ||
-                     field_of(v, at)->type == FIELD_PASSWORD ? "Enter: write here" :
-                     field_of(v, at)->type == FIELD_SELECT ? "Enter: choose with Up and Down" :
-                     field_of(v, at)->type == FIELD_SUBMIT ? "Enter: send the form" :
-                     "Enter: change");
+        if (at != NONE && record(v, at)->kind == REC_LINK) {
+            strcpy(text, "Enter: ");
+            show_utf8(text + 7, sizeof(text) - 7u, (const char *)(record(v, at) + 1));
+        } else if (at != NONE && is_text(field_of(v, at))) {
+            w->hints = field_hints;
+        } else if (at != NONE) {
+            snprintf(text, sizeof(text), field_of(v, at)->type == FIELD_SELECT ?
+                     "Enter: choose with Up and Down" : field_of(v, at)->type == FIELD_SUBMIT ?
+                     "Enter: send the form" : "Enter: change");
+        }
+        if (text[0]) {
+            uint32_t n = 0;
+            for (const struct hint *h = more_hints; h->text; ++h)
+                n += (uint32_t)strlen(h->text);
+            w->hints = more_hints;
+            w->hints_at = WIDTH - 1u - n;
+        }
     }
-    if (!text[0])
-        snprintf(text, sizeof(text), "F1 Help  F6 Address  F7 Find  Tab Link  Enter Open  "
-                 "Backspace Back  F10 Exit");
+    const uint32_t len = (uint32_t)strlen(text);
+    if (len && (w->hints != more_hints || len + 3u > w->hints_at))
+        w->hints = NULL;
+    if (w->hints) {
+        memset(text + len, ' ', w->hints_at - 1u - len);
+        text[w->hints_at - 1u] = 0;
+        for (const struct hint *h = w->hints; h->text; ++h)
+            strcat(text, h->text);
+    }
     screen_put(0, w->height - 1u, ' ', colour(STYLE_BAR, false));
     screen_text(1, w->height - 1u, WIDTH - 1u, text, colour(STYLE_BAR, false));
 }
@@ -1975,33 +2116,58 @@ static void say(const char *text)
 
 /* ---- Keys --------------------------------------------------------------- */
 
-/* ASCII or CP866; the others have 0x100 and their scan code */
-enum { KEY_F1 = 0x13B, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10,
-       KEY_HOME = 0x147, KEY_UP, KEY_PAGE_UP, KEY_LEFT = 0x14B, KEY_RIGHT = 0x14D,
-       KEY_END = 0x14F, KEY_DOWN, KEY_PAGE_DOWN, KEY_DELETE = 0x153, KEY_BACK_TAB = 0x10F,
-       KEY_ESC = 27, KEY_ENTER = 13, KEY_TAB = 9, KEY_BACKSPACE = 8 };
+/* KEY_CLICK for the left button, the way back for the right one, or 0 */
+static unsigned read_mouse(void)
+{
+    uint16_t r[4];
+    if (!w->mouse || !expired(w->next_mouse))
+        return 0;
+    w->next_mouse = deadline(10);
+    show_pointer(true);
+    mouse(r, 5, 0);                     /* how often the left one was pressed, and where */
+    const uint8_t was = w->buttons;
+    w->buttons = (uint8_t)r[0];
+    if (r[1]) {
+        w->mouse_x = r[2] >> 3;
+        w->mouse_y = r[3] >> 3;
+        w->repeats = false;
+        w->next_repeat = deadline(400);
+        return KEY_CLICK;
+    }
+    if (w->repeats && (w->buttons & 1u) && expired(w->next_repeat)) {
+        w->next_repeat = deadline(250);
+        return KEY_CLICK;
+    }
+    return w->buttons & ~was & 2u ? KEY_ALT_LEFT : 0;
+}
 
 static unsigned read_key(void)
 {
     const uint16_t key = w->shell->key(w->shell->context);
     const uint8_t ch = (uint8_t)key, scan = (uint8_t)(key >> 8);
-    if (key && (!ch || (ch == 0xE0 && scan >= 0x47 && scan <= 0x53)))
-        return 0x100u | scan;
-    return ch;
+    if (!key)
+        return read_mouse();
+    /* The grey keys have E0h; so has a letter, but no such scan code */
+    return !ch || (ch == 0xE0 && scan >= 0x47) ? 0x100u | scan : ch;
 }
 
 static unsigned wait_key(void)
 {
-    unsigned key;
-    while (!(key = read_key())) {}
+    unsigned key = w->pending;          /* the one that stopped the loading */
+    w->pending = 0;
+    while (!key)
+        key = read_key();
     return key;
 }
 
-/* A line of text to edit, at x, y. Returns the key that ended it. */
-static unsigned edit(char *text, uint32_t size, uint32_t x, uint32_t y, uint32_t width, bool secret)
+/* A line of text to edit, at x, y. Returns the key that ended it: one that
+ * does nothing here. caret: where to begin and, afterwards, where it was;
+ * NONE: at the end, and the first letter replaces it all. */
+static unsigned edit(char *text, uint32_t size, uint32_t x, uint32_t y, uint32_t width, bool secret,
+                     uint32_t *caret)
 {
-    uint32_t len = (uint32_t)strlen(text), at = len, from = 0;
-    bool untouched = true;              /* the first letter replaces it all */
+    uint32_t len = (uint32_t)strlen(text), at = *caret < len ? *caret : len, from = 0;
+    bool untouched = *caret == NONE;
     const uint8_t attribute = colour(STYLE_FIELD, false);
     for (;;) {
         if (at < from)
@@ -2014,13 +2180,18 @@ static unsigned edit(char *text, uint32_t size, uint32_t x, uint32_t y, uint32_t
         show_cursor(x + at - from, y);
         const unsigned key = wait_key();
         switch (key) {
+        case KEY_CLICK:
+            if (w->mouse_y == y && w->mouse_x - x < width) {
+                at = from + w->mouse_x - x;
+                at = at < len ? at : len;
+                break;
+            }
+            /* fall through */
         case KEY_ENTER:
         case KEY_ESC:
         case KEY_TAB:
-        case KEY_BACK_TAB:
-        case KEY_UP:
-        case KEY_DOWN:
             hide_cursor();
+            *caret = at;
             return key;
         case KEY_LEFT:  at -= at != 0; break;
         case KEY_RIGHT: at += at != len; break;
@@ -2039,7 +2210,12 @@ static unsigned edit(char *text, uint32_t size, uint32_t x, uint32_t y, uint32_t
             --len;
             break;
         default:
-            if (key < ' ' || key == 0x7F || key > 0xFF)
+            if (key > 0xFF) {
+                hide_cursor();
+                *caret = untouched ? NONE : at;
+                return key;
+            }
+            if (key < ' ' || key == 0x7F)
                 break;
             if (untouched) {
                 at = len = 0;
@@ -2062,9 +2238,10 @@ static bool ask(const char *question, uint32_t size)
     screen_text(0, w->height - 1u, WIDTH, "", colour(STYLE_BAR, false));
     screen_text(1, w->height - 1u, n, question, colour(STYLE_BAR, false));
     unsigned key;
+    uint32_t caret = NONE;
     do
-        key = edit(w->input, size, n, w->height - 1u, WIDTH - n - 1u, false);
-    while (key != KEY_ENTER && key != KEY_ESC);
+        key = edit(w->input, size, n, w->height - 1u, WIDTH - n - 1u, false, &caret);
+    while (key != KEY_ENTER && key != KEY_ESC && key != KEY_CLICK && key != KEY_ALT_LEFT);
     w->message[0] = 0;
     draw_status();
     return key == KEY_ENTER;
@@ -2111,7 +2288,8 @@ static bool on_screen(uint16_t object)
 static uint16_t neighbour(bool back)
 {
     const struct visit *v = here();
-    const uint16_t selected = on_screen(v->selected) ? v->selected : 0;
+    const uint16_t selected = on_screen(v->selected) ? v->selected :
+                              on_screen(w->left) ? w->left : 0;
     uint16_t before = 0;
     bool passed = !selected;
     for (uint32_t y = 0; y < w->shown; ++y) {
@@ -2155,6 +2333,31 @@ static void select_next(bool back)
     draw();
 }
 
+/* What the last click was on: a link or field, or 0; with its first column */
+static uint16_t clicked(uint32_t *column)
+{
+    if (!w->mouse_y || w->mouse_y > w->shown)
+        return 0;
+    const struct record *r = record(here(), w->row_at[w->mouse_y - 1u]);
+    const struct span *s = (const struct span *)(r + 1);
+    for (unsigned i = 0; i < r->count; ++i)
+        if (w->mouse_x - s[i].column < s[i].length) {
+            *column = s[i].column;
+            return s[i].object;
+        }
+    return 0;
+}
+
+/* A click on one of the keys that the first and the last line show is that key */
+static unsigned translate(unsigned key)
+{
+    if (key != KEY_CLICK)
+        return key;
+    const unsigned stands_for = key_at(w->mouse_x, w->mouse_y);
+    w->repeats = stands_for == KEY_PAGE_UP || stands_for == KEY_PAGE_DOWN;
+    return stands_for ? stands_for : key;
+}
+
 /* True: the key moves in the page, also while it is loaded */
 static bool move_key(unsigned key)
 {
@@ -2168,7 +2371,9 @@ static bool move_key(unsigned key)
     case KEY_PAGE_UP:   scroll(-page); break;
     case KEY_HOME:      scroll(-0x7FFFFFFF); break;
     case KEY_END:       scroll(0x7FFFFFFF); break;
+    case KEY_RIGHT:
     case KEY_TAB:       select_next(false); return true;
+    case KEY_LEFT:
     case KEY_BACK_TAB:  select_next(true); return true;
     default:            return false;
     }
@@ -2277,6 +2482,8 @@ static void start_page(int charset, bool plain)         /* -1: not known */
             w->pages_used = w->visit[i].at + w->visit[i].size;
     v = here();
     memset(v, 0, sizeof(*v));
+    w->left = 0;
+    w->caret = NONE;
     v->at = w->pages_used;
     v->base = v->top = NONE;
     w->found = NONE;
@@ -2418,7 +2625,8 @@ static bool on_wait(void *context)
     (void)context;
     if (w->pending)
         return true;
-    const unsigned key = read_key();
+    uint32_t column;
+    const unsigned pressed = read_key(), key = translate(pressed);
     if (expired(w->next_status)) {
         w->next_status = deadline(500);
         if (w->begun)
@@ -2434,9 +2642,9 @@ static bool on_wait(void *context)
         w->message[0] = 0;
     if (w->visits && move_key(key))
         return false;
-    if (key != KEY_F10 && (!w->begun || !w->page))
+    if ((key != KEY_F10 && (!w->begun || !w->page)) || (key == KEY_CLICK && !clicked(&column)))
         return false;                   /* only ESC stops that */
-    w->pending = key;
+    w->pending = pressed;
     return true;
 }
 
@@ -2504,24 +2712,30 @@ static const char start_text[] =
     "<title>WEB</title><h1>WEB</h1>"
     "<p>A text browser: no pictures, scripts and logins. The modem encrypts HTTPS, but it does "
     "not check who the server is. DOS programs have the network again after WEB ends."
-    "<form action=https://lite.duckduckgo.com/lite/><p>Search the web: <input name=q size=40> "
-    "<input type=submit value=Search></form>"
+    "<form><p><input name=q size=50> <input type=submit value=Go><br>"
+    "An address, or words to search the web for</form>"
     "<ul><li><a href=https://lite.duckduckgo.com/lite/>DuckDuckGo Lite</a> - search"
     "<li><a href=http://frogfind.com/>FrogFind</a> - search, and pages made simple"
     "<li><a href=https://www.wikipedia.org/>Wikipedia</a>"
     "<li><a href=http://68k.news/>68k.news</a> - headlines"
     "<li><a href=https://github.com/DnCraptor/murm386>murm386</a> - this project</ul>"
     "<table><tr><th>Key<th>What it does"
-    "<tr><td>Arrows, PgUp, PgDn, Space, Home, End<td>Move in the page"
-    "<tr><td>Tab, Shift+Tab<td>To the next link or field, or the one before"
-    "<tr><td>Enter<td>Opens the link, fills in the field. Enter in a text field sends the form"
-    "<tr><td>Backspace, F8<td>Back, and forward again"
-    "<tr><td>F6 or G<td>Another address. Text with a space in it is searched for"
+    "<tr><td>Up, Down, PgUp, PgDn, Space, Home, End<td>Move in the page"
+    "<tr><td>Tab or Right<td>To the next link or field"
+    "<tr><td>Shift+Tab or Left<td>To the link or field before"
+    "<tr><td>Enter<td>Opens the link, uses the field or button"
+    "<tr><td>Letters<td>Go into the text field with the cursor. Enter sends the form, Tab or Down "
+    "goes on, Shift+Tab or Up goes back, ESC leaves the field"
+    "<tr><td>Backspace, Alt+Left<td>The page before (in a text field only Alt+Left)"
+    "<tr><td>F8, Alt+Right<td>Forward again"
+    "<tr><td>F6 or G<td>Another address, or words to search for"
     "<tr><td>F7 or /, F3 or N<td>Finds text in the page, and the next place with it"
     "<tr><td>F2 or D<td>Saves what the link leads to, or this page, as a file"
     "<tr><td>F5 or R<td>Loads the page again"
     "<tr><td>ESC<td>Stops loading; twice: ends WEB"
-    "<tr><td>F10 or Q<td>Ends WEB</table>";
+    "<tr><td>F10 or Q<td>Ends WEB"
+    "<tr><td>Mouse<td>Click a link, a field, and what the first and the last line show. The right "
+    "button is the way back</table>";
 
 static void show_start(bool replace)
 {
@@ -2565,6 +2779,25 @@ static void open_link(const char *link, bool save)
     load(NULL, false, save);
 }
 
+/* The record of the selected link or field, or NONE */
+static uint32_t selected_at(void)
+{
+    const struct visit *v = here();
+    return v->selected && w->shown ? find_object(v, v->selected, w->row_at[w->shown - 1u]) : NONE;
+}
+
+/* The selected text field takes no more letters */
+static void leave_field(void)
+{
+    struct visit *v = here();
+    const uint32_t at = v->selected && v->size ? find_object(v, v->selected, 0) : NONE;
+    w->left = 0;
+    if (at != NONE && record(v, at)->kind == REC_FIELD && is_text(field_of(v, at))) {
+        w->left = v->selected;
+        v->selected = 0;
+    }
+}
+
 /* The current page again; it may have left the memory */
 static void load_again(void)
 {
@@ -2580,6 +2813,7 @@ static void go_to_visit(uint32_t number)
     const uint32_t was = w->now;
     w->now = number;
     w->found = NONE;
+    leave_field();                      /* it would take the next Backspace */
     if (here()->size)
         return;
     load_again();
@@ -2626,11 +2860,22 @@ static bool form_add(uint32_t *used, const char *text, uint8_t charset, bool pla
     return true;
 }
 
+static void open_typed(char *text);
+
 static void send_form(uint16_t form, uint16_t button)
 {
     const struct visit *v = here();
     uint32_t used = 0, action = NONE;
     bool fits = true;
+    if (!v->address[0]) {               /* the start page's: like F6 */
+        for (uint32_t at = 0; at < v->size; at += record(v, at)->size)
+            if (record(v, at)->kind == REC_FIELD && is_text(field_of(v, at))) {
+                show_utf8(w->input, sizeof(w->input), field_value(field_of(v, at)));
+                break;
+            }
+        open_typed(w->input);
+        return;
+    }
     w->scratch[0] = 0;
     for (uint32_t at = 0; at < v->size; at += record(v, at)->size) {
         const struct record *r = record(v, at);
@@ -2715,14 +2960,19 @@ static void use_field(uint16_t id, uint32_t at)
         return;
     case FIELD_SELECT: {
         const uint16_t was = f->chosen;
-        say("Up, Down or a letter chooses, Enter takes it, ESC does not");
+        say("Up, Down, a letter or a click chooses, Enter takes it, ESC does not");
         do {
+            uint32_t column;
             key = wait_key();
-            if (key == KEY_DOWN && f->chosen + 1u < f->options)
-                ++f->chosen;
-            else if (key == KEY_UP && f->chosen)
-                --f->chosen;
-            else if (key > ' ' && key < 0x100)
+            if (key == KEY_CLICK && clicked(&column) == id)
+                f->chosen = (uint16_t)((f->chosen + 1u) % f->options);
+            else if (key == KEY_DOWN)
+                f->chosen += f->chosen + 1u < f->options;
+            else if (key == KEY_UP)
+                f->chosen -= f->chosen != 0;
+            else if (key > 0xFF || key == KEY_TAB)
+                w->pending = key;       /* takes it, and is not for the field */
+            else if (key > ' ')
                 for (unsigned i = 1; i <= f->options; ++i) {
                     const uint16_t next = (uint16_t)((f->chosen + i) % f->options);
                     if (lower_case((uint8_t)*field_option(f, next, false)) ==
@@ -2732,39 +2982,46 @@ static void use_field(uint16_t id, uint32_t at)
                     }
                 }
             draw_row(y, w->row_at[y - 1u]);
-        } while (key != KEY_ENTER && key != KEY_ESC && key != KEY_TAB);
+        } while (key != KEY_ENTER && key != KEY_ESC && !w->pending);
         if (key == KEY_ESC)
             f->chosen = was;
         w->message[0] = 0;
         break;
     }
-    default:
-        show_utf8(w->input, sizeof(w->input), field_value(f));
-        say("Enter sends the form, Tab goes on, ESC changes nothing");
-        key = edit(w->input, f->capacity < sizeof(w->input) ? f->capacity : sizeof(w->input),
-                   x, y, width, f->type == FIELD_PASSWORD);
-        w->message[0] = 0;
-        if (key != KEY_ESC)
-            screen_to_utf8(field_value(f), f->capacity, w->input);
-        if (key == KEY_ENTER && f->form) {
+    default:                            /* Enter in a text field */
+        if (f->form)
             send_form(f->form, 0);
-            return;
-        }
-        if (key == KEY_TAB || key == KEY_DOWN || key == KEY_BACK_TAB || key == KEY_UP) {
-            select_next(key == KEY_BACK_TAB || key == KEY_UP);
-            return;
-        }
+        else
+            select_next(false);
+        return;
     }
     draw();
+}
+
+/* The selected text field, if it is on the screen, takes the letters. The key
+ * that is not for it; 0: there is no such field. */
+static unsigned write_field(void)
+{
+    const uint32_t at = selected_at();
+    uint32_t x, y, width;
+    if (at == NONE || record(here(), at)->kind != REC_FIELD || !is_text(field_of(here(), at)) ||
+        !find_field(here()->selected, &x, &y, &width))
+        return 0;
+    struct field *f = field_of(here(), at);
+    show_utf8(w->input, sizeof(w->input), field_value(f));
+    const uint32_t size = f->capacity < sizeof(w->input) ? f->capacity : sizeof(w->input);
+    const unsigned key = edit(w->input, size, x, y, width, f->type == FIELD_PASSWORD, &w->caret);
+    w->caret = NONE;
+    screen_to_utf8(field_value(f), f->capacity, w->input);
+    draw_row(y, w->row_at[y - 1u]);
+    return key == KEY_DOWN ? KEY_TAB : key == KEY_UP ? KEY_BACK_TAB : key;
 }
 
 /* Enter */
 static void use_selected(void)
 {
     const struct visit *v = here();
-    if (!v->selected || !w->shown)
-        return;
-    const uint32_t at = find_object(v, v->selected, w->row_at[w->shown - 1u]);
+    const uint32_t at = selected_at();
     if (at == NONE)
         return;
     if (record(v, at)->kind == REC_LINK)
@@ -2776,17 +3033,32 @@ static void use_selected(void)
 static void save_selected(void)
 {
     const struct visit *v = here();
-    if (v->selected && w->shown) {
-        const uint32_t at = find_object(v, v->selected, w->row_at[w->shown - 1u]);
-        if (at != NONE && record(v, at)->kind == REC_LINK) {
-            open_link((const char *)(record(v, at) + 1), true);
-            return;
-        }
+    const uint32_t at = selected_at();
+    if (at != NONE && record(v, at)->kind == REC_LINK) {
+        open_link((const char *)(record(v, at) + 1), true);
+        return;
     }
     if (v->address[0])
         open_link("#", true);
     else
         say("Select a link first, with Tab.");
+}
+
+/* A click in the page: opens a link, does what Enter does with a field, and a
+ * text field takes letters from that place on */
+static void click(void)
+{
+    uint32_t column;
+    const uint16_t object = clicked(&column);
+    leave_field();
+    if (!object)
+        return;
+    here()->selected = object;
+    const uint32_t at = selected_at();
+    if (at != NONE && record(here(), at)->kind == REC_FIELD && is_text(field_of(here(), at)))
+        w->caret = w->mouse_x - column;
+    else
+        use_selected();
 }
 
 /* What was typed: an address, or something to search for. In CP866. */
@@ -2799,7 +3071,7 @@ static void open_typed(char *text)
         text[--len] = 0;
     if (!len)
         return;
-    if (strchr(text, ' ')) {
+    if (strchr(text, ' ') || !strpbrk(text, ".:/")) {
         uint32_t used = 0;
         screen_to_utf8(w->url, sizeof(w->url), text);
         form_add(&used, "https://lite.duckduckgo.com/lite/?q=", 0, true);
@@ -2829,10 +3101,8 @@ static bool browse(void)                /* one key; false: the end */
 {
     const struct visit *v = here();
     draw();
-    unsigned key = w->pending;
-    w->pending = 0;
-    if (!key)
-        key = wait_key();
+    unsigned key = write_field();
+    key = translate(key ? key : wait_key());
     w->message[0] = 0;
     if (move_key(key)) {
         draw_status();
@@ -2842,13 +3112,18 @@ static bool browse(void)                /* one key; false: the end */
     case KEY_ENTER:
         use_selected();
         break;
+    case KEY_CLICK:
+        click();
+        break;
     case KEY_BACKSPACE:
+    case KEY_ALT_LEFT:
         if (w->now)
             go_to_visit(w->now - 1u);
         else
             say("This is the first page.");
         break;
     case KEY_F8:
+    case KEY_ALT_RIGHT:
         if (w->now + 1u < w->visits)
             go_to_visit(w->now + 1u);
         break;
@@ -2883,6 +3158,11 @@ static bool browse(void)                /* one key; false: the end */
         }
         break;
     case KEY_ESC:
+        if (v->selected) {              /* a text field takes no more letters then */
+            leave_field();
+            here()->selected = 0;
+            break;
+        }
         say("ESC again ends WEB.");
         if (wait_key() == KEY_ESC)
             return false;
@@ -2914,10 +3194,14 @@ static void open_screen(void)
     for (uint32_t i = 0; w->restore && i < w->height * WIDTH; ++i)
         w->saved[i] = pload16(w->video + 2u * i);
     hide_cursor();
+    uint16_t r[4];
+    mouse(r, 0, 0);                     /* is there one? */
+    w->mouse = r[0] == 0xFFFFu;
 }
 
 static void close_screen(void)
 {
+    show_pointer(false);
     if (w->restore) {
         for (uint32_t i = 0; i < w->height * WIDTH; ++i)
             pstore16(w->video + 2u * i, w->saved[i]);
@@ -2954,6 +3238,7 @@ int web_command(const struct netdrv_shell *shell, char *args)
     open_screen();
     show_start(true);
     draw();
+    here()->selected = neighbour(false);        /* its field: it takes letters at once */
     snprintf(w->input, sizeof(w->input), "%s", args);
     open_typed(w->input);
     while (browse()) {}
