@@ -213,6 +213,7 @@ static void map(uint32_t linear, uint32_t entry)
     if (!(directory[linear >> 22] & 1u)) directory[linear >> 22] = (DIRECTORY + 0x1000u * ++tables) | 7u;
     *entry_of(linear) = entry;
 }
+static bool tables;             /* this program mostly has table_reads(), and long runs of pages for that */
 /* Runs of pages, some for reading or for the system only, some not there */
 static void address_space(uint32_t ip)
 {
@@ -239,8 +240,8 @@ static void address_space(uint32_t ip)
         }
         const uint32_t end = to < 0x40 ? 0x40 : 0x140;
         if (!left || to == end) {
-            left = below(3) ? 1 + below(60) : 1 + below(4);
-            to = below(3) ? 0x100 + below(0x40) : 1 + below(0x3F);
+            left = tables ? 20 + below(60) : below(3) ? 1 + below(60) : 1 + below(4);
+            to = below(3) ? 0x100 + below(tables ? 8 : 0x40) : 1 + below(tables ? 8 : 0x3F);
             rights = (below(24) ? 1u : 0) | (below(12) ? 2u : 0) | (below(24) ? 4u : 0) | (rnd() & 0x60u);
         }
         const bool here = offset + 0xFFFu >= ip - 0x1000u && offset <= ip + 0x1000u;    /* the code itself */
@@ -591,6 +592,24 @@ static void loop_helper(uint32_t counter)
     begin(); put(0x89); put(0x15); put32(to + 4u);
     for (uint8_t r = 3; r--;) { begin(); put(0x58 + r); }
 }
+/* Tables by a register whose bytes change: small_number(). It may be no small one, or become that. */
+static void table_reads(unsigned g)
+{
+    const uint32_t table = below(4) ? 0x100000u + below(0x2C000u) : 0x1000u + below(LOW - 0x2000u);
+    if (!below(6)) { begin(); put(0x81); put((uint8_t)(0xE0 | g)); put32(0xFFFFu); }
+    for (unsigned n = 2 + below(4); n--;) {
+        if (below(4)) { begin(); put(0x8A); put((uint8_t)(0xC0 | (g | below(2) << 2) << 3 | below(8))); }
+        begin();
+        switch (below(8)) {
+            case 0: put(0x0F); put(ANY(0xB6, 0xB7, 0xBE, 0xBF)); put((uint8_t)(0x80 | ((g + 1u) & 3u) << 3 | g)); break;
+            case 1: put(0x8B); put((uint8_t)(0x80 | ((g + 2u) & 3u) << 3 | g)); break;
+            case 2: put(0x88); put((uint8_t)(0x80 | below(8) << 3 | g)); break;
+            default: put(0x8A); put((uint8_t)(0x80 | below(8) << 3 | g)); break;
+        }
+        put32(table);
+    }
+    if (!below(5)) { begin(); put(0x81); put((uint8_t)(0xC0 | g)); put32(0x1000u << below(5)); }
+}
 static void a_loop(void)
 {
     uint8_t seven[7] = { 0, 1, 2, 3, 5, 6, 7 };           /* four pointers, three values */
@@ -609,6 +628,7 @@ static void a_loop(void)
         const bool half = !below(4);
         if (!below(3)) { loop_load(pointer, value); continue; }
         if (!below(8)) { loop_helper(counter); continue; }
+        if (tables ? below(4) : !below(12)) { table_reads(value[n % 3u] < 4 ? value[n % 3u] : below(4)); continue; }
         begin();
         switch (below(14)) {
             case 0: put(0x88); near_address((int)below(8), p); break;
@@ -754,6 +774,9 @@ static int program(uint32_t seed)
     if (!paged && !below(4)) t.seg[reges] = (uint16_t)ANY(0x18, 0x20, 0x28, 0x30);      /* what an interrupt handler gets */
     t.ip = below(8) ? 0x102000u + below(0x30000u) : 0x2000u + below(0x30000u);
 
+#if FAST16_JIT
+    tables = !below(6);
+#endif
     if (paged) {
         address_space(t.ip);
         for (int k = 0; k < 6; ++k) t.seg[k] = (k == regcs ? 0x38 : 0x40) | level;
@@ -790,7 +813,7 @@ static int program(uint32_t seed)
 #if FAST16_JIT
     starts[n_insns++] = 0;                          /* a jump: the head of a trace */
     put(0xEB); put(0);
-    if (!below(2)) a_loop();
+    if (tables || !below(2)) a_loop();
 #endif
     while (n_insns < count) {
         starts[n_insns] = code_len;

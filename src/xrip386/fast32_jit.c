@@ -64,6 +64,7 @@
 #ifndef JIT32_PATIENCE
 #define JIT32_PATIENCE 64u      /* so many pieces of other memory may come before the traces go for it */
 #endif
+#define JIT32_SMALL 0x10000u    /* (a CMP with F32P_BAD has other bits) */
 #define PAGE_REACH  0xFF8       /* so far behind the address of a look() an access may start */
 
 /* The frame of fast32_run(), and its state below fast32_tables */
@@ -633,6 +634,10 @@ static const uint8_t saved_at[16] = { 0, 1, 2, 3, 4, 5, 0, 6, 0, 7, 8, 0, 9, 0, 
 uint32_t __attribute__((used)) jit32_look(const uint32_t *r, uint32_t ret)
 {
     const uint16_t *const code = (const uint16_t *)(uintptr_t)(ret & ~1u);
+    if ((code[-5] & 0xFFF0u) == 0xF5B0u) {              /* CMP register, #JIT32_SMALL: small_number() */
+        look_failed(ret);
+        return 0;
+    }
     const uint32_t offset = r[saved_at[code[code[-3] == MOV_R0_LR ? -10 : -9] & 15u]], word = LENT(f32p_look)(offset);
     if (f32p_watched(offset)) return 0;
     if (word < F32P_BAD) return word;
@@ -1362,6 +1367,31 @@ static int32_t point_plain(uint32_t host, bool exactly)         /* by r0 */
 /* Does this instruction's operand need C each time? */
 static bool slow_page(void) { return rec.slow[T.i] || is_mixed(rec.in[T.i].ip); }
 
+/* A table at d, and register g has a small number: only its bytes change, or
+ * did when this was recorded (MOV BH, DH; MOV BL, [ESI]; MOV AL, [EBX + d]).
+ * One check for all such loads then, if there are more, and no look(). */
+static bool small_number(unsigned g, int32_t d, unsigned size)
+{
+    if ((uint32_t)d < 0x1000u || (uint32_t)d >= PAGES << 12) return false;
+    if (T.max[g] <= 0xFFFFu) return plain_at((uint32_t)d, T.max[g] + size, false) != 0;
+    if (rec.ea[T.i] - (uint32_t)d > 0xFFFFu) return false;
+    unsigned n = 0;
+    for (unsigned k = T.i; k < T.n; ++k) {
+        const pm32_insn_t *const in = &rec.in[k];
+        int32_t at;
+        if (access_by(k, g, &at)) n += (uint32_t)at >= 0x1000u && (uint32_t)at < PAGES << 12;
+        if (effect(in, g, &at) && !(in->op == PM32_MOV && in->a.width == 8)) break;
+    }
+    if (n < 2u || !plain_at((uint32_t)d, 0xFFFFu + size, false)) return false;
+    flags_lost();
+    cmp_imm(R(g), JIT32_SMALL);
+    arm_e16(E, 0xBF28);                                                 /* IT HS */
+    call_out(f32pj_look, true);
+    site_before();
+    T.max[g] = 0xFFFFu;
+    return true;
+}
+
 /* As locate(). certain: it is read and written. */
 static place_t locate_page(const pm32_insn_t *in, unsigned size, bool store, bool certain)
 {
@@ -1380,7 +1410,12 @@ static place_t locate_page(const pm32_insn_t *in, unsigned size, bool store, boo
     if (index == PM32_NO_REG && base != PM32_NO_REG && scale) { index = base; base = PM32_NO_REG; }     /* (as XRIP: it is scaled) */
     const int to = slow ? A_R0 : A_R12;                 /* the offset, unless a register has it */
     if (slow) T.p = NOWHERE;
-    if (d && soft_tail(in, in->ea.disp)) {
+    const bool soft = d && soft_tail(in, in->ea.disp);
+    if (!soft && !slow && !store && !certain && index == PM32_NO_REG && base != PM32_NO_REG && small_number(base, d, size)) {
+        index = base;
+        base = PM32_NO_REG;
+    }
+    if (soft) {
         load_soft(to, in);
         if (base != PM32_NO_REG) arm_dp_reg(E, DP_ADD, 0, to, to, R(base), SH_LSL, 0);
         if (index != PM32_NO_REG) arm_dp_reg(E, DP_ADD, 0, to, to, R(index), SH_LSL, (int)scale);
