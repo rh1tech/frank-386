@@ -12434,6 +12434,176 @@ GetWindowIconN:
     .ltorg
     .size GetWindowIconN, .-GetWindowIconN
 
+    .section .text.winapi.RegisterHotKey,"ax",%progbits
+    .global RegisterHotKey
+    .type RegisterHotKey, %function
+    .thumb_func
+RegisterHotKey:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =216
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size RegisterHotKey, .-RegisterHotKey
+
+    .section .text.winapi.UnregisterHotKey,"ax",%progbits
+    .global UnregisterHotKey
+    .type UnregisterHotKey, %function
+    .thumb_func
+UnregisterHotKey:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =220
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size UnregisterHotKey, .-UnregisterHotKey
+
+    .section .text.winapi.DragAcceptFiles,"ax",%progbits
+    .global DragAcceptFiles
+    .type DragAcceptFiles, %function
+    .thumb_func
+DragAcceptFiles:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =224
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size DragAcceptFiles, .-DragAcceptFiles
+
+    .section .text.winapi.DragQueryFile,"ax",%progbits
+    .global DragQueryFile
+    .type DragQueryFile, %function
+    .thumb_func
+DragQueryFile:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =228
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size DragQueryFile, .-DragQueryFile
+
+    .section .text.winapi.DragQueryPoint,"ax",%progbits
+    .global DragQueryPoint
+    .type DragQueryPoint, %function
+    .thumb_func
+DragQueryPoint:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =232
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size DragQueryPoint, .-DragQueryPoint
+
+    .section .text.winapi.DragFinish,"ax",%progbits
+    .global DragFinish
+    .type DragFinish, %function
+    .thumb_func
+DragFinish:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =236
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size DragFinish, .-DragFinish
+
+    .section .text.winapi.DropTargetN,"ax",%progbits
+    .global DropTargetN
+    .type DropTargetN, %function
+    .thumb_func
+DropTargetN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =240
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size DropTargetN, .-DropTargetN
+
+    .section .text.winapi.DropFilesN,"ax",%progbits
+    .global DropFilesN
+    .type DropFilesN, %function
+    .thumb_func
+DropFilesN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =244
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size DropFilesN, .-DropFilesN
+
+    .section .text.winapi.WinExecInN,"ax",%progbits
+    .global WinExecInN
+    .type WinExecInN, %function
+    .thumb_func
+WinExecInN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =248
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size WinExecInN, .-WinExecInN
+
+    .section .text.winapi.SetFileDateN,"ax",%progbits
+    .global SetFileDateN
+    .type SetFileDateN, %function
+    .thumb_func
+SetFileDateN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =252
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size SetFileDateN, .-SetFileDateN
+
     .section .text.winapi.GetOpenFileName,"ax",%progbits
     .global GetOpenFileName
     .type GetOpenFileName, %function

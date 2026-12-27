@@ -1,0 +1,63 @@
+# A bar of a Win32 program at the screen's edges, BAR32 (mkpe_clang.py), under PROG98:
+# at the right (ABM_NEW, ABM_SETPOS), the desktop and a maximized window beside it, a
+# hot key of it, files dropped on it, the other edges with the taskbar, its end:
+#     ./winhost scripts/bar32.txt PROG98
+wait 300
+click 20 390
+wait 100
+key R
+wait 100
+type BAR32
+key RETURN
+wait 1500
+snap bar_right.ppm
+keydown CTRL
+keydown ALT
+key K
+keyup ALT
+keyup CTRL
+wait 200
+dblclick 40 170
+wait 500
+keydown ALT
+key SPACE
+keyup ALT
+key X
+wait 300
+snap bar_maximized.ppm
+keydown ALT
+key F4
+keyup ALT
+wait 300
+click 20 390
+wait 100
+key R
+wait 100
+type C:\HOSTWIN\DOCS
+key RETURN
+wait 500
+keydown CTRL
+key A
+keyup CTRL
+wait 600
+down 250 104
+move 300 200
+move 560 200
+wait 50
+snap bar_drag.ppm
+up 560 200
+wait 300
+snap bar_dropped.ppm
+click 560 200
+wait 300
+snap bar_bottom.ppm
+click 300 350
+wait 300
+snap bar_left.ppm
+click 30 200
+wait 300
+snap bar_top.ppm
+rdown 300 20
+rup 300 20
+wait 300
+snap bar_gone.ppm

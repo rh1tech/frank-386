@@ -74,6 +74,8 @@ BOOL  pm_ask_run(HWND owner, char *cmd, int size, int *minimized);
 
 /* a command line, a document's with its program; a message if it cannot be run */
 BOOL  pm_run(HWND owner, const char *cmd, int minimized);
+/* the same with its SW_, started in dir (NULL or "": its own directory) */
+BOOL  pm_run_in(HWND owner, const char *cmd, UINT show, const char *dir);
 /* the items of the group Startup, once */
 void  pm_run_startup(void (*run)(const char *cmd));
 

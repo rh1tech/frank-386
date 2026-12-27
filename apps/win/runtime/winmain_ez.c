@@ -63,8 +63,11 @@ static void io_service(void)
         (void)win_busy();
     else
         (void)dos_yield();
-    if (dos_termination_requested())
+    if (dos_termination_requested()) {
+        if (win_sys.input)
+            win_sys.input->disable();   /* its handler at INT 15h goes */
         exit(0);
+    }
 }
 
 int main(int argc, char **argv)

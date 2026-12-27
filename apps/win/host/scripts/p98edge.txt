@@ -1,0 +1,84 @@
+# PROG98's taskbar at the other edges: dragged to the right, to the top with two rows of
+# buttons, to the left and narrower, the Start menu and Run beside it, hidden there:
+#     ./winhost scripts/p98edge.txt PROG98
+wait 300
+keydown WIN
+key E
+keyup WIN
+wait 200
+move 500 390
+down 500 390
+move 400 200
+move 630 200
+wait 50
+up 630 200
+wait 200
+snap p98_edge1.ppm
+keydown WIN
+keyup WIN
+wait 100
+snap p98_edge2.ppm
+key ESC
+wait 50
+move 590 330
+down 590 330
+move 300 100
+move 300 5
+wait 50
+up 300 5
+wait 200
+snap p98_edge3.ppm
+keydown WIN
+keyup WIN
+wait 100
+snap p98_edge4.ppm
+key ESC
+wait 50
+move 400 26
+down 400 26
+move 400 60
+up 400 60
+wait 200
+snap p98_edge5.ppm
+move 400 40
+down 400 40
+move 300 100
+move 5 200
+up 5 200
+wait 200
+snap p98_edge6.ppm
+move 83 200
+down 83 200
+move 45 200
+up 45 200
+wait 200
+snap p98_edge7.ppm
+keydown WIN
+key R
+keyup WIN
+wait 100
+snap p98_edge8.ppm
+key ESC
+wait 100
+# its properties: Auto hide
+rdown 20 200
+rup 20 200
+wait 200
+key R
+wait 300
+snap p98_edge9.ppm
+key ALT
+key U
+wait 50
+keydown ALT
+key U
+keyup ALT
+wait 50
+key RETURN
+wait 300
+move 400 200
+wait 1500
+snap p98_edgeh.ppm
+move 0 200
+wait 600
+snap p98_edges.ppm

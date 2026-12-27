@@ -1,10 +1,11 @@
 /*
  * p98fold.c - PROG98's folder windows: My Computer (the drives), a
  * directory, the program groups and a group's items (PROGMAN.INI's, edited
- * here). A window goes from folder to folder; Backspace or the button Up
- * goes back up.
+ * here), the Recycle Bin. A window goes from folder to folder; Backspace or
+ * the button Up goes back up.
  *
- * Copying and moving files is the File Manager's: File, Explore.
+ * What is done with the files is p98file.c's; here is what of them is
+ * chosen, dragged, and where in a window they are dropped.
  *
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
@@ -14,7 +15,7 @@
 
 #define MAXFILES    512
 #define MAXICONS    48              /* programs' own icons a window reads */
-#define MAXPATH     96
+#define MAXPATH     P98_PATH
 #define TOOL_H      26
 #define BOX_UP_W    26
 
@@ -39,13 +40,24 @@
 #define IDM_UP       141
 #define IDM_SELALL   142
 #define IDM_ABOUT    143
+#define IDM_CUT      150
+#define IDM_COPY     151
+#define IDM_PASTE    152
+#define IDM_PASTELNK 153
+#define IDM_LINK     154
+#define IDM_RESTORE  155
+#define IDM_EMPTY    156
+#define IDM_KILL     157            /* Shift+Delete */
 
-enum { T_DRIVE, T_CONTROL, T_PRINTERS, T_PROGRAMS, T_GROUP, T_ITEM, T_DIR, T_PROGRAM, T_FILE };
+enum { T_DRIVE, T_CONTROL, T_PRINTERS, T_PROGRAMS, T_BIN, T_GROUP, T_ITEM, T_DIR, T_PROGRAM, T_FILE };
 
 typedef struct {
     char  name[32];                 /* a file's as DOS has it */
     BYTE  type, attr, sel;
     BYTE  icon_read;
+    BYTE  link;                     /* a .LNK */
+    BYTE  own;                      /* PROG98's icon of its target (ICO_) */
+    WORD  bin;                      /* in fold_win.bin */
     WORD  date, time;
     DWORD size;                     /* a file's; a drive's, a group's or an item's number */
     HICON icon;                     /* its own, read */
@@ -58,12 +70,25 @@ typedef struct fold_win {
     char  path[MAXPATH];            /* a directory's, with its '\'; a group's name */
     fold_item *it;
     int   n;
+    p98_bin_item *bin;              /* the Recycle Bin's */
     int   view, sort;
     int   caret;
     int   cols, cw, ch, scroll, doc_h;
     int   icons;                    /* read already */
     int   up_down;                  /* the button Up is held */
+    int   press;                    /* the mouse went down on an item: 1 left, 2 right */
+    int   press_x, press_y;
+    int   alone;                    /* let go there: only that item is chosen */
+    int   mark;                     /* what is dragged would go to it, -1 none */
 } fold_win;
+
+/* what is dragged from a window */
+static struct {
+    fold_win *f;                    /* NULL: nothing is */
+    p98_drag  d;
+    pm_item   item;
+    char     *files;
+} drag;
 
 static fold_win *windows_;
 static int last_view = -1;
@@ -104,26 +129,8 @@ static void show_name(const fold_item *it, char *out, int size)
     lstrcpyn(out, it->name, size);
     if (it->type >= T_DIR && out[0])
         AnsiLower(out + 1);
-}
-
-/* zeroed memory; the handle is kept in front of the block */
-static void *galloc(DWORD n)
-{
-    HGLOBAL g = GlobalAlloc(GMEM_FIXED | GMEM_ZEROINIT, n + 8);
-    BYTE *p = g ? (BYTE *)GlobalLock(g) : NULL;
-    if (!p)
-        return NULL;
-    *(HGLOBAL *)p = g;
-    return p + 8;
-}
-
-static void gfree(void *p)
-{
-    if (p) {
-        HGLOBAL g = *(HGLOBAL *)((BYTE *)p - 8);
-        GlobalUnlock(g);
-        GlobalFree(g);
-    }
+    if (it->link && lstrlen(out) > 4)
+        out[lstrlen(out) - 4] = 0;
 }
 
 static int message(fold_win *f, const char *text, UINT how)
@@ -138,8 +145,10 @@ static void drop_items(fold_win *f)
     for (int i = 0; i < f->n; i++)
         if (f->it[i].icon)
             DestroyIcon(f->it[i].icon);
-    gfree(f->it);
+    p98_free(f->it);
+    p98_free(f->bin);
     f->it = NULL;
+    f->bin = NULL;
     f->n = f->icons = 0;
     f->caret = -1;
 }
@@ -160,7 +169,7 @@ static int before(const fold_item *a, const fold_item *b, int sort)
 
 static void sort_items(fold_win *f)
 {
-    if (f->kind != FOLD_DIR)
+    if (f->kind != FOLD_DIR && f->kind != FOLD_BIN)
         return;
     for (int gap = f->n / 2; gap > 0; gap /= 2)
         for (int i = gap; i < f->n; i++) {
@@ -180,27 +189,54 @@ static void put(fold_win *f, int type, const char *name, DWORD number)
     it->type = (BYTE)type;
     it->size = number;
     lstrcpyn(it->name, name, sizeof(it->name));
+    it->link = type == T_FILE && p98_is_link(name);
+}
+
+static int file_type(const char *name, BYTE attr)
+{
+    return (attr & 0x10) ? T_DIR : p98_is_program(name) ? T_PROGRAM : T_FILE;
 }
 
 static int read_directory(fold_win *f)
 {
     char spec[MAXPATH + 4];
-    WINFIND_N *e = (WINFIND_N *)galloc(sizeof(WINFIND_N) * MAXFILES);
+    WINFIND_N *e = (WINFIND_N *)p98_alloc(sizeof(WINFIND_N) * MAXFILES);
     if (!e)
         return 0;
     wsprintf(spec, "%s*.*", f->path);
     int n = WinFindFilesN(spec, 0x37, e, MAXFILES);
-    f->it = (fold_item *)galloc(sizeof(fold_item) * (DWORD)max(n, 1));
+    f->it = (fold_item *)p98_alloc(sizeof(fold_item) * (DWORD)max(n, 1));
     for (int i = 0; f->it && i < n; i++) {
         if (e[i].name[0] == '.')
             continue;
-        put(f, (e[i].attr & 0x10) ? T_DIR : p98_is_program(e[i].name) ? T_PROGRAM : T_FILE, e[i].name, e[i].size);
+        put(f, file_type(e[i].name, e[i].attr), e[i].name, e[i].size);
         fold_item *it = &f->it[f->n - 1];
         it->attr = e[i].attr;
         it->date = e[i].date;
         it->time = e[i].time;
     }
-    gfree(e);
+    p98_free(e);
+    sort_items(f);
+    return f->it != NULL;
+}
+
+static int read_bin(fold_win *f)
+{
+    f->bin = (p98_bin_item *)p98_alloc(sizeof(p98_bin_item) * P98_MAXBIN);
+    if (!f->bin)
+        return 0;
+    const int n = p98_bin_list(f->bin, P98_MAXBIN);
+    f->it = (fold_item *)p98_alloc(sizeof(fold_item) * (DWORD)max(n, 1));
+    for (int i = 0; f->it && i < n; i++) {
+        const p98_bin_item *b = &f->bin[i];
+        const char *name = p98_name_of(b->path);
+        put(f, file_type(name, b->attr), name, b->size);
+        fold_item *it = &f->it[f->n - 1];
+        it->attr = b->attr;
+        it->date = b->date;
+        it->time = b->time;
+        it->bin = (WORD)i;
+    }
     sort_items(f);
     return f->it != NULL;
 }
@@ -211,13 +247,13 @@ static void read_items(fold_win *f)
 {
     char t[80];
     drop_items(f);
-    if (f->kind == FOLD_DIR) {
+    if (f->kind == FOLD_DIR || f->kind == FOLD_BIN) {
         HCURSOR was = SetCursor(LoadCursor(0, IDC_WAIT));
-        if (!read_directory(f))
+        if (!(f->kind == FOLD_BIN ? read_bin(f) : read_directory(f)))
             message(f, "There is not enough memory to show this folder.", MB_OK | MB_ICONEXCLAMATION);
         SetCursor(was);
     } else if (f->kind == FOLD_COMPUTER) {
-        f->it = (fold_item *)galloc(sizeof(fold_item) * (26 + 3));
+        f->it = (fold_item *)p98_alloc(sizeof(fold_item) * (26 + 4));
         for (int d = 0; f->it && d < 26; d++) {
             UINT type = GetDriveType(d);
             if (type != DRIVE_REMOVABLE && type != DRIVE_FIXED && type != DRIVE_REMOTE)
@@ -230,14 +266,16 @@ static void read_items(fold_win *f)
             put(f, T_CONTROL, "Control Panel", 0);
             put(f, T_PRINTERS, "Printers", 0);
             put(f, T_PROGRAMS, "Program Groups", 0);
+            if (p98.addon)                  /* no desktop to have it on */
+                put(f, T_BIN, "Recycle Bin", 0);
         }
     } else if (f->kind == FOLD_PROGRAMS) {
-        f->it = (fold_item *)galloc(sizeof(fold_item) * MAXGROUPS);
+        f->it = (fold_item *)p98_alloc(sizeof(fold_item) * MAXGROUPS);
         for (int g = 0; f->it && g < pm_ngroups; g++)
             put(f, T_GROUP, pm_groups[g].name, (DWORD)g);
     } else {
         int g = group_of(f);
-        f->it = (fold_item *)galloc(sizeof(fold_item) * MAXITEMS);
+        f->it = (fold_item *)p98_alloc(sizeof(fold_item) * MAXITEMS);
         for (int i = 0; f->it && g >= 0 && i < pm_groups[g].n; i++)
             put(f, T_ITEM, pm_groups[g].it[i].desc, (DWORD)i);
     }
@@ -251,8 +289,9 @@ static int own_icon_of(const fold_item *it)
     case T_PRINTERS: return ICO_DOCS;
     case T_PROGRAMS:
     case T_GROUP:    return ICO_PROGRAMS;
+    case T_BIN:      return p98_bin_full(0) ? ICO_BIN_FULL : ICO_BIN;
     case T_DIR:      return ICO_FOLDER;
-    case T_FILE:     return ICO_DOCUMENT;
+    case T_FILE:     return it->own ? it->own : ICO_DOCUMENT;
     default:         return ICO_PROGRAM;
     }
 }
@@ -270,12 +309,14 @@ static HICON icon_of(fold_win *f, fold_item *it)
 static void type_name(const fold_item *it, char *out, int size)
 {
     static const char *const names[] = { "Local Disk", "System Folder", "System Folder", "System Folder",
-                                         "Program Group", "Shortcut", "File Folder", "Application" };
+                                         "System Folder", "Program Group", "Shortcut", "File Folder", "Application" };
     char t[24];
     const char *e = extension(it->name);
     if (it->type < T_FILE)
         lstrcpyn(t, it->type == T_DRIVE && GetDriveType((int)it->size) == DRIVE_REMOVABLE ? "Floppy Disk" :
                  names[it->type], sizeof(t));
+    else if (it->link)
+        lstrcpy(t, "Shortcut");
     else if (*e)
         wsprintf(t, "%s File", e);
     else
@@ -314,7 +355,15 @@ static void when(const fold_item *it, char *out)
 
 /* ---------------------------------------------------------------- places */
 
-static const int columns[4] = { 142, 58, 104, 118 };     /* Name, Size, Type, Modified */
+typedef struct { const char *name; char what; BYTE w; } column;     /* what: Name, Size, Type, Modified, From */
+static const column files_have[] = {
+    { "Name", 'N', 142 }, { "Size", 'S', 58 }, { "Type", 'T', 104 }, { "Modified", 'M', 118 }, { NULL, 0, 0 },
+};
+static const column bin_has[] = {
+    { "Name", 'N', 142 }, { "Original Location", 'F', 130 }, { "Date Deleted", 'M', 118 }, { "Type", 'T', 94 },
+    { "Size", 'S', 58 }, { NULL, 0, 0 },
+};
+static const column *columns(const fold_win *f) { return f->kind == FOLD_BIN ? bin_has : files_have; }
 
 static int status_h(void) { return p98.line_h + 6; }
 
@@ -333,8 +382,8 @@ static void layout(fold_win *f)
     RECT r;
     body(f, &r);
     /* room for a name of DOS under an icon */
-    f->cw = f->view == 0 ? (f->kind == FOLD_DIR ? max(CELL_W, 12 * p98.char_w + 6) : CELL_W) :
-            f->view == 1 ? 18 * p98.char_w : max(r.right, 422);
+    f->cw = f->view == 0 ? (f->kind == FOLD_DIR || f->kind == FOLD_BIN ? max(CELL_W, 12 * p98.char_w + 6) : CELL_W) :
+            f->view == 1 ? 18 * p98.char_w : max(r.right, f->kind == FOLD_BIN ? 542 : 422);
     f->ch = f->view == 0 ? p98_cell_h() : max(p98.line_h + 3, 18);
     f->cols = f->view == 2 ? 1 : max(1, (r.right - 4) / f->cw);
     f->doc_h = (f->n + f->cols - 1) / f->cols * f->ch + 4;
@@ -389,8 +438,10 @@ static int selected(const fold_win *f);
 static void set_title(fold_win *f)
 {
     char t[MAXPATH];
-    int ico = f->kind == FOLD_COMPUTER ? ICO_COMPUTER : f->kind == FOLD_DIR ? ICO_FOLDER : ICO_PROGRAMS;
-    lstrcpy(t, f->kind == FOLD_COMPUTER ? "My Computer" : f->kind == FOLD_PROGRAMS ? "Program Groups" : f->path);
+    int ico = f->kind == FOLD_COMPUTER ? ICO_COMPUTER : f->kind == FOLD_DIR ? ICO_FOLDER :
+              f->kind == FOLD_BIN ? ICO_BIN : ICO_PROGRAMS;
+    lstrcpy(t, f->kind == FOLD_COMPUTER ? "My Computer" : f->kind == FOLD_PROGRAMS ? "Program Groups" :
+            f->kind == FOLD_BIN ? "Recycle Bin" : f->path);
     int n = lstrlen(t);
     if (f->kind == FOLD_DIR && n > 3)
         t[n - 1] = 0;
@@ -420,9 +471,11 @@ static void refresh_at(fold_win *f, const char *name)
 static void refresh(fold_win *f) { refresh_at(f, NULL); }
 
 /* a folder's path as a window has it: a directory's in capitals, with a
- * '\\' at its end; 0: its diskette is not in the drive */
-static int folder_path(HWND owner, int kind, const char *path, char *p)
+ * '\\' at its end (a drive's RECYCLED is the Recycle Bin); 0: its diskette
+ * is not in the drive */
+static int folder_path(HWND owner, int *to, const char *path, char *p)
 {
+    const int kind = *to;
     char msg[80];
     DWORD free_b, total;
     lstrcpyn(p, path, MAXPATH - 1);
@@ -432,8 +485,13 @@ static int folder_path(HWND owner, int kind, const char *path, char *p)
     if (n && p[n - 1] != '\\')
         lstrcat(p, "\\");
     AnsiUpper(p);
+    if (p[0] && !lstrcmpi(p + 1, ":\\RECYCLED\\")) {
+        *to = FOLD_BIN;
+        p[0] = 0;
+        return 1;
+    }
     if (p[1] == ':' && GetDriveType(p[0] - 'A') == DRIVE_REMOVABLE &&
-        !GetDiskFreeSpaceN(p[0] - 'A', &free_b, &total)) {
+        !GetDiskFreeSpaceN(p[0] - 'A' + 1, &free_b, &total)) {
         wsprintf(msg, "%c:\\ is not accessible.\n\nThe device is not ready.", p[0]);
         MessageBox(owner, msg, P98_TITLE, MB_OK | MB_ICONSTOP);
         return 0;
@@ -445,7 +503,7 @@ static int folder_path(HWND owner, int kind, const char *path, char *p)
 static void go(fold_win *f, int kind, const char *path)
 {
     char p[MAXPATH];
-    if (!folder_path(f->h, kind, path, p))
+    if (!folder_path(f->h, &kind, path, p))
         return;
     f->kind = kind;
     lstrcpy(f->path, p);
@@ -466,7 +524,7 @@ static void go_up(fold_win *f)
     int n = lstrlen(p);
     if (f->kind == FOLD_GROUP) {
         go(f, FOLD_PROGRAMS, "");
-    } else if (f->kind == FOLD_PROGRAMS || (f->kind == FOLD_DIR && n <= 3)) {
+    } else if (f->kind == FOLD_PROGRAMS || f->kind == FOLD_BIN || (f->kind == FOLD_DIR && n <= 3)) {
         go(f, FOLD_COMPUTER, "");
     } else if (f->kind == FOLD_DIR) {
         for (n--; n > 0 && p[n - 1] != '\\';)
@@ -540,7 +598,7 @@ static int hit(fold_win *f, int x, int y)
     for (int i = 0; i < f->n; i++) {
         item_rect(f, i, &r);
         if (f->view == 2)
-            r.right = r.left + columns[0];
+            r.right = r.left + columns(f)->w;
         else
             r.right -= 4;
         if (PtInRect(&r, p))
@@ -551,8 +609,31 @@ static int hit(fold_win *f, int x, int y)
 
 static void full_path(const fold_win *f, const fold_item *it, char *out)
 {
-    wsprintf(out, "%s%s", f->path, it->name);
+    if (f->kind == FOLD_BIN)
+        lstrcpy(out, f->bin[it->bin].real);
+    else
+        wsprintf(out, "%s%s", f->path, it->name);
 }
+
+/* the files chosen: their paths, to be freed; NULL none */
+static char *chosen_files(const fold_win *f)
+{
+    char t[MAXPATH + 16];
+    const int n = count_sel(f);
+    int at = 0;
+    if (!n || (f->kind != FOLD_DIR && f->kind != FOLD_BIN))
+        return NULL;
+    char *files = (char *)p98_alloc((DWORD)n * (DWORD)(lstrlen(f->path) + 24) + 1);
+    for (int i = 0; files && i < f->n; i++)
+        if (f->it[i].sel) {
+            full_path(f, &f->it[i], t);
+            lstrcpy(files + at, t);
+            at += lstrlen(t) + 1;
+        }
+    return files;
+}
+
+static void properties(fold_win *f);
 
 static void open_item(fold_win *f, int i)
 {
@@ -560,6 +641,10 @@ static void open_item(fold_win *f, int i)
     if (i < 0 || i >= f->n)
         return;
     fold_item it = f->it[i];            /* the window may go elsewhere */
+    if (f->kind == FOLD_BIN) {          /* it has to be restored first */
+        properties(f);
+        return;
+    }
     switch (it.type) {
     case T_DRIVE:
         wsprintf(t, "%c:\\", 'A' + (int)it.size);
@@ -574,6 +659,7 @@ static void open_item(fold_win *f, int i)
     case T_CONTROL:  p98_control(f->h, ""); break;
     case T_PRINTERS: p98_control(f->h, "Printers"); break;
     case T_PROGRAMS: go(f, FOLD_PROGRAMS, ""); break;
+    case T_BIN:      go(f, FOLD_BIN, ""); break;
     case T_GROUP:    go(f, FOLD_GROUP, it.name); break;
     case T_ITEM: {
         int g = group_of(f);
@@ -589,83 +675,44 @@ static void open_item(fold_win *f, int i)
     }
 }
 
-/* a directory with all it has; path without '\' at its end */
-static int delete_tree(char *path, int depth)
+/* a group's items or groups go, the numbers of those before stay */
+static void remove_chosen(fold_win *f)
 {
-    int len = lstrlen(path), ok = 1;
-    if (depth > 12 || len + 16 >= MAXPATH + 16)
-        return 0;
-    WINFIND_N *e = (WINFIND_N *)galloc(sizeof(WINFIND_N) * 32);
-    if (!e)
-        return 0;
-    while (ok) {
-        lstrcat(path, "\\*.*");
-        int n = WinFindFilesN(path, 0x37, e, 32), done = 0;
-        path[len] = 0;
-        for (int i = 0; ok && i < n; i++) {
-            if (e[i].name[0] == '.')
-                continue;
-            wsprintf(path + len, "\\%s", e[i].name);
-            ok = (e[i].attr & 0x10) ? delete_tree(path, depth + 1) : DeleteFileN(path);
-            path[len] = 0;
-            done = 1;
-        }
-        if (!done)
-            break;
-    }
-    gfree(e);
-    return ok && RemoveDirectoryN(path);
-}
-
-static void delete_items(fold_win *f)
-{
-    char msg[160], path[MAXPATH + 16];
-    HWND h = f->h;
-    int n = count_sel(f), i = selected(f);
-    if (i < 0)
-        return;
-    if (f->kind == FOLD_COMPUTER)
-        return;
-    const char *what = f->it[i].type == T_DIR ? "the folder '%s' and all its contents?" :
-                       f->it[i].type == T_GROUP ? "the group '%s'?" : f->it[i].type == T_ITEM ? "the shortcut '%s'?" :
-                       "'%s'?";
-    lstrcpy(msg, "Are you sure you want to delete ");
-    if (n == 1)
-        wsprintf(msg + lstrlen(msg), what, f->it[i].name);
-    else
-        wsprintf(msg + lstrlen(msg), "these %d items?", n);
-    if (MessageBox(h, msg, n == 1 ? "Confirm Delete" : "Confirm Multiple Delete",
-                   MB_YESNO | MB_ICONQUESTION) != IDYES || !IsWindow(h))
-        return;
-    if (f->kind == FOLD_DIR) {
-        HCURSOR was = SetCursor(LoadCursor(0, IDC_WAIT));
-        for (i = 0; i < f->n; i++) {
-            fold_item *it = &f->it[i];
-            if (!it->sel)
-                continue;
-            full_path(f, it, path);
-            if (!(it->type == T_DIR ? delete_tree(path, 0) : DeleteFileN(path))) {
-                wsprintf(msg, "Cannot delete %s: access is denied.", it->name);
-                message(f, msg, MB_OK | MB_ICONSTOP);
-                break;
-            }
-        }
-        SetCursor(was);
-        if (IsWindow(h))                /* Windows can end while a message is there */
-            refresh(f);
-        return;
-    }
-    /* from the last one: the numbers of those before stay */
     int g = group_of(f), group[MAXITEMS], k = 0;
-    for (i = 0; i < f->n && k < MAXITEMS; i++)
+    const int groups = f->kind == FOLD_PROGRAMS;
+    for (int i = 0; i < f->n && k < MAXITEMS; i++)
         if (f->it[i].sel)
             group[k++] = (int)f->it[i].size;
-    int groups = f->kind == FOLD_PROGRAMS;
     while (k-- > 0)
         if (groups)
             pm_delete_group(group[k]);
         else if (g >= 0)
             pm_remove_item(&pm_groups[g], group[k]);
+}
+
+static void delete_items(fold_win *f, int for_good)
+{
+    char msg[160];
+    HWND h = f->h;
+    int n = count_sel(f), i = selected(f);
+    if (i < 0 || f->kind == FOLD_COMPUTER)
+        return;
+    if (f->kind == FOLD_DIR || f->kind == FOLD_BIN) {
+        char *files = chosen_files(f);
+        if (files)
+            p98_delete(h, files, for_good, 1);
+        p98_free(files);
+        return;
+    }
+    lstrcpy(msg, "Are you sure you want to delete ");
+    if (n == 1)
+        wsprintf(msg + lstrlen(msg), f->it[i].type == T_GROUP ? "the group '%s'?" : "the shortcut '%s'?",
+                 f->it[i].name);
+    else
+        wsprintf(msg + lstrlen(msg), "these %d items?", n);
+    if (MessageBox(h, msg, n == 1 ? "Confirm Delete" : "Confirm Multiple Delete",
+                   MB_YESNO | MB_ICONQUESTION) == IDYES && IsWindow(h))
+        remove_chosen(f);
 }
 
 /* names of DOS: eight characters, a dot, three */
@@ -698,7 +745,7 @@ static void rename_item(fold_win *f)
     char name[32], from[MAXPATH + 16], to[MAXPATH + 16];
     HWND h = f->h;
     int i = selected(f), g = group_of(f);
-    if (i < 0 || f->kind == FOLD_COMPUTER)
+    if (i < 0 || f->kind == FOLD_COMPUTER || f->kind == FOLD_BIN)
         return;
     lstrcpy(name, f->it[i].name);
     if (!p98_ask_name(h, "Rename", "&New name:", name, f->kind == FOLD_DIR ? 13 : 32) || !name[0] ||
@@ -713,8 +760,11 @@ static void rename_item(fold_win *f)
         if (!MoveFileN(from, to))
             message(f, "It cannot be renamed: there is a file with this name, or access is denied.",
                     MB_OK | MB_ICONSTOP);
-        if (IsWindow(h))
+        if (IsWindow(h)) {
+            lstrcpy(from, f->path);
             refresh_at(f, name);
+            p98_files_changed(from);
+        }
     } else if (f->kind == FOLD_PROGRAMS) {
         if (pm_group_named(name) >= 0) {
             message(f, "There is a group with this name.", MB_OK | MB_ICONEXCLAMATION);
@@ -742,23 +792,29 @@ static void new_folder(fold_win *f)
     if (!CreateDirectoryN(path))
         message(f, "The folder cannot be made: the name is there, or the disk is write-protected.",
                 MB_OK | MB_ICONSTOP);
-    if (IsWindow(h))
+    if (IsWindow(h)) {
+        lstrcpy(path, f->path);
         refresh_at(f, name);
+        p98_files_changed(path);
+    }
 }
 
-/* a shortcut of the item chosen on the desktop */
-static void make_shortcut(fold_win *f)
+/* what a shortcut of the item chosen has: its name and command line */
+static int command_of(fold_win *f, int i, char *name, char *cmd)
 {
-    char cmd[MAXPATH + 16], name[40];
-    int i = selected(f), g = group_of(f);
+    const int g = group_of(f);
     if (i < 0)
-        return;
+        return 0;
     fold_item *it = &f->it[i];
-    show_name(it, name, sizeof(name));
+    show_name(it, name, 40);
     if (it->type == T_DRIVE)
         wsprintf(cmd, "%c:\\", 'A' + (int)it->size);
     else if (it->type == T_PROGRAMS)
         lstrcpy(cmd, "::programs");
+    else if (it->type == T_BIN)
+        lstrcpy(cmd, "::recycled");
+    else if (it->type == T_GROUP)
+        return 0;
     else if (it->type == T_CONTROL)
         lstrcpy(cmd, "CONTROL.EXE");
     else if (it->type == T_PRINTERS)
@@ -772,9 +828,20 @@ static void make_shortcut(fold_win *f)
         else
             GetAppInfoN(cmd, name, 32);         /* a program's own name for itself */
     } else
-        return;
-    if (lstrlen(cmd) < 80)
+        return 0;
+    return lstrlen(cmd) < 80;
+}
+
+/* of the item chosen, on the desktop */
+static void make_shortcut(fold_win *f)
+{
+    char cmd[MAXPATH + 16], name[40];
+    char *files = f->kind == FOLD_DIR ? chosen_files(f) : NULL;
+    if (files)
+        p98_link_files(f->h, files, NULL, -1, -1);
+    else if (command_of(f, selected(f), name, cmd))
         p98_desk_add(name, cmd);
+    p98_free(files);
 }
 
 /* ---------------------------------------------------------------- Properties */
@@ -806,6 +873,14 @@ static const DLGITEM_N props_items[] = {
     { 84, 111, 48, 13, IDOK, BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE, "BUTTON", "OK" },
     { 136, 111, 48, 13, IDCANCEL, BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, "BUTTON", "Cancel" },
 };
+
+/* the folder a file in the bin was in */
+static void came_from(const fold_win *f, const fold_item *it, char *out)
+{
+    const char *path = f->bin[it->bin].path;
+    int n = (int)(p98_name_of(path) - path);
+    lstrcpyn(out, path, n > 3 ? n : n + 1);
+}
 
 static fold_win  *props_f;
 static fold_item *props_it;
@@ -867,7 +942,7 @@ static BOOL CALLBACK PropsProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             SetDlgItemText(dlg, 106, "Free:");
             SetDlgItemText(dlg, 108, "Capacity:");
             disk_free = disk_all = 0;
-            GetDiskFreeSpaceN((int)it->size, &disk_free, &disk_all);
+            GetDiskFreeSpaceN((int)it->size + 1, &disk_free, &disk_all);
             megabytes(disk_all - disk_free, t);
             SetDlgItemText(dlg, 105, t);
             megabytes(disk_free, t);
@@ -875,8 +950,15 @@ static BOOL CALLBACK PropsProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             megabytes(disk_all, t);
             SetDlgItemText(dlg, 109, t);
         } else {
-            SetDlgItemText(dlg, 105, f->path);
-            if (it->type != T_DIR) {
+            if (f->kind == FOLD_BIN) {
+                SetDlgItemText(dlg, 104, "Was in:");
+                SetDlgItemText(dlg, 108, "Deleted:");
+                came_from(f, it, t);
+                SetDlgItemText(dlg, 105, t);
+            } else {
+                SetDlgItemText(dlg, 105, f->path);
+            }
+            if (it->type != T_DIR || f->kind == FOLD_BIN) {
                 kilobytes(it->size, k);
                 wsprintf(t, "%s (%lu bytes)", k, (unsigned long)it->size);
                 SetDlgItemText(dlg, 107, t);
@@ -892,7 +974,7 @@ static BOOL CALLBACK PropsProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         for (int id = IDC_READONLY; id <= IDC_ARCHIVE; id++)
             if (it->type == T_DRIVE)
                 ShowWindow(GetDlgItem(dlg, id), SW_HIDE);
-            else if (it->type == T_DIR)
+            else if (it->type == T_DIR || f->kind == FOLD_BIN)
                 EnableWindow(GetDlgItem(dlg, id), FALSE);
         p98_center(dlg);
         return TRUE;
@@ -900,7 +982,7 @@ static BOOL CALLBACK PropsProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         draw_cake(dlg);
         return TRUE;
     case WM_COMMAND:
-        if (wp == IDOK && it->type >= T_PROGRAM) {
+        if (wp == IDOK && it->type >= T_PROGRAM && f->kind == FOLD_DIR) {
             BYTE a = (BYTE)((it->attr & ~0x23) | (IsDlgButtonChecked(dlg, IDC_READONLY) ? 1 : 0) |
                             (IsDlgButtonChecked(dlg, IDC_HIDDEN) ? 2 : 0) |
                             (IsDlgButtonChecked(dlg, IDC_ARCHIVE) ? 0x20 : 0));
@@ -931,8 +1013,15 @@ static void properties(fold_win *f)
             pm_items_changed(&pm_groups[g]);
     } else if (it->type == T_GROUP) {
         rename_item(f);
-    } else if (it->type == T_CONTROL || it->type == T_PRINTERS || it->type == T_PROGRAMS) {
+    } else if (it->type >= T_CONTROL && it->type <= T_BIN) {
         open_item(f, i);
+    } else if (it->link && f->kind == FOLD_DIR) {
+        char path[MAXPATH + 16];
+        HWND h = f->h;
+        full_path(f, it, path);
+        p98_link_properties(h, path);
+        if (IsWindow(h))                /* perhaps another icon */
+            refresh(f);
     } else {
         props_f = f;
         props_it = it;
@@ -995,17 +1084,22 @@ static void draw_item(fold_win *f, HDC dc, int i, int focus)
     RECT r;
     char t[40];
     fold_item *it = &f->it[i];
+    const int sel = it->sel || i == f->mark;
+    const column *c = columns(f);
     item_rect(f, i, &r);
     show_name(it, t, sizeof(t));
     COLORREF ink = GetSysColor(COLOR_WINDOWTEXT);
+    focus = focus || i == f->mark;
     if (f->view == 0) {
-        p98_draw_cell(dc, &r, icon_of(f, it), t, it->sel, focus, ink, (COLORREF)-1);
+        p98_draw_cell(dc, &r, icon_of(f, it), it->link, t, sel, focus, ink, (COLORREF)-1);
         return;
     }
     DrawIconEx(dc, r.left + 1, (r.top + r.bottom - 16) / 2, icon_of(f, it), 16, 16, 0, 0, DI_NORMAL);
-    int room = (f->view == 2 ? columns[0] : f->cw - 4) - 20;
+    if (it->link)
+        DrawIconEx(dc, r.left + 1, (r.top + r.bottom - 16) / 2, p98_own_icon(ICO_ARROW), 16, 16, 0, 0, DI_NORMAL);
+    int room = (f->view == 2 ? c->w : f->cw - 4) - 20;
     int w = min(LOWORD(GetTextExtent(dc, t, lstrlen(t))) + 6, room);
-    if (it->sel) {
+    if (sel) {
         RECT s = { r.left + 19, r.top + 1, r.left + 19 + w, r.bottom - 1 };
         FillRect(dc, &s, (HBRUSH)((focus ? COLOR_HIGHLIGHT : COLOR_BTNFACE) + 1));
         SetTextColor(dc, GetSysColor(focus ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT));
@@ -1016,17 +1110,18 @@ static void draw_item(fold_win *f, HDC dc, int i, int focus)
     if (f->view != 2)
         return;
     SetTextColor(dc, ink);
-    int x = r.left + columns[0];
-    t[0] = 0;
-    if (it->type >= T_PROGRAM)
-        kilobytes(it->size, t);
-    cell_text(dc, t, x, r.top, columns[1], 1);
-    type_name(it, t, sizeof(t));
-    cell_text(dc, t, x += columns[1], r.top, columns[2], 0);
-    t[0] = 0;
-    if (it->type >= T_DIR)
-        when(it, t);
-    cell_text(dc, t, x + columns[2], r.top, columns[3], 0);
+    for (int x = r.left + c->w; (++c)->name; x += c->w) {
+        char v[MAXPATH] = "";
+        if (c->what == 'T')
+            type_name(it, v, sizeof(v));
+        else if (c->what == 'S' && (it->type >= T_PROGRAM || f->kind == FOLD_BIN))
+            kilobytes(it->size, v);
+        else if (c->what == 'M' && it->type >= T_DIR)
+            when(it, v);
+        else if (c->what == 'F')
+            came_from(f, it, v);
+        cell_text(dc, v, x, r.top, c->w, c->what == 'S');
+    }
 }
 
 static void draw_tools(fold_win *f, HDC dc, const RECT *rc)
@@ -1070,14 +1165,14 @@ static void draw_status(fold_win *f, HDC dc, const RECT *rc)
         wsprintf(t, "%d object(s) selected", n);
     else
         wsprintf(t, "%d object(s)", f->n);
-    if (f->kind == FOLD_DIR) {
+    if (f->kind == FOLD_DIR || f->kind == FOLD_BIN) {
         for (int k2 = 0; k2 < f->n; k2++)
-            if (f->it[k2].type >= T_PROGRAM && (!n || f->it[k2].sel))
+            if ((f->it[k2].type >= T_PROGRAM || f->kind == FOLD_BIN) && (!n || f->it[k2].sel))
                 bytes += f->it[k2].size;
         megabytes(bytes, k);
         wsprintf(t + lstrlen(t), "    %s", k);
     } else if (n == 1 && f->it[i].type == T_DRIVE && GetDriveType((int)f->it[i].size) != DRIVE_REMOVABLE &&
-               GetDiskFreeSpaceN((int)f->it[i].size, &free_b, &total)) {
+               GetDiskFreeSpaceN((int)f->it[i].size + 1, &free_b, &total)) {
         megabytes(free_b, k);
         wsprintf(t, "Free Space: %s, ", k);
         megabytes(total, k);
@@ -1090,20 +1185,19 @@ static void draw_status(fold_win *f, HDC dc, const RECT *rc)
 
 static void draw_header(fold_win *f, HDC dc, const RECT *rc)
 {
-    static const char *const names[] = { "Name", "Size", "Type", "Modified" };
     int x = 0, h = p98.line_h + 6;
-    for (int i = 0; i < 5; i++) {
-        RECT r = { x, TOOL_H, i < 4 ? x + columns[i] + (i ? 0 : 2) : max(rc->right, x), TOOL_H + h };
+    for (const column *c = columns(f);; c++) {
+        RECT r = { x, TOOL_H, c->name ? x + c->w + (x ? 0 : 2) : max(rc->right, x), TOOL_H + h };
         x = r.right;
         if (r.left >= r.right)
             break;
         DrawEdge(dc, &r, EDGE_RAISED, BF_RECT | BF_SOFT | BF_ADJUST | BF_MIDDLE);
+        if (!c->name)
+            break;
         r.left += 4;
         SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
-        if (i < 4)
-            DrawText(dc, names[i], -1, &r, DT_SINGLELINE | DT_VCENTER | (i == 1 ? DT_RIGHT : 0));
+        DrawText(dc, c->name, -1, &r, DT_SINGLELINE | DT_VCENTER | (c->what == 'S' ? DT_RIGHT : 0));
     }
-    (void)f;
 }
 
 static void paint(fold_win *f)
@@ -1145,21 +1239,27 @@ static void read_icon(fold_win *f)
 {
     RECT b, r, x;
     char path[MAXPATH + 16];
-    if (f->kind != FOLD_DIR || f->icons >= MAXICONS || IsIconic(f->h))
+    if ((f->kind != FOLD_DIR && f->kind != FOLD_BIN) || f->icons >= MAXICONS || IsIconic(f->h) || p98_busy())
         return;
     body(f, &b);
     for (int i = 0; i < f->n; i++) {
         fold_item *it = &f->it[i];
         item_rect(f, i, &r);
-        if (it->type != T_PROGRAM || it->icon_read || !IntersectRect(&x, &r, &b))
+        if ((it->type != T_PROGRAM && !it->link) || it->icon_read || !IntersectRect(&x, &r, &b))
             continue;
         full_path(f, it, path);
         it->icon_read = 1;
-        it->icon = ExtractIconN(path);
-        if (it->icon) {
-            f->icons++;
-            redraw(f, i);
+        if (it->link) {
+            int own;
+            it->icon = p98_link_icon(path, &own);
+            it->own = (BYTE)own;
+        } else {
+            it->icon = ExtractIconN(path);
         }
+        if (it->icon)
+            f->icons++;
+        if (it->icon || it->link)
+            redraw(f, i);
         return;
     }
 }
@@ -1213,7 +1313,36 @@ static void command(fold_win *f, int id)
         break;
     }
     case IDM_SHORTCUT: make_shortcut(f); break;
-    case IDM_DELETE:   delete_items(f); break;
+    case IDM_DELETE:   delete_items(f, 0); break;
+    case IDM_KILL:     delete_items(f, 1); break;
+    case IDM_CUT:
+    case IDM_COPY: {
+        char *files = chosen_files(f);
+        if (files && f->kind == FOLD_DIR)
+            p98_clip_set(files, id == IDM_CUT);
+        else
+            p98_free(files);
+        break;
+    }
+    case IDM_PASTE:
+        if (f->kind == FOLD_DIR)
+            p98_paste(f->h, lstrcpy(t, f->path));
+        break;
+    case IDM_PASTELNK:
+        if (f->kind == FOLD_DIR)
+            p98_paste_links(f->h, lstrcpy(t, f->path), 0, 0);
+        break;
+    case IDM_LINK:
+    case IDM_RESTORE: {
+        char *files = chosen_files(f);
+        if (files && id == IDM_LINK && f->kind == FOLD_DIR)
+            p98_link_files(f->h, files, lstrcpy(t, f->path), 0, 0);
+        else if (files && id == IDM_RESTORE && f->kind == FOLD_BIN)
+            p98_restore(f->h, files);
+        p98_free(files);
+        break;
+    }
+    case IDM_EMPTY:    p98_empty_bin(f->h); break;
     case IDM_RENAME:   rename_item(f); break;
     case IDM_PROPS:    properties(f); break;
     case IDM_CLOSE:    SendMessage(f->h, WM_CLOSE, 0, 0); break;
@@ -1238,6 +1367,18 @@ static void fill_file(fold_win *f, HMENU m, int context)
 {
     int one = selected(f) >= 0, disk = f->kind == FOLD_COMPUTER;
     UINT some = one ? MF_STRING : MF_STRING | MF_GRAYED, own = one && !disk ? MF_STRING : MF_STRING | MF_GRAYED;
+    if (f->kind == FOLD_BIN) {
+        if (one || !context) {
+            AppendMenu(m, some, IDM_RESTORE, "R&estore");
+            AppendMenu(m, some, IDM_DELETE, "&Delete");
+            AppendMenu(m, some, IDM_PROPS, "P&roperties");
+        }
+        if (!context)
+            AppendMenu(m, MF_SEPARATOR, 0, NULL);
+        if (!one || !context)
+            AppendMenu(m, f->n ? MF_STRING : MF_STRING | MF_GRAYED, IDM_EMPTY, "Empty Recycle &Bin");
+        return;
+    }
     if (one || !context) {
         AppendMenu(m, some, IDM_OPEN, "&Open");
         SetMenuDefaultItem(m, IDM_OPEN, FALSE);
@@ -1252,13 +1393,39 @@ static void fill_file(fold_win *f, HMENU m, int context)
         if (f->kind == FOLD_PROGRAMS)
             AppendMenu(m, MF_STRING, IDM_NEWGROUP, "&New Group...");
     }
+    if (context && f->kind == FOLD_DIR) {
+        AppendMenu(m, MF_SEPARATOR, 0, NULL);
+        if (one) {
+            AppendMenu(m, MF_STRING, IDM_CUT, "Cu&t");
+            AppendMenu(m, MF_STRING, IDM_COPY, "&Copy");
+        } else {
+            const UINT paste = p98_clip_there() ? MF_STRING : MF_STRING | MF_GRAYED;
+            AppendMenu(m, paste, IDM_PASTE, "&Paste");
+            AppendMenu(m, paste, IDM_PASTELNK, "Paste &Shortcut");
+        }
+    }
     if (one || !context) {
         AppendMenu(m, MF_SEPARATOR, 0, NULL);
+        if (f->kind == FOLD_DIR)
+            AppendMenu(m, some, IDM_LINK, "Create S&hortcut");
         AppendMenu(m, some, IDM_SHORTCUT, "Create &Shortcut on Desktop");
         AppendMenu(m, own, IDM_DELETE, "&Delete");
         AppendMenu(m, own, IDM_RENAME, "Rena&me...");
         AppendMenu(m, some, IDM_PROPS, "P&roperties");
     }
+}
+
+static void fill_edit(fold_win *f, HMENU m)
+{
+    const int files = f->kind == FOLD_DIR;
+    const UINT some = files && selected(f) >= 0 ? MF_STRING : MF_STRING | MF_GRAYED;
+    const UINT paste = files && p98_clip_there() ? MF_STRING : MF_STRING | MF_GRAYED;
+    AppendMenu(m, some, IDM_CUT, "Cu&t\tCtrl+X");
+    AppendMenu(m, some, IDM_COPY, "&Copy\tCtrl+C");
+    AppendMenu(m, paste, IDM_PASTE, "&Paste\tCtrl+V");
+    AppendMenu(m, paste, IDM_PASTELNK, "Paste &Shortcut");
+    AppendMenu(m, MF_SEPARATOR, 0, NULL);
+    AppendMenu(m, MF_STRING, IDM_SELALL, "Select &All\tCtrl+A");
 }
 
 static void fill_view(fold_win *f, HMENU m)
@@ -1274,7 +1441,7 @@ static void fill_view(fold_win *f, HMENU m)
     AppendMenu(by, MF_STRING, IDM_BYSIZE, "by &Size");
     AppendMenu(by, MF_STRING, IDM_BYDATE, "by &Date");
     CheckMenuItem(by, (UINT)f->sort, MF_CHECKED);
-    AppendMenu(m, f->kind == FOLD_DIR ? MF_POPUP : MF_POPUP | MF_GRAYED, (UINT)by, "Arrange &Icons");
+    AppendMenu(m, f->kind == FOLD_DIR || f->kind == FOLD_BIN ? MF_POPUP : MF_POPUP | MF_GRAYED, (UINT)by, "Arrange &Icons");
     AppendMenu(m, MF_SEPARATOR, 0, NULL);
     AppendMenu(m, f->kind == FOLD_COMPUTER ? MF_STRING | MF_GRAYED : MF_STRING, IDM_UP, "&Up One Level\tBackspace");
     AppendMenu(m, MF_STRING, IDM_REFRESH, "&Refresh\tF5");
@@ -1283,18 +1450,18 @@ static void fill_view(fold_win *f, HMENU m)
 static void init_popup(fold_win *f, HMENU menu)
 {
     HMENU bar = GetMenu(f->h);
-    int which = GetSubMenu(bar, 0) == menu ? 0 : GetSubMenu(bar, 1) == menu ? 1 : -1;
+    int which = GetSubMenu(bar, 0) == menu ? 0 : GetSubMenu(bar, 1) == menu ? 1 : GetSubMenu(bar, 2) == menu ? 2 : -1;
     if (which < 0)
         return;
     while (GetMenuItemCount(menu) > 0)
         DeleteMenu(menu, 0, MF_BYPOSITION);
-    if (which) {
+    if (which == 2)
         fill_view(f, menu);
+    if (which == 1)
+        fill_edit(f, menu);
+    if (which)
         return;
-    }
     fill_file(f, menu, 0);
-    AppendMenu(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenu(menu, MF_STRING, IDM_SELALL, "Select &All\tCtrl+A");
     AppendMenu(menu, MF_SEPARATOR, 0, NULL);
     AppendMenu(menu, MF_STRING, IDM_CLOSE, "&Close");
 }
@@ -1324,13 +1491,16 @@ static void key(fold_win *f, int vk)
     page = max(1, (b.bottom - b.top) / f->ch) * f->cols;
     switch (vk) {
     case VK_RETURN: command(f, IDM_OPEN); return;
-    case VK_DELETE: command(f, IDM_DELETE); return;
+    case VK_DELETE: command(f, GetKeyState(VK_SHIFT) < 0 ? IDM_KILL : IDM_DELETE); return;
     case VK_BACK:   go_up(f); return;
     case VK_F2:     command(f, IDM_RENAME); return;
     case VK_F5:     command(f, IDM_REFRESH); return;
     case 'A':
+    case 'X':
+    case 'C':
+    case 'V':
         if (GetKeyState(VK_CONTROL) < 0)
-            command(f, IDM_SELALL);
+            command(f, vk == 'A' ? IDM_SELALL : vk == 'X' ? IDM_CUT : vk == 'C' ? IDM_COPY : IDM_PASTE);
         return;
     case VK_APPS: {
         RECT r = b;
@@ -1376,6 +1546,164 @@ static void letter(fold_win *f, int c)
     }
 }
 
+/* ---------------------------------------------------------------- dragging what is chosen */
+
+static void press_on(fold_win *f, int button, int x, int y)
+{
+    f->press = button;
+    f->press_x = x;
+    f->press_y = y;
+    f->alone = 0;
+    if (button)
+        SetCapture(f->h);
+}
+
+static void drag_free(void)
+{
+    p98_free(drag.files);
+    memset(&drag, 0, sizeof(drag));
+}
+
+static void drag_cancel(void)
+{
+    if (!drag.f)
+        return;
+    drag_free();
+    p98_drag_end();
+    ReleaseCapture();
+}
+
+/* the group's item that was dragged is not there any more */
+static void drag_remove(void)
+{
+    const int g = group_of(drag.f);
+    for (int i = 0; g >= 0 && i < pm_groups[g].n; i++)
+        if (!lstrcmp(pm_groups[g].it[i].cmd, drag.item.cmd) && !lstrcmp(pm_groups[g].it[i].desc, drag.item.desc)) {
+            pm_remove_item(&pm_groups[g], i);
+            return;
+        }
+}
+
+static void drag_start(fold_win *f)
+{
+    char name[40], cmd[MAXPATH + 16];
+    memset(&drag, 0, sizeof(drag));
+    if (p98_busy())
+        return;
+    if (f->kind == FOLD_DIR || f->kind == FOLD_BIN) {
+        drag.d.files = drag.files = chosen_files(f);
+        if (!drag.files)
+            return;
+    } else {
+        const int i = selected(f), group = f->kind == FOLD_GROUP;
+        if (!command_of(f, i, name, cmd))
+            return;
+        lstrcpyn(drag.item.desc, group ? f->it[i].name : name, sizeof(drag.item.desc));
+        lstrcpyn(drag.item.cmd, cmd, sizeof(drag.item.cmd));
+        drag.d.item = &drag.item;
+        drag.d.group = group;
+        if (group)
+            drag.d.remove = drag_remove;
+    }
+    drag.d.right = f->press == 2;
+    drag.f = f;
+}
+
+/* the button was let go; the window may be no more after it */
+static void drag_drop(fold_win *f)
+{
+    ReleaseCapture();
+    f->press = 0;
+    p98_drag_drop(f->h, &drag.d);
+    drag_free();
+}
+
+/* where in a folder window something is dropped */
+BOOL p98_fold_target(p98_drop *t)
+{
+    fold_win *f = windows_;
+    POINT p = { t->x, t->y };
+    while (f && f->h != t->h)
+        f = f->next;
+    if (!f)
+        return FALSE;
+    ScreenToClient(f->h, &p);
+    int i = hit(f, p.x, p.y);
+    const int home = drag.f == f;
+    if (home && i >= 0 && f->it[i].sel)
+        i = -1;                         /* what is dragged itself */
+    const fold_item *it = i >= 0 ? &f->it[i] : NULL;
+    t->item = i;
+    switch (f->kind) {
+    case FOLD_BIN:
+        t->kind = DROP_BIN;
+        t->item = -1;
+        break;
+    case FOLD_COMPUTER:
+        if (it && it->type == T_DRIVE) {
+            t->kind = DROP_DIR;
+            wsprintf(t->path, "%c:\\", 'A' + (int)it->size);
+        } else if (it && it->type == T_BIN) {
+            t->kind = DROP_BIN;
+        }
+        break;
+    case FOLD_PROGRAMS:
+        if (it) {
+            t->kind = DROP_GROUP;
+            lstrcpy(t->path, it->name);
+        }
+        break;
+    case FOLD_GROUP: {
+        const int g = group_of(f);
+        if (it && g >= 0 && (int)it->size < pm_groups[g].n) {
+            t->kind = DROP_RUN;
+            lstrcpy(t->path, pm_groups[g].it[it->size].cmd);
+        } else if (!home) {
+            t->kind = DROP_GROUP;
+            lstrcpy(t->path, f->path);
+        } else {
+            t->kind = DROP_HERE;
+        }
+        break;
+    }
+    case FOLD_DIR: {
+        char path[MAXPATH + 16];
+        t->kind = DROP_DIR;
+        lstrcpy(t->path, f->path);
+        if (it) {
+            p98_link l;
+            full_path(f, it, path);
+            if (it->type == T_DIR || (it->own == ICO_FOLDER && p98_link_read(path, &l) &&
+                                      lstrcpyn(path, l.target, MAXPATH))) {
+                lstrcpyn(t->path, path, MAXPATH);
+                if (t->path[lstrlen(t->path) - 1] != '\\')
+                    lstrcat(t->path, "\\");
+            } else if (it->type == T_PROGRAM || (it->link && (it->icon || it->own == ICO_PROGRAM))) {
+                t->kind = DROP_RUN;
+                lstrcpyn(t->path, path, sizeof(t->path));
+            } else {
+                t->item = -1;
+            }
+        }
+        break;
+    }
+    }
+    return TRUE;
+}
+
+/* what is dragged would go to an item of the window h (-1: none of it) */
+void p98_fold_mark(HWND h, int item)
+{
+    for (fold_win *f = windows_; f; f = f->next) {
+        const int was = f->mark;
+        f->mark = f->h == h ? item : -1;
+        if (f->mark != was) {
+            redraw(f, was);
+            redraw(f, f->mark);
+        }
+    }
+}
+
 static void button_down(fold_win *f, int x, int y, WPARAM keys)
 {
     if (y < TOOL_H) {
@@ -1388,14 +1716,16 @@ static void button_down(fold_win *f, int x, int y, WPARAM keys)
         return;
     }
     if (f->view == 2 && y < TOOL_H + p98.line_h + 6) {
-        int c = 0, at = columns[0] + 2;
-        while (c < 4 && x >= at)
-            at += ++c < 4 ? columns[c] : 0;
-        if (c < 4)
-            command(f, IDM_BYNAME + c);
+        const column *c = columns(f);
+        for (int at = 2; c->name && x >= (at += c->w);)
+            c++;
+        if (c->name && c->what != 'F')
+            command(f, c->what == 'N' ? IDM_BYNAME : c->what == 'S' ? IDM_BYSIZE :
+                    c->what == 'T' ? IDM_BYTYPE : IDM_BYDATE);
         return;
     }
     int i = hit(f, x, y);
+    press_on(f, i >= 0 ? 1 : 0, x, y);
     if (i >= 0 && (keys & MK_CONTROL)) {
         f->it[i].sel = !f->it[i].sel;
         f->caret = i;
@@ -1403,6 +1733,9 @@ static void button_down(fold_win *f, int x, int y, WPARAM keys)
         redraw_status(f);
     } else if (i >= 0 && (keys & MK_SHIFT)) {
         select_range(f, max(f->caret, 0), i, f->caret);
+    } else if (i >= 0 && f->it[i].sel) {
+        f->caret = i;                   /* all of them may be dragged */
+        f->alone = 1;
     } else {
         select_range(f, i, i, i);
     }
@@ -1413,11 +1746,11 @@ static LRESULT CALLBACK FoldProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     fold_win *f = (fold_win *)(intptr_t)GetWindowLong(h, 0);
     int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
     if (msg == WM_CREATE) {
-        f = (fold_win *)galloc(sizeof(*f));
+        f = (fold_win *)p98_alloc(sizeof(*f));
         if (!f)
             return -1;
         f->h = h;
-        f->caret = -1;
+        f->caret = f->mark = -1;
         f->kind = FOLD_COMPUTER;
         f->sort = IDM_BYNAME;
         f->view = last_view;
@@ -1467,7 +1800,35 @@ static LRESULT CALLBACK FoldProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN:
         button_down(f, x, y, wp);
         return 0;
+    case WM_MOUSEMOVE:
+        if (drag.f == f) {
+            if (GetCapture() == h)
+                p98_drag_over(&drag.d);
+            else
+                drag_cancel();
+        } else if (f->press && GetCapture() == h) {
+            const int dx = x - f->press_x, dy = y - f->press_y;
+            if (dx * dx + dy * dy < 25)
+                return 0;
+            drag_start(f);
+            if (drag.f)
+                p98_drag_over(&drag.d);
+            else
+                f->press = 0;
+        }
+        return 0;
     case WM_LBUTTONUP:
+        if (drag.f == f && f->press == 1) {
+            drag_drop(f);
+            return 0;
+        }
+        if (f->press == 1) {
+            f->press = 0;
+            ReleaseCapture();
+            if (f->alone)
+                select_range(f, f->caret, f->caret, f->caret);
+            return 0;
+        }
         if (f->up_down) {
             RECT r = { 0, 0, BOX_UP_W + 4, TOOL_H };
             f->up_down = 0;
@@ -1489,20 +1850,47 @@ static LRESULT CALLBACK FoldProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int i = hit(f, x, y);
         if (i < 0 || !f->it[i].sel)
             select_range(f, i, i, i);
+        if (i >= 0 && !f->press)
+            press_on(f, 2, x, y);
         return 0;
     }
     case WM_RBUTTONUP: {
         RECT b;
         POINT p = { x, y };
+        if (drag.f == f && f->press == 2) {
+            drag_drop(f);
+            return 0;
+        }
+        if (f->press == 2) {
+            f->press = 0;
+            ReleaseCapture();
+        }
         body(f, &b);
         if (PtInRect(&b, p))
             context_menu(f, x, y);
         return 0;
     }
+    case WM_KEYUP:
+        if (drag.f == f && (wp == VK_CONTROL || wp == VK_SHIFT))
+            p98_drag_over(&drag.d);
+        return 0;
     case WM_KEYDOWN:
+        if (drag.f == f) {              /* another key, another thing done with it */
+            if (wp == VK_ESCAPE) {
+                f->press = 0;
+                drag_cancel();
+            } else if (wp == VK_CONTROL || wp == VK_SHIFT) {
+                p98_drag_over(&drag.d);
+            }
+            return 0;
+        }
         key(f, (int)wp);
         return 0;
     case WM_SYSKEYDOWN:
+        if (wp == VK_RETURN) {
+            command(f, IDM_PROPS);
+            return 0;
+        }
         if (wp == VK_F10 && GetKeyState(VK_SHIFT) < 0) {
             key(f, VK_APPS);
             return 0;
@@ -1526,8 +1914,10 @@ static LRESULT CALLBACK FoldProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 break;
             }
         SetWindowLong(h, 0, 0);
+        if (drag.f == f)
+            drag_cancel();
         drop_items(f);
-        gfree(f);
+        p98_free(f);
         return 0;
     }
     return DefWindowProc(h, msg, wp, lp);
@@ -1554,7 +1944,7 @@ void p98_open_folder(int kind, const char *path)
 {
     static int places;
     char p[MAXPATH];
-    if (!folder_path(p98.desk ? p98.desk : p98.bar, kind, path, p))
+    if (!folder_path(p98.desk ? p98.desk : p98.bar, &kind, path, p))
         return;
     for (fold_win *f = windows_; f; f = f->next)
         if (f->kind == kind && !lstrcmpi(f->path, p)) {
@@ -1570,6 +1960,7 @@ void p98_open_folder(int kind, const char *path)
     HMENU bar = CreateMenu(), help = CreatePopupMenu();
     AppendMenu(help, MF_STRING, IDM_ABOUT, "&About PROG98");
     AppendMenu(bar, MF_POPUP, (UINT)CreatePopupMenu(), "&File");
+    AppendMenu(bar, MF_POPUP, (UINT)CreatePopupMenu(), "&Edit");
     AppendMenu(bar, MF_POPUP, (UINT)CreatePopupMenu(), "&View");
     AppendMenu(bar, MF_POPUP, (UINT)help, "&Help");
     HWND h = CreateWindow("CabinetWClass", "", WS_OVERLAPPEDWINDOW | WS_VSCROLL, w.left + 90 + d, w.top + 14 + d,
@@ -1593,5 +1984,32 @@ void p98_groups_changed(void)
         }
         if (f->kind == FOLD_GROUP || f->kind == FOLD_PROGRAMS)
             refresh(f);
+    }
+}
+
+/* a directory's files changed (dir with its '\\'), or the Recycle Bin's (NULL) */
+void p98_files_changed(const char *dir)
+{
+    for (fold_win *f = windows_; f; f = f->next) {
+        if (!dir) {
+            if (f->kind == FOLD_BIN)
+                refresh(f);
+            else if (f->kind == FOLD_COMPUTER)
+                InvalidateRect(f->h, NULL, FALSE);
+            continue;
+        }
+        const int n = lstrlen(dir);
+        char head[MAXPATH];
+        lstrcpyn(head, f->path, min(n + 1, (int)sizeof(head)));
+        if (f->kind != FOLD_DIR || lstrcmpi(head, dir))
+            continue;
+        if (p98_is_directory(f->path)) {
+            if (!f->path[n])
+                refresh(f);
+        } else if (p98_is_directory(dir)) {     /* the one it shows was there */
+            go(f, FOLD_DIR, dir);
+        } else {
+            go(f, FOLD_COMPUTER, "");
+        }
     }
 }

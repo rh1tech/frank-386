@@ -162,6 +162,10 @@ static int parse_vk(const char *s)
     if (!strcmp(s, "DELETE")) return VK_DELETE;
     if (!strcmp(s, "PGUP")) return VK_PRIOR;
     if (!strcmp(s, "PGDN")) return VK_NEXT;
+    if (!strcmp(s, "INSERT")) return VK_INSERT;
+    if (!strcmp(s, "WIN")) return VK_LWIN;
+    if (!strcmp(s, "APPS")) return VK_APPS;
+    if (!strcmp(s, "PAUSE")) return VK_PAUSE;
     if (s[0] == 'F' && s[1] >= '1' && s[1] <= '9') return VK_F1 + atoi(s + 1) - 1;
     return (int)strtol(s, NULL, 0);
 }
@@ -173,7 +177,7 @@ static void key(int vk, int down)
         { VK_CONTROL, 0x1D }, { VK_MENU, 0x38 }, { VK_SPACE, 0x39 }, { VK_BACK, 0x0E },
         { VK_LEFT, 0x14B }, { VK_RIGHT, 0x14D }, { VK_UP, 0x148 }, { VK_DOWN, 0x150 },
         { VK_HOME, 0x147 }, { VK_END, 0x14F }, { VK_DELETE, 0x153 }, { VK_PRIOR, 0x149 },
-        { VK_NEXT, 0x151 },
+        { VK_NEXT, 0x151 }, { VK_INSERT, 0x152 }, { VK_LWIN, 0x15B }, { VK_APPS, 0x15D },
     };
     int sc = 0;
     for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++)

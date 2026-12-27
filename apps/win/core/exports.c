@@ -129,7 +129,11 @@ extern void DlgDirSelect(void);
 extern void DlgDirSelectComboBox(void);
 extern void DlgDirSelectComboBoxEx(void);
 extern void DlgDirSelectEx(void);
+extern void DragAcceptFiles(void);
 extern void DragDetect(void);
+extern void DragFinish(void);
+extern void DragQueryFile(void);
+extern void DragQueryPoint(void);
 extern void DrawAnimatedRects(void);
 extern void DrawEdge(void);
 extern void DrawFocusRect(void);
@@ -140,6 +144,8 @@ extern void DrawMenuBar(void);
 extern void DrawStateN(void);
 extern void DrawText(void);
 extern void DrawTextEx(void);
+extern void DropFilesN(void);
+extern void DropTargetN(void);
 extern void Ellipse(void);
 extern void EmptyClipboard(void);
 extern void EnableCommNotification(void);
@@ -529,6 +535,7 @@ extern void Rectangle(void);
 extern void RedrawWindow(void);
 extern void RegisterClass(void);
 extern void RegisterClipboardFormat(void);
+extern void RegisterHotKey(void);
 extern void RegisterShellHookWindow(void);
 extern void RegisterWindowMessage(void);
 extern void ReleaseCapture(void);
@@ -601,6 +608,7 @@ extern void SetDlgItemText(void);
 extern void SetDoubleClickTime(void);
 extern void SetEnvironment(void);
 extern void SetFileAttributes(void);
+extern void SetFileDateN(void);
 extern void SetFocus(void);
 extern void SetForegroundWindow(void);
 extern void SetHookFlags(void);
@@ -702,6 +710,7 @@ extern void UnionRect(void);
 extern void UnloadInstalledDrivers(void);
 extern void UnrealizeObject(void);
 extern void UnregisterClass(void);
+extern void UnregisterHotKey(void);
 extern void UpdateColors(void);
 extern void UpdateWindow(void);
 extern void UserYield(void);
@@ -713,6 +722,7 @@ extern void WaitMessage(void);
 extern void WinDirListAttrN(void);
 extern void WinDirListN(void);
 extern void WinExec(void);
+extern void WinExecInN(void);
 extern void WinFindFilesN(void);
 extern void WinHelp(void);
 extern void WinRegQueryClassStringN(void);
@@ -1429,7 +1439,7 @@ static const void *const exports_user[931] = {
     [930] = (const void *)MessageBoxEx,
 };
 
-static const void *const exports_winn[54] = {
+static const void *const exports_winn[64] = {
     [1] = (const void *)DialogBoxIndirectN,
     [2] = (const void *)CreateDialogIndirectN,
     [3] = (const void *)CreateAcceleratorTableN,
@@ -1483,6 +1493,16 @@ static const void *const exports_winn[54] = {
     [51] = (const void *)SetMenuLookN,
     [52] = (const void *)SetMenuItemIconN,
     [53] = (const void *)GetWindowIconN,
+    [54] = (const void *)RegisterHotKey,
+    [55] = (const void *)UnregisterHotKey,
+    [56] = (const void *)DragAcceptFiles,
+    [57] = (const void *)DragQueryFile,
+    [58] = (const void *)DragQueryPoint,
+    [59] = (const void *)DragFinish,
+    [60] = (const void *)DropTargetN,
+    [61] = (const void *)DropFilesN,
+    [62] = (const void *)WinExecInN,
+    [63] = (const void *)SetFileDateN,
 };
 
 static const void *const exports_commdlg[28] = {

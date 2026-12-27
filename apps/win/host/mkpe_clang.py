@@ -14,6 +14,13 @@ TRAY32 (TRAY32.EXE): Windows 95's icons beside the clock: Shell_NotifyIconA
     Drop this icon ("dropped: 1"), Exit; a double click hides and shows the
     window; PROG98 started later: "TaskbarCreated 1". The icon it leaves
     goes with its window.
+BAR32 (BAR32.EXE): a bar at an edge of the screen (SHAppBarMessage ABM_NEW,
+    ABM_QUERYPOS, ABM_SETPOS), first at the right: "new 1 0, key 1 0" (the
+    second ABM_NEW and RegisterHotKey of the same keys fail), "at 2:
+    490,0-640,372", "work 0,0-490,372"; Ctrl+Alt+K: "keys 1"; files dropped
+    on it: "drop 1: 2, 19 19 1" (how many, the first's length by
+    DragQueryFileA and W), the last one's name; a click: the next edge; the
+    right button ends it.
 
 Built with
 
@@ -229,6 +236,198 @@ PROGRAMS = {
         '3kjvN/Zh7kXuJe4W7yv2G+z33Bvc293fOyy/jm/jP8jz/AN/Fd/My/xB/kM/wj/Jf44/zJ/hv8d/jf8Sf41/iX+V/x9'
         '/g/8J7hGUCI3BCh/CgEBX2CYqQFo4Kp4QfCs8IZ4WqMCNcFnzi3eIKcYM4KH5dfFL8tvgd8QdiVfyFOCf+WXxf/FAMS'
         'J+R1khfkCRpi7RV6pb6pEekpKRLJekJ6SnptPSM9JxE/t8+of0TUqa7BQ=='
+    ),
+    'BAR32': (
+# /* BAR32: a bar at an edge of the screen as Windows 95 has them for a Win32
+#  * program (SHAppBarMessage ABM_NEW, ABM_QUERYPOS, ABM_SETPOS, its
+#  * notifications), a hot key (RegisterHotKey) and files dropped on it
+#  * (DragAcceptFiles, WM_DROPFILES, DragQueryFileA and W); its findings are
+#  * its lines */
+# typedef unsigned int UINT, DWORD, HWND, HICON, HMENU, HDC, HINST, HDROP;
+# typedef unsigned short WCHAR;
+# typedef struct { int left, top, right, bottom; } RECT;
+# typedef struct { int x, y; } POINT;
+# typedef struct { HWND h; UINT msg, wp, lp; DWORD time; POINT pt; } MSG;
+# typedef struct { HDC dc; int erase; RECT rc; int a, b; char r[32]; } PAINT;
+# typedef unsigned (__stdcall *PROC)(HWND, UINT, UINT, UINT);
+# typedef struct { UINT style; PROC proc; int c, w; HINST inst; HICON icon; UINT cur, bg;
+#                  const char *menu, *name; } WNDCLASS;
+# typedef struct { DWORD size; HWND h; UINT msg, edge; RECT rc; int lp; } ABD;
+# #define F(r) __declspec(dllimport) r __stdcall
+# F(UINT) SHAppBarMessage(DWORD, ABD *);
+# F(void) DragAcceptFiles(HWND, int);
+# F(UINT) DragQueryFileA(HDROP, UINT, char *, UINT);
+# F(UINT) DragQueryFileW(HDROP, UINT, WCHAR *, UINT);
+# F(int) DragQueryPoint(HDROP, POINT *);
+# F(void) DragFinish(HDROP);
+# F(HINST) GetModuleHandleA(const char *);
+# F(void) ExitProcess(UINT);
+# F(UINT) LoadCursorA(HINST, UINT);
+# F(int) RegisterClassA(WNDCLASS *);
+# F(HWND) CreateWindowExA(DWORD, const char *, const char *, DWORD, int, int, int, int, HWND,
+#                         HMENU, HINST, void *);
+# F(int) GetMessageA(MSG *, HWND, UINT, UINT);
+# F(int) DispatchMessageA(MSG *);
+# F(UINT) DefWindowProcA(HWND, UINT, UINT, UINT);
+# F(HDC) BeginPaint(HWND, PAINT *);
+# F(int) EndPaint(HWND, PAINT *);
+# F(int) InvalidateRect(HWND, RECT *, int);
+# F(int) ShowWindow(HWND, int);
+# F(int) MoveWindow(HWND, int, int, int, int, int);
+# F(int) DestroyWindow(HWND);
+# F(void) PostQuitMessage(int);
+# F(int) GetSystemMetrics(int);
+# F(int) SystemParametersInfoA(UINT, UINT, void *, UINT);
+# F(int) RegisterHotKey(HWND, int, UINT, UINT);
+# F(int) UnregisterHotKey(HWND, int);
+# F(int) TextOutA(HDC, int, int, const char *, int);
+# __declspec(dllimport) int __cdecl wsprintfA(char *, const char *, ...);
+#
+# #define WM_BAR 0x465
+# static char line[6][100];
+# static ABD bar;
+# static int keys, moved, full, drops;
+#
+# /* to an edge: where it may be, its own size of that, it is */
+# static void dock(UINT edge)
+# {
+#     RECT *r = &bar.rc, w;
+#     bar.edge = edge;
+#     r->left = r->top = 0;
+#     r->right = GetSystemMetrics(0);
+#     r->bottom = GetSystemMetrics(1);
+#     SHAppBarMessage(2, &bar);
+#     if (edge == 0)
+#         r->right = r->left + 150;
+#     else if (edge == 1)
+#         r->bottom = r->top + 40;
+#     else if (edge == 2)
+#         r->left = r->right - 150;
+#     else
+#         r->top = r->bottom - 40;
+#     SHAppBarMessage(3, &bar);
+#     MoveWindow(bar.h, r->left, r->top, r->right - r->left, r->bottom - r->top, 1);
+#     SystemParametersInfoA(48, 0, &w, 0);
+#     wsprintfA(line[1], "at %d: %d,%d-%d,%d", edge, r->left, r->top, r->right, r->bottom);
+#     wsprintfA(line[2], "work %d,%d-%d,%d", w.left, w.top, w.right, w.bottom);
+#     InvalidateRect(bar.h, 0, 1);
+# }
+#
+# static void dropped(HWND h, HDROP d)
+# {
+#     static char a[80];
+#     static WCHAR w[80];
+#     POINT p;
+#     UINT n = DragQueryFileA(d, 0xFFFFFFFF, 0, 0), len = DragQueryFileA(d, 0, 0, 0);
+#     DragQueryFileA(d, n - 1, a, sizeof(a));
+#     UINT wide = DragQueryFileW(d, 0, w, 80);
+#     int in = DragQueryPoint(d, &p);
+#     DragFinish(d);
+#     wsprintfA(line[4], "drop %d: %d, %d %d %d", ++drops, n, len, wide, w[0] == 'C' && w[wide] == 0);
+#     wsprintfA(line[5], "%s %d", a + 11, in && p.x >= 0 && p.y >= 0);
+#     InvalidateRect(h, 0, 1);
+# }
+#
+# static unsigned __stdcall proc(HWND h, UINT msg, UINT wp, UINT lp)
+# {
+#     switch (msg) {
+#     case WM_BAR:
+#         if (wp == 1) {                  /* ABN_POSCHANGED */
+#             moved++;
+#             dock(bar.edge);
+#         }
+#         if (wp == 2)
+#             full += lp ? 1 : 100;       /* ABN_FULLSCREENAPP */
+#         break;
+#     case 0x312:                         /* WM_HOTKEY */
+#         keys += wp == 7 ? 1 : 100;
+#         break;
+#     case 0x233:                         /* WM_DROPFILES */
+#         dropped(h, wp);
+#         return 0;
+#     case 0x202:                         /* WM_LBUTTONUP: the next edge */
+#         dock((bar.edge + 1) & 3);
+#         return 0;
+#     case 0x205:                         /* WM_RBUTTONUP */
+#         DestroyWindow(h);
+#         return 0;
+#     case 0x0F: {                        /* WM_PAINT */
+#         PAINT ps;
+#         HDC dc = BeginPaint(h, &ps);
+#         int tall = bar.rc.bottom - bar.rc.top > 60;
+#         wsprintfA(line[3], "keys %d, moved %d", keys, moved);
+#         for (int i = 0; i < 6; i++) {
+#             int n = 0;
+#             while (line[i][n])
+#                 n++;
+#             TextOutA(dc, tall ? 4 : 4 + 200 * (i / 2), tall ? 4 + 18 * i : 3 + 17 * (i & 1), line[i], n);
+#         }
+#         EndPaint(h, &ps);
+#         return 0;
+#     }
+#     case 2:                             /* WM_DESTROY */
+#         SHAppBarMessage(1, &bar);
+#         UnregisterHotKey(h, 7);
+#         PostQuitMessage(0);
+#         return 0;
+#     default:
+#         return DefWindowProcA(h, msg, wp, lp);
+#     }
+#     InvalidateRect(h, 0, 1);
+#     return 0;
+# }
+#
+# void __stdcall start(void)
+# {
+#     static WNDCLASS c;
+#     MSG m;
+#     HINST inst = GetModuleHandleA(0);
+#     c.proc = proc;
+#     c.inst = inst;
+#     c.cur = LoadCursorA(0, 32512);
+#     c.bg = 16;
+#     c.name = "Bar32";
+#     RegisterClassA(&c);
+#     HWND h = CreateWindowExA(0x88, "Bar32", "BAR32", 0x80800000, 0, 0, 10, 10, 0, 0, inst, 0);
+#     bar.size = sizeof(bar);
+#     bar.h = h;
+#     bar.msg = WM_BAR;
+#     int is = SHAppBarMessage(0, &bar), twice = SHAppBarMessage(0, &bar);
+#     int key = RegisterHotKey(h, 7, 3, 'K'), same = RegisterHotKey(h, 8, 3, 'K');
+#     wsprintfA(line[0], "new %d %d, key %d %d", is, twice, key, same);
+#     DragAcceptFiles(h, 1);
+#     dock(2);
+#     ShowWindow(h, 4);
+#     while (GetMessageA(&m, 0, 0, 0) > 0)
+#         DispatchMessageA(&m);
+#     ExitProcess(0);
+# }
+        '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'
     ),
 }
 if len(sys.argv) != 3 or sys.argv[1] not in PROGRAMS:

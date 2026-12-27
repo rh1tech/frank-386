@@ -825,11 +825,12 @@ static const DLGITEM_N date_items[] = {
 #define IDC_SYS_MIDI    602
 #define IDC_SYS_TT      603
 #define IDC_SYS_TTONLY  604
+#define IDC_SYS_STYLE   605
 
-/* Only known native modules that are there are offered: in the system
+/* Only known native modules and shells that are there are offered: in the system
  * directory or the Windows one, where win_boot() looks for them,
  * independent of the task's DOS cwd. */
-static int display_module_present(const char *name)
+static int system_module_present(const char *name)
 {
     char path[160];
     for (int pass = 0; pass < 2; pass++) {
@@ -847,14 +848,14 @@ static int display_module_present(const char *name)
 
 /* Combo indices are not catalogue indices: unavailable entries are omitted. */
 static int display_initial, display_items[DISPLAY_COUNT];
-static int midi_initial;
+static int midi_initial, tt_initial, ttonly_initial;
 
 static void display_init(HWND combo, const char *driver, int width, int height)
 {
     uint32_t size;
     unsigned caps = display_probe_hardware(&size);
-    if (display_module_present("VGA320.DRV")) caps |= DISPLAY_VGA320;
-    if (display_module_present("VGA800.DRV")) caps |= DISPLAY_VGA800;
+    if (system_module_present("VGA320.DRV")) caps |= DISPLAY_VGA320;
+    if (system_module_present("VGA800.DRV")) caps |= DISPLAY_VGA800;
     unsigned current = display_find(driver, width, height, size, caps);
     int selected = -1, custom = -1;
     for (unsigned i = 0; i < DISPLAY_COUNT; ++i) display_items[i] = -1;
@@ -869,6 +870,50 @@ static void display_init(HWND combo, const char *driver, int width, int height)
     display_initial = selected >= 0 ? selected : custom;
     if (display_initial >= 0)
         SendMessage(combo, CB_SETCURSEL, (WPARAM)display_initial, 0);
+}
+
+/* The style of Windows is its shell, SYSTEM.INI [boot] shell=: the Program
+ * Manager, or PROG98 with Windows 95's desktop, windows and controls. */
+static const struct { const char *label, *shell; } style_modes[] = {
+    { "Windows 3.1 (Program Manager)", "PROGMAN.EXE" },
+    { "Windows 98 (desktop, taskbar)", "PROG98.EXE" },
+    { "Custom / keep current", NULL },
+};
+#define STYLES (sizeof(style_modes) / sizeof(style_modes[0]))
+static int style_initial, style_items[STYLES];
+
+static void style_init(HWND combo)
+{
+    char shell[80];
+    GetPrivateProfileString("boot", "shell", "*", shell, sizeof(shell), "SYSTEM.INI");
+    const char *name = shell;
+    for (const char *p = shell; *p; p++)
+        if (*p == '\\' || *p == '/' || *p == ':')
+            name = p + 1;
+    unsigned current = STYLES - 1;
+    for (unsigned i = 0; i < STYLES; i++)
+        if (style_modes[i].shell && (!lstrcmpi(name, style_modes[i].shell) || (!i && !lstrcmp(name, "*"))))
+            current = i;
+    style_initial = -1;
+    for (unsigned i = 0; i < STYLES; i++) {
+        if (i != current && (!style_modes[i].shell || !system_module_present(style_modes[i].shell)))
+            continue;
+        int row = (int)SendMessage(combo, CB_ADDSTRING, 0, (LPARAM)(intptr_t)style_modes[i].label);
+        if (row < 0 || (unsigned)row >= STYLES)
+            continue;
+        style_items[row] = (int)i;
+        if (i == current)
+            style_initial = row;
+    }
+    if (style_initial >= 0)
+        SendMessage(combo, CB_SETCURSEL, (WPARAM)style_initial, 0);
+}
+
+/* the shell chosen, NULL: as it is */
+static const char *style_chosen(HWND dlg)
+{
+    int row = (int)SendDlgItemMessage(dlg, IDC_SYS_STYLE, CB_GETCURSEL, 0, 0);
+    return row >= 0 && (unsigned)row < STYLES && row != style_initial ? style_modes[style_items[row]].shell : NULL;
 }
 
 static const char *const midi_modes[] = {
@@ -887,6 +932,7 @@ static BOOL CALLBACK SystemProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         width = (int)GetPrivateProfileInt("display", "width", 0, "SYSTEM.INI");
         height = (int)GetPrivateProfileInt("display", "height", 0, "SYSTEM.INI");
         display_init(combo, driver, width, height);
+        style_init(GetDlgItem(dlg, IDC_SYS_STYLE));
 
         combo = GetDlgItem(dlg, IDC_SYS_MIDI);
         for (unsigned i = 0; i < sizeof(midi_modes) / sizeof(midi_modes[0]); i++)
@@ -900,10 +946,10 @@ static BOOL CALLBACK SystemProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             midi_initial = 1;
         SendMessage(combo, CB_SETCURSEL, (WPARAM)midi_initial, 0);
 
-        CheckDlgButton(dlg, IDC_SYS_TT,
-                       GetPrivateProfileInt("TrueType", "TTEnable", 1, "WIN.INI") != 0);
-        CheckDlgButton(dlg, IDC_SYS_TTONLY,
-                       GetPrivateProfileInt("TrueType", "TTOnly", 0, "WIN.INI") != 0);
+        tt_initial = GetPrivateProfileInt("TrueType", "TTEnable", 1, "WIN.INI") != 0;
+        ttonly_initial = GetPrivateProfileInt("TrueType", "TTOnly", 0, "WIN.INI") != 0;
+        CheckDlgButton(dlg, IDC_SYS_TT, (UINT)tt_initial);
+        CheckDlgButton(dlg, IDC_SYS_TTONLY, (UINT)ttonly_initial);
         return TRUE;
     }
     case WM_COMMAND:
@@ -912,12 +958,19 @@ static BOOL CALLBACK SystemProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             int midi = (int)SendDlgItemMessage(dlg, IDC_SYS_MIDI, CB_GETCURSEL, 0, 0);
             int tt = IsDlgButtonChecked(dlg, IDC_SYS_TT) != 0;
             int only = IsDlgButtonChecked(dlg, IDC_SYS_TTONLY) != 0;
+            const char *shell = style_chosen(dlg);
             BOOL ok = TRUE;
+            int changed = tt != tt_initial || only != ttonly_initial;
+            if (shell) {
+                changed = 1;
+                ok = WritePrivateProfileString("boot", "shell", shell, "SYSTEM.INI") && ok;
+            }
             if (display >= 0 && (unsigned)display < DISPLAY_COUNT &&
                 display != display_initial && display_items[display] >= 0 &&
                 (unsigned)display_items[display] < DISPLAY_CUSTOM) {
                 const control_display_mode *m = &display_modes[display_items[display]];
                 char width[12] = "", height[12] = "";
+                changed = 1;
                 if (m->width) wsprintf(width, "%d", m->width);
                 if (m->height) wsprintf(height, "%d", m->height);
                 ok = WritePrivateProfileString("boot", "display.drv", m->driver, "SYSTEM.INI") && ok;
@@ -925,6 +978,7 @@ static BOOL CALLBACK SystemProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
                 ok = WritePrivateProfileString("display", "height", height, "SYSTEM.INI") && ok;
             }
             if (midi >= 0 && midi < 2 && midi != midi_initial) {
+                changed = 1;
                 ok = WritePrivateProfileString("drivers", "midi",
                                                midi ? "OPLMIDI.DLL" : "MPUMIDI.DLL", "SYSTEM.INI") && ok;
                 ok = WritePrivateProfileString("drivers", "midi1",
@@ -937,7 +991,7 @@ static BOOL CALLBACK SystemProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
                            "System", MB_OK | MB_ICONSTOP);
                 return TRUE;
             }
-            EndDialog(dlg, IDOK);
+            EndDialog(dlg, changed ? IDOK : IDCANCEL);
             return TRUE;
         }
         if (wp == IDCANCEL) {
@@ -951,18 +1005,21 @@ static BOOL CALLBACK SystemProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 
 static const DLGTEMPLATE_N system_tpl = {
     WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME,
-    9, 24, 24, 260, 157, NULL, NULL, "System Settings", 0, NULL
+    11, 24, 24, 264, 132, NULL, NULL, "System Settings", 0, NULL
 };
+#define SYS_COMBO (CBS_DROPDOWNLIST | WS_TABSTOP | WS_VISIBLE | WS_VSCROLL)
 static const DLGITEM_N system_items[] = {
-    { 8, 8, 190, 10, -1, SS_LEFT | WS_VISIBLE, "STATIC", "&Display driver" },
-    { 8, 21, 240, 72, IDC_SYS_DISPLAY, CBS_DROPDOWNLIST | WS_TABSTOP | WS_VISIBLE | WS_VSCROLL, "COMBOBOX", "" },
-    { 8, 49, 190, 10, -1, SS_LEFT | WS_VISIBLE, "STATIC", "Default &MIDI output" },
-    { 8, 62, 240, 62, IDC_SYS_MIDI, CBS_DROPDOWNLIST | WS_TABSTOP | WS_VISIBLE | WS_VSCROLL, "COMBOBOX", "" },
-    { 8, 93, 220, 12, IDC_SYS_TT, BS_AUTOCHECKBOX | WS_TABSTOP | WS_VISIBLE, "BUTTON", "Enable &TrueType fonts" },
-    { 8, 107, 220, 12, IDC_SYS_TTONLY, BS_AUTOCHECKBOX | WS_TABSTOP | WS_VISIBLE, "BUTTON", "TrueType fonts &only" },
-    { 8, 123, 240, 10, -1, SS_LEFT | WS_VISIBLE, "STATIC", "Changes take effect after restarting Windows." },
-    { 110, 138, 62, 14, IDOK, BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE, "BUTTON", "OK" },
-    { 182, 138, 62, 14, IDCANCEL, BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, "BUTTON", "Cancel" },
+    { 8, 9, 74, 10, -1, SS_LEFT | WS_VISIBLE, "STATIC", "&Style" },
+    { 84, 7, 172, 52, IDC_SYS_STYLE, SYS_COMBO, "COMBOBOX", "" },
+    { 8, 27, 74, 10, -1, SS_LEFT | WS_VISIBLE, "STATIC", "&Display driver" },
+    { 84, 25, 172, 72, IDC_SYS_DISPLAY, SYS_COMBO, "COMBOBOX", "" },
+    { 8, 45, 74, 10, -1, SS_LEFT | WS_VISIBLE, "STATIC", "Default &MIDI" },
+    { 84, 43, 172, 62, IDC_SYS_MIDI, SYS_COMBO, "COMBOBOX", "" },
+    { 8, 65, 220, 12, IDC_SYS_TT, BS_AUTOCHECKBOX | WS_TABSTOP | WS_VISIBLE, "BUTTON", "Enable &TrueType fonts" },
+    { 8, 79, 220, 12, IDC_SYS_TTONLY, BS_AUTOCHECKBOX | WS_TABSTOP | WS_VISIBLE, "BUTTON", "TrueType fonts &only" },
+    { 8, 97, 248, 10, -1, SS_LEFT | WS_VISIBLE, "STATIC", "Changes take effect after restarting Windows." },
+    { 114, 112, 62, 14, IDOK, BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE, "BUTTON", "OK" },
+    { 186, 112, 62, 14, IDCANCEL, BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, "BUTTON", "Cancel" },
 };
 
 /* ---------------------------------------------------------------- Printers */
@@ -1690,9 +1747,10 @@ static void run_applet(int i)
     case APP_MOUSE:    DialogBoxIndirectN(hinst, &mouse_tpl, mouse_items, hmain, MouseProc); break;
     case APP_DATETIME: DialogBoxIndirectN(hinst, &date_tpl, date_items, hmain, DateProc); break;
     case APP_SYSTEM:
-        if (DialogBoxIndirectN(hinst, &system_tpl, system_items, hmain, SystemProc) == IDOK)
-            MessageBox(hmain, "Settings saved. Restart Windows to apply the changes.",
-                       "System", MB_OK | MB_ICONINFORMATION);
+        if (DialogBoxIndirectN(hinst, &system_tpl, system_items, hmain, SystemProc) == IDOK &&
+            MessageBox(hmain, "Settings saved. They take effect when Windows starts again.\n\n"
+                       "Restart Windows now?", "System", MB_YESNO | MB_ICONQUESTION) == IDYES)
+            ExitWindows(EW_RESTARTWINDOWS, 0);
         break;
     case APP_PRINTERS: DialogBoxIndirectN(hinst, &printers_tpl, printers_items, hmain, PrintersProc); break;
     case APP_SOUND:    DialogBoxIndirectN(hinst, &sound_tpl, sound_items, hmain, SoundProc); break;

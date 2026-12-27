@@ -645,8 +645,12 @@ static int resolve_exec_path(const char *prog, char *path, int size)
     return executable_file(path);
 }
 
+int win_exec_keep_dir;
+
 UINT WINAPI WinExec(LPCSTR cmd, UINT show)
 {
+    BOOL use_exe_dir = !win_exec_keep_dir;
+    win_exec_keep_dir = 0;
     char prog[80], path[128];
     const char *args;
     split_cmd(cmd ? cmd : "", prog, sizeof(prog), &args);
@@ -678,9 +682,9 @@ UINT WINAPI WinExec(LPCSTR cmd, UINT show)
         lstrcpyn(path, image_path, sizeof(path));
     cursor_wait_begin();
 
-    BOOL use_exe_dir = TRUE;
 #ifdef TASK_NE
-    use_exe_dir = task_current()->run != run_ne_app;
+    if (task_current()->run == run_ne_app)
+        use_exe_dir = FALSE;
 #endif
     win_ez_image img;
     int ne_guest = 0;

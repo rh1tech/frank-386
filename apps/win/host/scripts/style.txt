@@ -1,0 +1,13 @@
+# Control Panel, System: the style of Windows, its shell (Program Manager or PROG98);
+# it writes [boot] shell= in SYSTEM.INI; restarting Windows ends the script:
+#     ./winhost scripts/style.txt "CONTROL System"
+wait 100
+snap style_old.ppm
+key DOWN
+wait 30
+snap style_new.ppm
+key RETURN
+wait 60
+snap style_ask.ppm
+key TAB
+key RETURN

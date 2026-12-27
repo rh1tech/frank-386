@@ -92,7 +92,7 @@ typedef int (*win_app_entry)(const win_app_host *host);
  * transparent), both top row first.
  */
 #define WINAPP_INFO_MAGIC 0x4941574Eu     /* "NWAI" */
-#define WINAPP_MAX_ICONS  16
+#define WINAPP_MAX_ICONS  24
 
 typedef struct winapp_icon {
     uint8_t  xor_bits[512];

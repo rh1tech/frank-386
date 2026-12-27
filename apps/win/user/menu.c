@@ -1619,6 +1619,9 @@ BOOL WINAPI TrackPopupMenu(HMENU menu, UINT flags, int x, int y, int reserved,
                            HWND h, const RECT *rc)
 {
     (void)reserved; (void)rc;           /* TPM_NONOTIFY: they come all the same */
+    /* a menu that is told to close (EndMenu) does it first: its task's turn */
+    for (int i = 0; T.depth && T.done && i < 50; i++)
+        Yield();
     wwnd *w = user_wnd(h);
     wmenu *m = menu_get(menu);
     if (!w || !m || T.depth)
@@ -1706,6 +1709,12 @@ int WINAPI TranslateAccelerator(HWND h, HACCEL ha, LPMSG msg)
 void WINAPI EndMenu(void)
 {
     if (T.depth)
+        T.done = 1;
+}
+
+void user_menu_end_but(HWND h)
+{
+    if (T.depth && T.owner->h != h)
         T.done = 1;
 }
 
