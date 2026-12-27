@@ -12,6 +12,14 @@ uint32_t from_ansi(char c)
     return (uint8_t)c < 0x80 ? (uint8_t)c : net->to_unicode(DOS_NET_CP1251, (uint8_t)c);
 }
 
+uint32_t text_hash(const char *t)
+{
+    uint32_t h = 2166136261u;
+    while (*t)
+        h = (h ^ (uint8_t)*t++) * 16777619u;
+    return h;
+}
+
 /* What stands for a character that the set does not have */
 static const char *instead(uint32_t c)
 {

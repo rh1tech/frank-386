@@ -24,7 +24,7 @@ pico_sdk_init()
 set(CMAKE_C_STANDARD 11)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../win/sdk/winapp.cmake)
-win_app(WINWEB winweb.c page.c layout.c style.c script.c pool.c picture.c svg.c text.c prelude.S
+win_app(WINWEB winweb.c page.c layout.c style.c script.c pool.c picture.c svg.c text.c cache.c prelude.S
     ${CMAKE_CURRENT_SOURCE_DIR}/../../api/dos-api-js.S
     DESCRIPTION "WinWeb" ICON winweb.icon STACK 262144)
 # prelude.S takes prelude.js as it is

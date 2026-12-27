@@ -34,6 +34,7 @@
 #define TEXTS_SIZE  (1536u * 1024u)     /* style sheets, scripts */
 #define MAX_PICTURE (4096u * 1024u)     /* a file */
 #define MAX_TEXT    (2048u * 1024u)
+#define CACHE_KB    8192                /* on the disk, if WINWEB.INI has no other number */
 #define MAX_REFRESHES 5                 /* one after another without the user */
 #define STORE_SIZE  (256u * 1024u)      /* localStorage, sessionStorage of all servers */
 #define LOG_SIZE    8192                /* the messages of the page */
@@ -62,7 +63,7 @@ enum {
     IDM_BACK, IDM_FORWARD, IDM_HOME, IDM_STOP, IDM_RELOAD, IDM_SMALL, IDM_MEDIUM, IDM_LARGE,
     IDM_PICTURES, IDM_SET_HOME, IDM_ADD_MARK, IDM_EDIT_MARKS, IDM_KEYS, IDM_ABOUT, IDM_ADDRESS,
     IDM_LINK_OPEN, IDM_LINK_SAVE, IDM_LINK_COPY, IDM_PICTURE_SHOW, IDM_PICTURE_SAVE,
-    IDM_PICTURE_COPY, IDM_STYLES, IDM_SCRIPTS, IDM_MESSAGES, IDM_MARK = 200
+    IDM_PICTURE_COPY, IDM_STYLES, IDM_SCRIPTS, IDM_MESSAGES, IDM_KEEP, IDM_KEEP_CLEAR, IDM_MARK = 200
 };
 
 enum { ID_ADDRESS = 1, ID_VIEW, ID_EDITOR, ID_CHOICES };
@@ -89,6 +90,8 @@ static bool closing;                    /* the user wants to end the program */
 static bool stop;                       /* what goes on now */
 static bool working;
 static bool pictures_on = true, styles_on = true, scripts_on = true;
+static bool keeps_files = true;         /* on the disk, for the next time */
+static bool clear_files;                /* the user wants them to go */
 static bool rest_stopped;               /* nothing more that belongs to this page */
 static int text_size = FONT_MEDIUM;
 static uintptr_t stack_end;             /* the lowest address of it that may be used */
@@ -690,6 +693,7 @@ static int net_field(void *context, const char *url, const char *text)
     const uint32_t n = (uint32_t)strlen(text);
     static char from[128];              /* a redirection has a head of its own */
     (void)context;
+    cache_field(text);
     if (line.heads) {
         if (strncmp(from, url, sizeof(from) - 1)) {
             put(from, sizeof(from), url);
@@ -985,6 +989,7 @@ typedef struct text {
     char *from;                         /* where it has come from in the end */
     char *data;                         /* UTF-8, with a 0 at the end */
     uint32_t len, used;
+    bool kept;                          /* on the disk */
 } text;
 
 static text *texts;
@@ -1020,6 +1025,34 @@ static text *text_find(const char *url)
             return t;
         }
     return NULL;
+}
+
+/* The directory for what is kept on the disk. False: there is none. */
+static bool files_start(void)
+{
+    char dir[128];
+    GetPrivateProfileString("Settings", "CacheDir", "", dir, sizeof(dir) - 12, INI);
+    if (!dir[0]) {
+        GetWindowsDirectory(dir, sizeof(dir) - 12);
+        if (dir[0] && dir[strlen(dir) - 1] != '\\')
+            strcat(dir, "\\");
+        strcat(dir, "WEBCACHE");
+    }
+    return cache_start(dir, GetPrivateProfileInt("Settings", "CacheKB", CACHE_KB, INI));
+}
+
+/* The page is there: what the disk has need not take memory as well */
+static void texts_rest(void)
+{
+    for (text **t = &texts; keeps_files && *t; ) {
+        text *const one = *t;
+        if (one->kept) {
+            *t = one->next;
+            text_free(one);
+        } else {
+            t = &one->next;
+        }
+    }
 }
 
 /* Something goes that is only kept in case it is wanted again. False: there is
@@ -1548,6 +1581,7 @@ static struct {
     uint8_t *data;                      /* collected */
     uint32_t len, room, limit;
     bool lost;                          /* there was no memory for all of it */
+    bool kept;                          /* the disk has it */
     HFILE file;
     /* A page */
     bool to_page, began, download, reload;
@@ -1620,6 +1654,7 @@ static bool packed_begin(void)
 static int net_data(void *context, const uint8_t *data, uint32_t len)
 {
     (void)context;
+    cache_data(data, len);
     if (!in.packed)
         return in.put(data, len);
     if (net->inflate_feed(in.z, data, len) >= 0)
@@ -1663,6 +1698,7 @@ static void place_keep(void)            /* of the page on display, for its visit
 
 static void forget_silent(void);
 static uint32_t last_bytes;             /* the memory of the last page, for about:scripts */
+static int from_disk, from_modem;       /* its files */
 static bool leaving;                    /* the scripts can only put something by now */
 
 /* The page on display goes, another one is coming. url: where it is from. */
@@ -1677,26 +1713,32 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
         last_bytes = 0;
     else if (now && !begins(here_url(), "about:"))
         last_bytes = page_bytes(now);
-    page *p = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML);
-    while (!p && make_room())
-        p = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML);
-    if (!p)
-        return false;
     editor_close(false);
     if (hover[0])
         say_hover("");
     scripts_forget();
-    if (messages && !begins(url, "about:"))
-        messages[0] = 0;
+    if (!begins(url, "about:")) {
+        from_disk = from_modem = 0;
+        if (messages)
+            messages[0] = 0;
+    }
     absent = 0;
     if (in.reload)
         forget_silent();
+    /* It goes before there is a new one: with its scripts it can have nearly all
+     * of the memory. Its pictures may go then, too. */
+    const uint32_t old = now_id;
     page_free(now);
-    now = p;
+    now = NULL;
+    now_id = 0;
+    while (!(now = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML)) && make_room()) {}
+    if (!now) {
+        InvalidateRect(hview, NULL, FALSE);
+        return false;
+    }
     in.kind = kind;
     in.charset = charset;
     in.began = true;
-    const uint32_t old = now_id;
     now_id = in.of->how >= 0 ? visits[in.of->how]->id : ++ids;
     if (in.reload)                      /* its pictures, too */
         for (picture *q = pictures; q; q = q->next)
@@ -1810,7 +1852,10 @@ static int net_begin(void *context, const dos_net_answer *answer)
         in.data = room;
         in.room = line.length;
     }
-    return !answer->gzip || packed_begin();
+    if (answer->gzip && !packed_begin())
+        return 0;
+    cache_begin(answer);
+    return 1;
 }
 
 static const dos_net_sink sink = { net_begin, net_data, net_field };
@@ -1913,6 +1958,44 @@ static int fetch_as(const dos_net_request *r)
     return result;
 }
 
+/* A file of the page from the network, and to the disk */
+static int part_fetch(const dos_net_request *r)
+{
+    line.part = true;
+    if (keeps_files)
+        cache_ask(r->url);
+    const int result = fetch_as(r);
+    in.kept = cache_end(result == DOS_NET_DONE && !in.lost);
+    if (line.answered || result == DOS_NET_FAILED)
+        silent_note(r->url, line.answered);
+    return result;
+}
+
+/* The same from the disk, after cache_find(). False: it was damaged. */
+static bool kept_read(const char *url, int *result)
+{
+    dos_net_answer a;
+    cache_answer(&a);
+    in.packed = in.lost = false;
+    in.len = 0;
+    line.said[0] = 0;
+    line.dropped = line.asking = line.cut = line.head_only = false;
+    line.busy = line.part = true;       /* a script must not want another one now */
+    line_names(url);
+    *result = net_begin(NULL, &a) ? cache_read(net_data) : DOS_NET_CANCELLED;
+    line.transfers = line.answered = line.busy = line.part = false;
+    if (*result == DOS_NET_FAILED) {
+        in.len = 0;                     /* what has come of it is not to be used */
+        in.lost = false;
+        return false;
+    }
+    *result = *result == DOS_NET_CANCELLED && line.cut ? DOS_NET_FAILED : *result;
+    line.of[0] = 0;
+    in.kept = true;
+    from_disk += *result == DOS_NET_DONE;
+    return true;
+}
+
 /* Something that belongs to the page has no cookies if it is of another site */
 static int fetch(const char *url, const char *body, const char *accept)
 {
@@ -1922,15 +2005,38 @@ static int fetch(const char *url, const char *body, const char *accept)
     line.heads = false;
     if (in.to_page || in.put != collect)
         return fetch_as(&r);
+    /* One that is old is still better than none */
+    int result, has = keeps_files ? cache_find(url) : CACHE_NONE;
+    if (has == CACHE_FRESH && kept_read(url, &result))
+        return result;
     if (is_silent(url)) {
+        if (has == CACHE_OLD && kept_read(url, &result))
+            return result;
         cut("The server does not answer.");
         line.of[0] = 0;
         return DOS_NET_FAILED;
     }
-    line.part = true;
-    const int result = fetch_as(&r);
-    if (line.answered || result == DOS_NET_FAILED)
-        silent_note(url, line.answered);
+    for (;;) {
+        line.lines = has == CACHE_OLD ? cache_question() : NULL;
+        result = part_fetch(&r);
+        const bool same = result == DOS_NET_DONE && in.status == 304;
+        if (has != CACHE_OLD || (!same && (result != DOS_NET_FAILED || line.answered)))
+            break;
+        char *const why = same ? NULL : copy_text(line.said);
+        int old;
+        if (same)
+            cache_renew();
+        const bool read = kept_read(url, &old);
+        if (!read && why)
+            put(line.said, sizeof(line.said), why);
+        free(why);
+        if (read)
+            return old;
+        if (!same)
+            break;
+        has = CACHE_NONE;               /* it was damaged: once more, all of it */
+    }
+    from_modem += result == DOS_NET_DONE;
     return result;
 }
 
@@ -2124,6 +2230,7 @@ static const text *text_load(const char *link, const char *base, const char *acc
     t->url = url;
     t->from = in.from ? in.from : copy_text(url);
     in.from = NULL;
+    t->kept = in.kept;
     t->data = in_text(&t->len);
     t->used = work_count;
     in_clear();
@@ -2205,14 +2312,6 @@ static bool sheet_next(void)
 
 /* ----------------------------------------------------------------- pictures */
 
-static uint32_t hash_of(const char *t)
-{
-    uint32_t h = 2166136261u;
-    while (*t)
-        h = (h ^ (uint8_t)*t++) * 16777619u;
-    return h;
-}
-
 /* That of an address in the page, which can be new: then it waits, or is a
  * drawing with its text. NULL: there is none. url: room for a whole address. */
 static picture *picture_for(const char *address, char *url, int w, int h, int fit, COLORREF under)
@@ -2225,7 +2324,7 @@ static picture *picture_for(const char *address, char *url, int w, int h, int fi
         url[until(url, "#")] = 0;
         address = url;
     }
-    const uint32_t hash = hash_of(address);
+    const uint32_t hash = text_hash(address);
     for (p = pictures; p && !(p->url && p->hash == hash && !strcmp(p->url, address)); p = p->next)
         spare = p->url ? spare : p;
     if (!p) {
@@ -2485,8 +2584,14 @@ static void feed_own(const char *url)
         feed("<title>Page Messages</title><h2>What the last page's scripts have said, and what of it has not been "
              "loaded</h2><pre>");
         feed_text(messages && messages[0] ? messages : "Nothing.");
-        char t[60];
-        wsprintf(t, "</pre><p>The page took %lu KB of memory.", (unsigned long)(last_bytes / 1024));
+        char t[160];
+        uint32_t files, bytes;
+        wsprintf(t, "</pre><p>The page took %lu KB of memory. Of its files %d came from the disk and %d through the "
+                 "modem.", (unsigned long)(last_bytes / 1024), from_disk, from_modem);
+        feed(t);
+        cache_size(&files, &bytes);
+        wsprintf(t, "<p>On the disk are %lu files with %lu KB for the next time.", (unsigned long)files,
+                 (unsigned long)(bytes / 1024));
         feed(t);
     } else {
         feed(begins(url, "about:keys") ? keys_text : home_text);
@@ -2518,7 +2623,7 @@ static void page_finish(void)
         if (p && url && in.data) {
             url[until(url, "#")] = 0;
             p->url = url;
-            p->hash = hash_of(url);
+            p->hash = text_hash(url);
             p->used = now_id;
             p->most_w = view_w - 16;
             p->under = RGB(255, 255, 255);
@@ -3744,6 +3849,13 @@ static void run(void)
             continue;
         }
         stop = false;
+        if (clear_files) {              /* nothing is read or written there now */
+            clear_files = false;
+            files_start();              /* they may be there from before */
+            cache_clear();
+            while (text_drop(false)) {}
+            say("The files on the disk are deleted.");
+        }
         serve(true);
         if (leaves() || closing)
             continue;
@@ -3762,8 +3874,11 @@ static void run(void)
                 show();
             page_place(how);            /* it may be elsewhere now */
         }
-        if (loaded || came_more)
+        if (loaded || came_more) {
+            texts_rest();
+            cache_save();
             hover_again();
+        }
         loaded = came_more = false;
         work(false);
         int pause = now ? js_wait(now) : -1;
@@ -4125,6 +4240,16 @@ static void command(int id)
         scripts_on = !scripts_on;
         set_number("Scripts", scripts_on);
         page_again();
+        break;
+    case IDM_KEEP:
+        keeps_files = !keeps_files;
+        set_number("Cache", keeps_files);
+        if (keeps_files && !files_start())
+            MessageBox(hmain, "WinWeb cannot write to the directory for these files: CacheDir in WINWEB.INI, or "
+                              "WEBCACHE in the Windows directory.", "WinWeb", MB_OK | MB_ICONEXCLAMATION);
+        break;
+    case IDM_KEEP_CLEAR:
+        clear_files = true;
         break;
     case IDM_MESSAGES:
         wish("about:scripts", NULL, NEW);
@@ -4643,6 +4768,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         CheckMenuItem(m, IDM_PICTURES, pictures_on ? MF_CHECKED : MF_UNCHECKED);
         CheckMenuItem(m, IDM_STYLES, styles_on ? MF_CHECKED : MF_UNCHECKED);
         CheckMenuItem(m, IDM_SCRIPTS, scripts_on ? MF_CHECKED : MF_UNCHECKED);
+        CheckMenuItem(m, IDM_KEEP, keeps_files ? MF_CHECKED : MF_UNCHECKED);
         for (int i = 0; i < 3; i++)
             CheckMenuItem(m, (UINT)(IDM_SMALL + i), i == text_size ? MF_CHECKED : MF_UNCHECKED);
         return 0;
@@ -4739,6 +4865,8 @@ static void menu_make(void)
     AppendMenu(m, MF_STRING, IDM_PICTURES, "Load &Pictures");
     AppendMenu(m, MF_STRING, IDM_STYLES, "Use St&yle Sheets");
     AppendMenu(m, MF_STRING, IDM_SCRIPTS, "Run S&cripts");
+    AppendMenu(m, MF_STRING, IDM_KEEP, "&Keep Files on Disk");
+    AppendMenu(m, MF_STRING, IDM_KEEP_CLEAR, "&Delete Kept Files");
     AppendMenu(m, MF_SEPARATOR, 0, NULL);
     AppendMenu(m, MF_STRING, IDM_SOURCE, "S&ource");
     AppendMenu(m, MF_STRING, IDM_MESSAGES, "Page Messa&ges");
@@ -4806,6 +4934,9 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
     pictures_on = GetPrivateProfileInt("Settings", "Pictures", 1, INI) != 0;
     styles_on = GetPrivateProfileInt("Settings", "Styles", 1, INI) != 0;
     scripts_on = GetPrivateProfileInt("Settings", "Scripts", 1, INI) != 0;
+    keeps_files = GetPrivateProfileInt("Settings", "Cache", 1, INI) != 0;
+    if (keeps_files)
+        files_start();
     page_fonts(text_size);
 
     small_font = (HFONT)GetStockObject(ANSI_VAR_FONT);
@@ -4873,6 +5004,7 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
         all_stored = o->next;
         stored_free(o);
     }
+    cache_stop();
     scripts_forget();
     free(messages);
     in_clear();
