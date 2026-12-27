@@ -120,7 +120,7 @@ SD Card Root/
 
 ### BIOS Files
 
-Download SeaBIOS and VGA BIOS from the [SeaBIOS releases](https://www.seabios.org/downloads/) or use bios.bin/vgabios.bin from `sdcard/386`.
+Download SeaBIOS and VGA BIOS from the [SeaBIOS releases](https://www.seabios.org/downloads/) or use bios.bin/vgabios.bin from [`386/`](386).
 
 ### Configuration File (config.ini)
 
@@ -142,7 +142,7 @@ psram_freq=166
 **Floppy Images (.img):**
 - Standard 1.44MB floppy images (1474560 bytes)
 - Create with: `dd if=/dev/zero of=floppy.img bs=512 count=2880`
-- Format with DOS or use pre-made DOS boot disks
+- Format with DOS, or use a boot disk of [FreeDOS](https://www.freedos.org/download/) (the Floppy Edition: `144m/x86BOOT.img`); none is included. Copy it to `386/` and name it in `config.ini`: `fda=boot.img`
 
 **Hard Disk Images (.img):**
 - Raw disk images up to 2GB
