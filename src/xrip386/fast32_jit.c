@@ -704,8 +704,12 @@ uint32_t __attribute__((used)) jit32_trapped(uint32_t pc, uint32_t address, uint
         const uint32_t offset = r[saved_at[m]] << (wide ? code[1] >> 4 & 3u : 0u);
         const int load = wide ? (code[0] & 0x100u ? -1 : code[0] >> 4 & 1u) : op == 3u || op == 7u ? -1 : op > 3u;
         if (counts && too_often(pc)) return 0;
-#ifdef JIT32_TEST_LEAVES                                /* (the way out, more often than it is needed) */
-        if (!(jit32_stats.trapped % JIT32_TEST_LEAVES)) return 0;
+#ifdef JIT32_TEST_LEAVES                                /* (the way out more often than it is needed, and at more places) */
+        if (!(jit32_stats.trapped % JIT32_TEST_LEAVES)) {
+            extern void f32p_forget(void);
+            f32p_forget();
+            return 0;
+        }
 #endif
         return access_page(r, pc, offset, &r[saved_at[to]], wide ? 1u << (code[0] >> 5 & 3u) : size[op], load) ? 0 : (pc & ~1u) + (wide ? 4u : 2u) + 1u;
     }
@@ -2021,6 +2025,8 @@ static int condition(unsigned cc)
         }
         msr(A_R12);
         host_flags(HOST_ADD, F_C | F_Z | F_S | F_O);
+        T.only_host = false;
+        T.stored = true;
     }
     if (T.host == HOST_SUB) {
         static const uint8_t map[8] = { C_VS, C_CC, C_EQ, C_LS, C_MI, 0, C_LT, C_LE };
@@ -2097,6 +2103,7 @@ static void alu(const pm32_insn_t *in)
     if (memory_operand(in) && !(carry_can_wait(T.i) && T.hostin && (T.hostin_ok & F_C))) T.hostin = HOST_NONE;        /* (it is looked up first) */
     if (carry && size != 32) { step(); return; }
     if (memory && !in_place()) { step(); return; }
+    const bool only_host = T.only_host, stored = T.stored;                  /* the flags before this one */
     const bool kept = need && must_keep(FLAGS, sense, F_ALL);
     const bool aux = kept && !logic && (need & F_A);
 
@@ -2153,9 +2160,13 @@ static void alu(const pm32_insn_t *in)
         } else {
             ha = R(in->a.reg);
             if (in->b.kind == PM32_MEM) {
+                const bool its_only_host = T.only_host, its_stored = T.stored;
                 T.carry_waits = carry && T.hostin;
+                if (T.carry_waits) { T.only_host = only_host; T.stored = stored; }     /* (an exit at the read is before it) */
                 load(in, L32, A_LR);
                 T.carry_waits = false;
+                T.only_host = its_only_host;
+                T.stored = its_stored;
                 hb = A_LR;
             } else if (soft) load_soft(A_R12, in);
             else if (!is_imm) hb = R(in->b.reg);

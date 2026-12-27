@@ -372,6 +372,9 @@ uint32_t F32_LENT(f32p_look)(uint32_t offset)     /* the word for its page */
 #endif
     return offset >> 12 < F32P_PAGES ? f32p_pages[offset >> 12] : F32P_BY_C;
 }
+#ifdef JIT32_TEST_LEAVES
+void f32p_forget(void) { for (unsigned k = 1; k < F32P_PAGES - 1u; ++k) if (f32p_pages[k] < F32P_BAD) f32p_pages[k] = F32P_UNKNOWN; }
+#endif
 uint8_t *f32p_direct_edge(uint32_t offset, uint32_t size, bool store) { return f32p_edge(offset, size, store); }
 /* The host's address of an offset less that; 0: it is no plain memory */
 uint32_t f32p_plain(uint32_t offset, bool *writable)

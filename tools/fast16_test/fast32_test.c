@@ -690,6 +690,13 @@ static void a_loop(void)
             default: put((uint8_t)(0x50 | p)); begin(); put((uint8_t)(0x58 | v)); break;
         }
     }
+    if (!below(4)) {                                    /* DEC leaves the carry of the last one for the way out */
+        const unsigned p = pointer[below(4)], c = value[0], v = value[1], w = value[2];
+        begin(); put(0x39); put((uint8_t)(0xC0 | v << 3 | w));
+        if (below(2)) { begin(); put(0x19); put((uint8_t)(0xC0 | c << 3 | c)); }
+        begin(); put(ANY(0x13, 0x1B)); if (below(3)) near_address((int)v, p); else { put((uint8_t)(0x05 | v << 3)); put32(0x100000u + below(0x2C000u)); }
+        if (below(2)) { begin(); put((uint8_t)(0x48 | c)); }
+    }
     begin(); put(0xFF); put(0x0D); put32(counter);
     for (unsigned n = below(4); n--;) loop_load(pointer, value);
     begin(); put(0x0F); put(0x85); put32(head - (code_len + 4u));
