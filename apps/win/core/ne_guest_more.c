@@ -12,12 +12,11 @@
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
 #include <string.h>
+#if defined(__arm__) || defined(__thumb__) || defined(WINN_NE_HOST)
 #include "dos_guest_ptr.h"
 #include "wincore.h"
 #include "ne_guest_api.h"
 #include "ne_guest_int.h"
-
-#if defined(__arm__) || defined(__thumb__) || defined(WINN_NE_HOST)
 
 #define TH WIN_NE_SERVICE_TOOLHELP
 #define SH WIN_NE_SERVICE_SHELL

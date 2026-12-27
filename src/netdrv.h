@@ -1,6 +1,7 @@
 /*
  * Network for DOS programs through the USB modem: a packet driver at INT 60h
- * and the commands WIFI, PING and WGET of the native shell. WEB is in web.c.
+ * and the commands WIFI, PING and WGET of the native shell. WEB is in web.c, the
+ * interface for programs in net_api.c.
  */
 #ifndef NETDRV_H
 #define NETDRV_H
@@ -8,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "../apps/api/dos_net.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,37 +62,35 @@ int netdrv_command(struct CPU *cpu, const struct netdrv_shell *shell, char *args
 int netdrv_ping(const struct netdrv_shell *shell, char *args);
 int netdrv_download(const struct netdrv_shell *shell, char *args);
 
-/* HTTP for WEB. The address of a request, http or https, is set first. A link
- * is relative to the last address, which is the one after all redirections. */
-#define NETDRV_URL_SIZE 2200u
-bool netdrv_url_set(const char *url);
-bool netdrv_url_follow(const char *link);
-void netdrv_url(char *to);              /* NETDRV_URL_SIZE */
-const char *netdrv_url_host(void);
-void netdrv_file_name(char *name);      /* 13 bytes: 8.3, from the address */
+/* ---- HTTP, for WEB and for programs (net_api.c) ---- */
 
-struct netdrv_answer {
-    unsigned status;
-    const char *type;                   /* the field Content-Type, or "" */
-    bool gzip;                          /* the data is compressed */
-    bool limited;                       /* `length` is known */
-    uint32_t length;
+/* An address, and what it consists of */
+struct netdrv_address {
+    char url[DOS_NET_URL_SIZE];         /* all of it */
+    char host[120];
+    uint32_t path;                      /* its place in url */
+    uint32_t port;
+    bool secure;
 };
-/* The answer comes to these. False: no more of it. */
-struct netdrv_sink {
-    bool (*begin)(void *context, const struct netdrv_answer *answer);
-    bool (*data)(void *context, const uint8_t *data, uint32_t len);
-};
-enum { NETDRV_HTTP_DONE = 0, NETDRV_HTTP_FAILED, NETDRV_HTTP_CANCELLED };
+/* Sets `to` to `link`, relative to `base`, or an address by itself if that is
+ * NULL or "". The base may be to->url. False: it is not http or https. */
+bool netdrv_url_join(struct netdrv_address *to, const char *base, const char *link);
+void netdrv_file_name(char *name, const char *url);     /* 13 bytes: 8.3 */
 
-/* False: there is no connection, and a message says so */
-bool netdrv_http_begin(const struct netdrv_shell *shell);
-/* body: the fields of a form for POST, or NULL. What fails is printed. */
-int netdrv_http_get(const struct netdrv_shell *shell, const struct netdrv_sink *sink,
-                    const char *body);
+void netdrv_state(dos_net_state *state);
+
+/* The modem is for requests from here on, up to netdrv_http_end(). DOS_NET_*:
+ * a message says why it is not. The process that runs now is the owner. */
+int netdrv_http_begin(const struct netdrv_shell *shell);
+/* DOS_NET_*. What fails is printed. The sink gets the context of the shell. */
+int netdrv_http_get(const struct netdrv_shell *shell, const dos_net_request *request,
+                    const dos_net_sink *sink);
 void netdrv_http_progress(uint32_t *received, uint32_t *speed);
 /* The modem returns to the packet driver */
 void netdrv_http_end(const struct netdrv_shell *shell);
+/* The same for a program that ended without that */
+bool netdrv_abandoned(void);
+void netdrv_recover(const struct netdrv_shell *shell);
 
 #ifdef __cplusplus
 }

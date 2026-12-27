@@ -1,7 +1,7 @@
 #ifndef __NATIVE_DOS_API_VERSION_H__
 #define __NATIVE_DOS_API_VERSION_H__
 
-#define DOS_API_VERSION (26)
+#define DOS_API_VERSION (27)
 
 /* Native compatibility blocks (Frank Dev and PicoMite). The application
  * requests this stack through the existing native process requirements. */

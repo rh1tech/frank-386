@@ -1,0 +1,105 @@
+# PROG98, the shell in the style of Windows 95: the desktop, the Start menu, the Run
+# dialog, a folder (views, a new one, its shortcut, properties), the taskbar's
+# buttons and menus, its properties (auto hide), the program groups, Shut Down:
+#     ./winhost scripts/prog98.txt PROG98
+wait 300
+snap p98_desktop.ppm
+click 20 390
+wait 100
+key P
+wait 50
+key M
+wait 100
+snap p98_start.ppm
+key ESC
+key ESC
+key ESC
+key ESC
+wait 100
+click 20 390
+wait 100
+key R
+wait 100
+type C:\HOSTWIN\DOCS
+snap p98_run.ppm
+key RETURN
+wait 500
+snap p98_folder.ppm
+rdown 400 250
+rup 400 250
+wait 50
+key N
+wait 200
+type NEWDIR
+key RETURN
+wait 300
+key ALT
+key V
+key D
+wait 100
+snap p98_details.ppm
+key ALT
+key F
+wait 50
+snap p98_filemenu.ppm
+key S
+wait 100
+key DELETE
+wait 100
+snap p98_delete.ppm
+key Y
+wait 300
+snap p98_deleted.ppm
+# My Computer, a second window; the taskbar's buttons
+dblclick 40 28
+wait 300
+rdown 480 390
+rup 480 390
+wait 100
+snap p98_barmenu.ppm
+key E
+wait 200
+snap p98_tile.ppm
+click 150 390
+wait 100
+click 150 390
+wait 100
+snap p98_minimized.ppm
+rdown 150 390
+rup 150 390
+wait 100
+snap p98_sysmenu.ppm
+key ESC
+# the properties: auto hide, small icons
+click 20 390
+wait 100
+key S
+wait 50
+key T
+wait 200
+key U
+key S
+wait 50
+snap p98_barprops.ppm
+key RETURN
+move 300 200
+wait 2000
+snap p98_autohide.ppm
+move 300 399
+wait 500
+click 20 390
+wait 100
+snap p98_smallmenu.ppm
+key S
+wait 50
+key G
+wait 300
+snap p98_groups.ppm
+click 20 390
+wait 100
+key U
+wait 200
+snap p98_shutdown.ppm
+key ESC
+wait 100
+exit

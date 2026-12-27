@@ -6,7 +6,7 @@
 #include <string.h>
 #include "user.h"
 
-static HBRUSH class_brush(wwnd *w)
+HBRUSH user_class_brush(const wwnd *w)
 {
     HBRUSH b = w->cls->wc.hbrBackground;
     if (b && b <= COLOR_MAX)            /* (HBRUSH)(COLOR_xxx + 1) */
@@ -54,6 +54,38 @@ LRESULT WINAPI DefWindowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_NCLBUTTONDBLCLK:
         user_nc_button(w, msg, (int)wp, (int16_t)LOWORD(lp), (int16_t)HIWORD(lp));
         return 0;
+    /* the other button, in the Windows 95 look: a caption's system menu
+     * where it is, WM_CONTEXTMENU for the client area (the parent's, if
+     * the window does nothing with it) */
+    case WM_NCRBUTTONUP:
+        if (U.look95 && (wp == HTCAPTION || wp == HTSYSMENU))
+            user_menu_track_sys_at(w, (int16_t)LOWORD(lp), (int16_t)HIWORD(lp));
+        return 0;
+    case WM_RBUTTONUP:
+        if (U.look95) {
+            POINT p = { (int16_t)LOWORD(lp), (int16_t)HIWORD(lp) };
+            ClientToScreen(h, &p);
+            SendMessage(h, WM_CONTEXTMENU, h, MAKELPARAM(p.x, p.y));
+        }
+        return 0;
+    case WM_CONTEXTMENU:
+        if ((w->style & WS_CHILD) && w->parent && w->parent != U.desktop)
+            SendMessage(w->parent->h, WM_CONTEXTMENU, wp, lp);
+        return 0;
+    case WM_POPUPSYSMENU:
+        user_menu_track_sys_at(w, (int16_t)LOWORD(lp), (int16_t)HIWORD(lp));
+        return 0;
+    case WM_SETICON: {
+        int big = wp == ICON_BIG;
+        HICON was = w->icon[big];
+        w->icon[big] = (HICON)lp;
+        if (U.look95 && user_has_caption(w->style))
+            user_nc_paint(w);
+        user_shell_notify(HSHELL_REDRAW, w);
+        return was;
+    }
+    case WM_GETICON:
+        return w->icon[wp == ICON_BIG];
     case WM_SETCURSOR: {
         if ((w->style & WS_CHILD) && w->parent &&
             SendMessage(w->parent->h, WM_SETCURSOR, wp, lp))
@@ -79,7 +111,7 @@ LRESULT WINAPI DefWindowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             SetFocus(h);
         return 0;
     case WM_ERASEBKGND: {
-        HBRUSH b = class_brush(w);
+        HBRUSH b = user_class_brush(w);
         if (!b)
             return 0;
         RECT rc;
@@ -142,6 +174,7 @@ LRESULT WINAPI DefWindowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (user_has_caption(w->style) || (w->style & WS_MINIMIZE))
             user_nc_paint(w);
+        user_shell_notify(HSHELL_REDRAW, w);
         return TRUE;
     case WM_GETTEXT: {
         if (!wp || !lp)
@@ -159,9 +192,13 @@ LRESULT WINAPI DefWindowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             SetTextColor(dc, RGB(0, 0, 0));
             return user_sys_brush(COLOR_SCROLLBAR);
         }
-        SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-        return user_sys_brush(COLOR_WINDOW);
+        /* a dialog and what stands in it is of the buttons' face in the
+         * Windows 95 look */
+        int face = U.look95 && (w->dialog || w->cls->wc.hbrBackground == COLOR_BTNFACE + 1) &&
+                   type != CTLCOLOR_EDIT && type != CTLCOLOR_LISTBOX;
+        SetBkColor(dc, GetSysColor(face ? COLOR_BTNFACE : COLOR_WINDOW));
+        SetTextColor(dc, GetSysColor(face ? COLOR_BTNTEXT : COLOR_WINDOWTEXT));
+        return user_sys_brush(face ? COLOR_BTNFACE : COLOR_WINDOW);
     }
     case WM_CANCELMODE:
         if (U.capture == w)
@@ -184,18 +221,7 @@ LRESULT CALLBACK user_desktop_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_ERASEBKGND: {
-        RECT rc;
-        GetClientRect(h, &rc);
-        HBRUSH pat = user_desktop_pattern();
-        if (pat) {
-            /* the pattern's set bits in black, the rest in the desktop colour */
-            SetTextColor((HDC)wp, GetSysColor(COLOR_BACKGROUND));
-            SetBkColor((HDC)wp, RGB(0, 0, 0));
-            FillRect((HDC)wp, &rc, pat);
-        } else {
-            FillRect((HDC)wp, &rc, user_sys_brush(COLOR_BACKGROUND));
-        }
-        user_draw_wallpaper((HDC)wp, &rc);
+        PaintDesktop((HDC)wp);
         return 1;
     }
     case WM_NCHITTEST:

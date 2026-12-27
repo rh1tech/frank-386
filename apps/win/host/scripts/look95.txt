@@ -1,0 +1,42 @@
+# The Windows 95 look on the demo application: frames, controls, menus.
+# Run: ./winhost scripts/look95.txt  (snapshots: l95_*.ppm)
+wait 50
+look 95
+wait 50
+snap l95_demo.ppm
+click 110 62
+wait 50
+snap l95_menu.ppm
+key ESC
+key ESC
+click 100 164
+wait 50
+snap l95_about.ppm
+key RETURN
+wait 50
+click 200 164
+wait 50
+snap l95_settings.ppm
+key TAB
+keydown SPACE
+wait 50
+snap l95_pressed.ppm
+keyup SPACE
+key ESC
+wait 50
+rdown 250 42
+rup 250 42
+wait 50
+snap l95_sysmenu.ppm
+key ESC
+wait 30
+down 446 43
+wait 30
+snap l95_close.ppm
+move 300 300
+up 300 300
+wait 30
+look 31
+wait 50
+snap l95_31.ppm
+exit

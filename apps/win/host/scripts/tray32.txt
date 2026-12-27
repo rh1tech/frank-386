@@ -1,0 +1,44 @@
+# Windows 95's icons beside the clock (Shell_NotifyIconA and W, SHAppBarMessage)
+# from a Win32 program, TRAY32 (mkpe_clang.py), under PROG98: a tip, a click, the
+# icon's menu, an icon deleted, the window hidden and shown by a double click:
+#     ./winhost scripts/tray32.txt PROG98
+wait 300
+click 20 390
+wait 100
+key R
+wait 100
+type TRAY32
+key RETURN
+wait 1500
+snap tray_icons.ppm
+move 556 390
+wait 1000
+snap tray_tip.ppm
+click 556 390
+wait 100
+rdown 536 390
+rup 536 390
+wait 200
+snap tray_menu.ppm
+key C
+wait 100
+rdown 536 390
+rup 536 390
+wait 200
+key D
+wait 200
+snap tray_dropped.ppm
+wait 600
+dblclick 556 390
+wait 200
+snap tray_hidden.ppm
+wait 600
+dblclick 556 390
+wait 600
+rdown 556 390
+rup 556 390
+wait 200
+key X
+wait 500
+snap tray_gone.ppm
+exit

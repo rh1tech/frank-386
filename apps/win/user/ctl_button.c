@@ -75,8 +75,45 @@ static void focus_rect_around(HDC dc, const RECT *text)
     DrawFocusRect(dc, &f);
 }
 
+/* Windows 95's: raised, sunken as pressed; the default one in a black
+ * line, which pressed has only its shadow in it */
+static void paint_push95(HWND h, HDC dc, wbutton *b, const RECT *rc, int def)
+{
+    char text[128];
+    GetWindowText(h, text, sizeof(text));
+    RECT r = *rc;
+    if (def) {
+        FrameRect(dc, &r, user_sys_brush(COLOR_WINDOWFRAME));
+        InflateRect(&r, -1, -1);
+    }
+    if (def && b->pushed) {
+        FrameRect(dc, &r, user_sys_brush(COLOR_BTNSHADOW));
+        InflateRect(&r, -1, -1);
+        FillRect(dc, &r, user_sys_brush(COLOR_BTNFACE));
+    } else {
+        user_button95(dc, &r, b->pushed);
+    }
+    HGDIOBJ of = SelectObject(dc, user_ctl_font(h));
+    RECT t = *rc, tr = t, f = *rc;
+    user_draw_text(dc, text, -1, &tr, DT_CALCRECT | DT_SINGLELINE);
+    int tw = tr.right - tr.left, th = tr.bottom - tr.top;
+    OffsetRect(&tr, (t.left + t.right - tw) / 2 - tr.left + b->pushed,
+               (t.top + t.bottom - th) / 2 - tr.top + b->pushed);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+    user_text95(dc, text, -1, &tr, DT_SINGLELINE | DT_NOCLIP, !IsWindowEnabled(h));
+    InflateRect(&f, -4, -4);
+    if (b->focus && f.right > f.left && f.bottom > f.top)
+        DrawFocusRect(dc, &f);
+    SelectObject(dc, of);
+}
+
 static void paint_push(HWND h, HDC dc, wbutton *b, const RECT *rc, int def)
 {
+    if (U.look95) {
+        paint_push95(h, dc, b, rc, def);
+        return;
+    }
     char text[128];
     GetWindowText(h, text, sizeof(text));
     HBRUSH frame = user_sys_brush(COLOR_WINDOWFRAME);
@@ -122,13 +159,15 @@ static void paint_check(HWND h, HDC dc, wbutton *b, const RECT *rc, int t)
     HBRUSH bg = user_ctl_color(h, dc, CTLCOLOR_BTN);
     FillRect(dc, rc, bg);
     int lefttext = (GetWindowLong(h, GWL_STYLE) & BS_LEFTTEXT) != 0;
-    int box = 12;
+    int box = U.look95 && !is_radio(t) ? 13 : 12;
     int by = (rc->top + rc->bottom - box) / 2;
     int bx = lefttext ? rc->right - box : rc->left;
     RECT br = { bx, by, bx + box, by + box };
     HGDIOBJ of = SelectObject(dc, user_ctl_font(h));
 
-    if (is_radio(t)) {
+    if (U.look95) {
+        user_checkbox95(dc, br.left, br.top, is_radio(t), b->check, b->pushed || !IsWindowEnabled(h));
+    } else if (is_radio(t)) {
         HGDIOBJ ob = SelectObject(dc, GetStockObject(WHITE_BRUSH));
         HGDIOBJ op = SelectObject(dc, GetStockObject(BLACK_PEN));
         Ellipse(dc, br.left, br.top, br.right, br.bottom);
@@ -161,7 +200,7 @@ static void paint_check(HWND h, HDC dc, wbutton *b, const RECT *rc, int t)
     if (lefttext)
         tr.right = bx - 4;
     else
-        tr.left = bx + box + 4;
+        tr.left = bx + 16;
     RECT cr = tr;
     user_draw_text(dc, text, -1, &cr, DT_CALCRECT | DT_SINGLELINE);
     int th = cr.bottom - cr.top;
@@ -169,7 +208,7 @@ static void paint_check(HWND h, HDC dc, wbutton *b, const RECT *rc, int t)
     SetBkMode(dc, TRANSPARENT);
     if (!IsWindowEnabled(h))
         SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
-    user_draw_text(dc, text, -1, &cr, DT_SINGLELINE | DT_NOCLIP);
+    user_text95(dc, text, -1, &cr, DT_SINGLELINE | DT_NOCLIP, U.look95 && !IsWindowEnabled(h));
     if (b->focus)
         focus_rect_around(dc, &cr);
     SelectObject(dc, of);
@@ -185,7 +224,10 @@ static void paint_group(HWND h, HDC dc, const RECT *rc)
     GetTextMetrics(dc, &tm);
     RECT fr = *rc;
     fr.top += tm.tmHeight / 2;
-    FrameRect(dc, &fr, user_sys_brush(COLOR_WINDOWFRAME));
+    if (U.look95)
+        user_edge95(dc, &fr, EDGE95_ETCHED);
+    else
+        FrameRect(dc, &fr, user_sys_brush(COLOR_WINDOWFRAME));
     if (text[0]) {
         RECT tr = { rc->left + 8, rc->top, rc->right - 8, rc->top + tm.tmHeight };
         RECT cr = tr;
@@ -196,7 +238,7 @@ static void paint_group(HWND h, HDC dc, const RECT *rc)
         SetBkMode(dc, TRANSPARENT);
         if (!IsWindowEnabled(h))
             SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
-        user_draw_text(dc, text, -1, &tr, DT_SINGLELINE);
+        user_text95(dc, text, -1, &tr, DT_SINGLELINE, U.look95 && !IsWindowEnabled(h));
     }
     SelectObject(dc, of);
 }
@@ -505,7 +547,7 @@ LRESULT CALLBACK user_static_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             else if (t == SS_RIGHT) fmt |= DT_RIGHT | DT_WORDBREAK;
             else if (t == SS_LEFT) fmt |= DT_WORDBREAK | DT_EXPANDTABS;
             else fmt |= DT_SINGLELINE;
-            user_draw_text(dc, text, -1, &rc, fmt);
+            user_text95(dc, text, -1, &rc, fmt, U.look95 && !IsWindowEnabled(h));
             SelectObject(dc, of);
             win_free(text);
             break;

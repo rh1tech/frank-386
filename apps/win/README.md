@@ -40,6 +40,25 @@ goes on where it was. So a program busy computing does not stop the rest
 of the system, as it would in Windows 3.1, and one that never returns ends
 with Windows. Neither x86 CPU implementation is modified.
 
+A program that loads or computes does not look at its messages, and in
+Windows 3.1 its window could not be minimized or moved until it did. Here
+USER does that for it (`user/msg.c`, `press_for_busy`): a press on the
+caption, the minimize and maximize boxes or the sizing border that waits in
+the queue of a program that has not looked there for 250 ms is done in that
+program's own turn. The frame is drawn at once; WM_SIZE and WM_MOVE come
+through its queue and WM_PAINT when it asks for messages, not into the middle
+of its work. The system menu (its box, Alt+Space) is the window's as well: it
+opens at once, without the program's WM_INITMENU, and Restore, Move, Size,
+Minimize, Maximize and Switch To are done; Close and what the program put
+there are posted to it. The menu bar is the program's own: that, the scroll
+bars and the windows within its window wait for it, as does a press while it
+has the mouse captured (a film that ends with a click). PROG98's taskbar
+button of such a window minimizes and restores it the same way, and has its
+system menu. The pointer follows the mouse every 5 ms, also between the 4 KB
+pieces a file is read by and during a large blit.
+A window only moved is copied on the screen, not painted again; so is what a
+menu covered, as it closes, unless it changed meanwhile.
+
 A program can have windows of its own classes (by a name, or an atom's):
 `RegisterClass` registers them with a native window procedure that calls the program's (USER's
 calls go through a callback entry of the trampoline, into protected mode
@@ -536,7 +555,8 @@ starts or goes on.
 `host/mkne_watcom.py` generate `NEAPP.EXE`, `NEDIALOG.EXE`, `NELOOP.EXE`,
 `NEFAULT.EXE`, `NEHANG.EXE`, `NEFPU.EXE` (the emulator's interrupts with
 their OS fixups, `__FPMATH`) and the `OW*.EXE`, built by Open Watcom, their sources in the
-script: `OWHELLO`, `OWBUSY`, `OWWIN`, `OWMENU` (resources), `OWSEGS` (three
+script: `OWHELLO`, `OWBUSY`, `OWLOAD` (busy, its window sized and
+moved, its system menu opened meanwhile), `OWWIN`, `OWMENU` (resources), `OWSEGS` (three
 code segments), `OWDEMO` (many functions at once), `OWFILE` and `OWFILEL`
 (DOS through the C library, small and large model), `OWRES` (icons, a
 cursor, bitmaps, text, a superclass), `OWKERN` (KERNEL, COMMDLG, SHELL),
@@ -690,7 +710,8 @@ script; `scripts/ow32.txt`), and `OW32S.EXE`, Win32s' DLLs and functions
 into DIB sections (`scripts/ow32g.txt`), `OW32P.EXE`, printing (SetAbortProc,
 ResetDC, the spooler: `scripts/ow32p.txt`), `OW32V.EXE`, the rest of Win32s
 (`scripts/ow32v.txt`), `OW32C.EXE`, the controls, as Win16's `OWCTL.EXE`
-(`scripts/ow32c.txt`, `scripts/owctl.txt`).
+(`scripts/ow32c.txt`, `scripts/owctl.txt`). `host/mkpe_clang.py` writes
+`TRAY32.EXE`, the icons beside the clock (`scripts/tray32.txt`).
 
 ## Controls
 
@@ -733,6 +754,7 @@ open in Notepad).
 (`[boot] shell=`), started first; Windows ends when it ends. Without the key
 the shell is `PROGMAN.EXE`, if it is there, as in Windows 3.x; `shell=` with
 nothing leaves the program from the command line in that part (`WINN DEMO`).
+`shell=prog98.exe` is the desktop in the style of Windows 95 ("PROG98").
 
 ## Layout
 
@@ -747,7 +769,7 @@ nothing leaves the program from the command line in that part (`WINN DEMO`).
 | `runtime/` | `WINN.EXE` `main()`: drivers, core, shell and command-line program as tasks |
 | `sdk/` | for applications: API stubs by Win16 ordinal, `__ez_start`, `winapp.cmake`; `gen_exports.py` makes the export tables; `gen_ne_sigs.py` and `gen_pe_sigs.py` (with `win32.ord`) the Win16 and Win32 programs' generic calls |
 | `core/ne*.c`, `core/pe*.c` | Win16 (NE) and Win32 (PE) programs and DLLs on the emulator's 386 core: the loaders, the trampoline and gateway (`ne_boot.c`), the executor (`ne_exec.c`), their calls of WINN's functions |
-| `../winapps/<name>/` | applications: `progman` (the Program Manager, the default shell), `winfile` (File Manager), `taskman` (Task List), `winmine` (Minesweeper), `winhelp` (Windows Help), `notepad`, `clock`, `calc`, `control` (Control Panel), `demo` (a tour of the API) |
+| `../winapps/<name>/` | applications: `progman` (the Program Manager, the default shell; its groups and DDE in `pmgroup.c`), `prog98` (the shell in the style of Windows 95), `winfile` (File Manager), `taskman` (Task List), `winmine` (Minesweeper), `winhelp` (Windows Help), `winweb` (the web browser), `notepad`, `clock`, `calc`, `control` (Control Panel), `demo` (a tour of the API) |
 | `../windrv/<name>/` | driver modules; `vga800` is VBE 102h 800x600 in 16 colours |
 | `ddi/windll.h`, `core/windll.c` | native DLLs: the interface, and their loading, uses and unloading |
 | `../windll/<name>/` | native DLLs: `lzexpand` (LZEXPAND.DLL), `ver` (VER.DLL), `ddeml` (DDEML.DLL), `mmsystem` (MMSYSTEM.DLL), `commdlg` (COMMDLG.DLL), `olecli` (OLECLI.DLL), `olesvr` (OLESVR.DLL), `sound` (SOUND.DLL), `epson9` (EPSON9.DLL, a printer driver) |
@@ -1067,6 +1089,8 @@ MAKEINTRESOURCE(n))` gives a running program its n-th icon: 1 for its class
 (minimized windows, Alt+Tab), the Control Panel's applets 2 to 9.
 `DestroyIcon` frees one that `ExtractIcon*N` made.
 
+`CONTROL` with an applet's name (`CONTROL Date/Time`) opens that one alone.
+
 Tasks switch only in `GetMessage`, `PeekMessage`, `Yield` and `WinExec`.
 A `PeekMessage` that finds nothing yields to the other tasks, then gives
 the system its idle turn (a program waiting in such a loop, as WRITE.EXE's
@@ -1140,9 +1164,90 @@ HELP_HELPONHELP, HELP_QUIT. Its command line: the file, then `-n` a
 [MAP] number, `-i` a context string, `-k` a keyword, `-m` a macro (`-p`
 before them: as a pop-up).
 
+WinWeb (`WINWEB.EXE`) is a graphical web browser. The network is the
+firmware's (`apps/api/dos_net.h`, slot 126 of the table: HTTP and HTTPS
+through ZiModem, gzip, the reader of tags), so it needs a firmware with API
+27 or newer and says so on an older one. `page.c` makes a tree of the tags,
+`layout.c` the places on the screen: text styles and colours, lists, tables
+(COLSPAN, ROWSPAN, widths in pixels and percent, one in another), pictures
+and tables at the side, forms (GET and POST), of style attributes only the
+simple ones. `picture.c` reads GIF (the first picture), PNG and JPEG
+(progressive ones, too) and dithers them to the 6 x 6 x 6 cube or to 16
+colours; a picture is made as small as the page shows it while it is read.
+Not there: scripts, style sheets, frames (their pages are links), WebP and
+SVG, other letters than those of Windows-1251. Pages (1 MB) and pictures (2
+MB) stay in memory for Back; cookies are forgotten when it ends.
+`WINWEB.INI` in the Windows directory has `[Settings]` (`Home`, `Search`: the
+address that the words are appended to, `TextSize` 0..2, `Pictures` 0 or 1)
+and `[Bookmarks]` (`1=title|address`). Its command line: an address, a file
+or words to search for. The view is best with the TrueType fonts Arial and
+Courier New ([fonts] in `WIN.INI`); without them there is one size of text.
+While it runs, DOS programs have no network.
+
 After adding an API function, run `sdk/gen_exports.py` (it updates
 `core/exports.c` and `sdk/winapi_stubs.S`, both committed), then
 `sdk/gen_ne_sigs.py` (`core/ne_sigs.h`: how Win16 programs reach it).
+
+## PROG98
+
+`PROG98.EXE` (`apps/winapps/prog98`) is a shell in the style of Windows 95 and
+98, in the Program Manager's place (SYSTEM.INI `[boot] shell=prog98.exe`):
+
+- the desktop with its icons (My Computer, the File Manager, Notepad at first;
+  New, Shortcut in its menu and the folders' Create Shortcut on Desktop for
+  others), moved with the mouse, several at once in a frame;
+- the taskbar (`p98bar.c`): Start, a button for each window (the right button:
+  its system menu), the programs' icons, the volume (where MMSYSTEM.DLL is),
+  the keyboard's layout (a click changes it) and the clock (a double click:
+  Date/Time). Its own menu: Cascade, Tile, Minimize All, the Task List,
+  Properties (always on top, auto hide, small icons in the Start menu, the
+  clock, the volume);
+- the Start menu (`p98menu.c`): Programs, the last documents, Settings, Help,
+  Run (a program, a document or a folder), Shut Down (to DOS, Windows or the
+  computer restarted);
+- folder windows (`p98fold.c`): My Computer, directories, the program groups;
+  large and small icons or details, sorted by a column; open, delete, rename,
+  a new folder, properties. Explore opens the File Manager, which copies and
+  moves.
+
+Its Programs are the Program Manager's groups, the same `PROGMAN.INI`: what one
+shell changes the other has; Startup is run at the start. Its desktop is a
+window of the class Progman and a DDE server as the Program Manager's, so setup
+programs make their groups; those that ask SYSTEM.INI for `[boot] shell` are
+told `progman.exe` for `prog98.exe`. Run from the Program Manager
+(`PROG98`) it is a taskbar beside it, till Close PROG98 in the taskbar's menu.
+With a taskbar there `PROG98 C:\DOCS` opens that folder.
+
+`PROG98.INI` keeps `[Settings]` (`Look`, `OnTop`, `AutoHide`, `Clock`, `Volume`,
+`SmallIcons`, `View`), `[Desktop]` (the icons and their places), `[Documents]`
+and `[Run]`.
+
+What Windows 95 added for its shell WINN has for any program
+(`user/shell95.c`; `sdk/winn.ord`):
+
+- `SetLookN(95)`: the windows, menus and controls of all programs drawn as in
+  Windows 95 (`user/nc95.c`, `core/gdi95.c`), minimized windows off the screen;
+  Windows 3.1's again when the task that asked for it ends. PROG98 asks for it
+  unless `[Settings] Look=31`;
+- `SetShellWindow`, `SetTaskmanWindow` (Ctrl+Esc goes there as SC_TASKLIST),
+  `RegisterShellHookWindow` (the message "SHELLHOOK": windows made, gone,
+  active, renamed, flashing, the layout changed), `SPI_SETWORKAREA` (what
+  maximized windows fill), `PaintDesktop`, `GetWindowIconN`;
+- the icons beside the clock: `Shell_NotifyIcon` (NIM_ADD, NIM_MODIFY,
+  NIM_DELETE; the mouse's messages come back as `uCallbackMessage`) and
+  `SHAppBarMessage` (where the taskbar is), for native and Win32 programs
+  (SHELL32's `Shell_NotifyIconA` and `W`). WINN keeps them: a program may add
+  its own before the taskbar is there, and they go with its window; the
+  taskbar reads them with `GetTrayIconN` and broadcasts "TaskbarCreated" as it
+  starts;
+- menus with icons and a strip at the left: `SetMenuLookN`, `SetMenuItemIconN`.
+
+## TODO: PROG98
+
+- [ ] copying and moving files between folder windows (the File Manager's now)
+- [ ] the taskbar at the other edges of the screen, two rows of buttons
+- [ ] other programs' bars at the edges (`SHAppBarMessage` ABM_NEW, ABM_SETPOS)
+- [ ] files dropped on programs, a Recycle Bin, shortcut files (`.LNK`)
 
 ## Start-up logo
 
@@ -1209,6 +1314,8 @@ and a SHA-256 of every file, so two builds can be compared. One project:
     cmake --build build-vga800
     cmake -S apps/winapps/progman -B build-pm      # win31x/PROGMAN.exe
     cmake --build build-pm
+    cmake -S apps/winapps/prog98 -B build-p98      # win31x/PROG98.exe
+    cmake --build build-p98
     cmake -S apps/winapps/notepad -B build-np      # win31x/NOTEPAD.exe
     cmake --build build-np
     cmake -S apps/winapps/demo -B build-demo       # win31x/DEMO.exe
@@ -1238,6 +1345,10 @@ list the links.
     ./winhost scripts/tasks.txt      # two DEMO tasks
     rm -f HOSTWIN/PROGMAN.INI
     ./winhost scripts/progman.txt PROGMAN    # the shell: groups (MDI), items, Run, exit
+    ./winhost scripts/look95.txt     # DEMO in the look of Windows 95
+    ./winhost scripts/prog98.txt PROG98      # the shell in that style: Start, folders, the taskbar
+    ./winhost scripts/p98load.txt PROG98     # a busy program's taskbar button
+    ./winhost scripts/tray32.txt PROG98      # a Win32 program's icons beside the clock (TRAY32)
     ./winhost scripts/notepad.txt 'NOTEPAD HOSTWIN\README.TXT'   # editing, Find, Save As, Open
     ./winhost scripts/clock.txt CLOCK        # analog, digital
     ./winhost scripts/calc.txt CALC          # arithmetic, memory, Error
@@ -1250,6 +1361,7 @@ list the links.
     ./winhost scripts/owmenu.txt PROGMAN     # its menu, accelerator, string, dialog
     ./winhost scripts/owdemo.txt PROGMAN     # controls, GDI, timers, memory, a file, subclassing
     ./winhost scripts/owfile.txt PROGMAN     # its C library's DOS calls: files, find, directory, date
+    ./winhost scripts/owload.txt PROGMAN     # a busy program's window minimized, moved, sized
     ./winhost scripts/owres.txt PROGMAN      # its icons, cursor, bitmaps; text; a superclass
     ./winhost scripts/owkern.txt PROGMAN     # Catch/Throw, GetProcAddress, Open, Find, ShellAbout
     ./winhost scripts/owdll.txt PROGMAN      # its DLLs: imports, LoadLibrary, their data, heap, class
@@ -1259,6 +1371,7 @@ list the links.
     ./winhost scripts/owapi2.txt PROGMAN     # clipboard, DlgDirList, placement, a call WINN has not
     ./winhost scripts/winmine.txt WINMINE    # marks, a lost game, Expert, Best Times
     ./winhost scripts/winhelp.txt PROGMAN    # Windows Help on WINNTEST.HLP (mkhlp.py)
+    ./winhost scripts/winweb.txt 'WINWEB http://test/'   # the browser on mkweb.py's pages (host_net.c: the network)
     ./winhost scripts/owhelp.txt PROGMAN     # WinHelp from a Win16 program: context, keyword, quit
     ./winhost scripts/owdlg.txt PROGMAN      # COMMDLG: Color (full), Font, Print (no printer), GetFileTitle
     ./winhost scripts/owhook.txt PROGMAN     # COMMDLG's hooks and templates: Open, Color, Font, Find, Print
@@ -1327,8 +1440,8 @@ file: none. Data and resources stay where they are.)
 ## Keyboard
 
 Alt+Tab and Alt+Esc switch between applications (to one waiting in a
-modal dialog: to the dialog); Ctrl+Esc (or a double click on
-the desktop) opens the Task List, `TASKMAN.EXE` or SYSTEM.INI [boot]
+modal dialog: to the dialog); Ctrl+Esc opens PROG98's Start menu, or without
+its taskbar (as a double click on the desktop does) the Task List, `TASKMAN.EXE` or SYSTEM.INI [boot]
 `taskman.exe`, whose Cascade, Tile and Arrange Icons work on the desktop
 through `CascadeChildWindows`, `TileChildWindows` and
 `ArrangeIconicWindows`. With SYSTEM.INI [debug] `trace=1`,

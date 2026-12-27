@@ -183,10 +183,11 @@ static uint16_t guest_get16(uint32_t linear)
  * caller's SP, SS (the CPU's stack switch); the caller's far return
  * address and its arguments are on that stack. From a DOS or the yield
  * stub (ring 0, in an interrupt from ring 3): the guest's AX, the
- * interrupt's IP, CS, FLAGS, SP, SS. Gives the ring 3 SS:SP, 0 if there
- * is none (a frame not of these). */
-enum { GW_CS = 2, GW_SP3 = 4, GW_SS3 = 6, GW_INT_CS = 8, GW_INT_SP3 = 12, GW_INT_SS3 = 14,
-       GW_INT_END = 16 };
+ * interrupt's IP, CS, FLAGS, SP, SS; from a BIOS one the vector is above
+ * AX, from an exception's DX and the error code. Gives the ring 3 SS:SP, 0
+ * if there is none (a frame not of these). */
+enum { GW_CS = 2, GW_SP3 = 4, GW_SS3 = 6, GW_INT_CS = 8, GW_BIOS_CS = 10, GW_FAULT_CS = 12,
+       GW_INT_SP3 = 4, GW_INT_SS3 = 6, GW_INT_END = 8 /* from the CS */ };
 #define WIN_NE_RING0_FLOOR (WIN_NE_TSS_BYTES + 64u)
 
 static uint16_t gateway_entry(const win_ne_native_gate *gate, uint16_t *ss3, uint16_t *sp3)
@@ -196,13 +197,17 @@ static uint16_t gateway_entry(const win_ne_native_gate *gate, uint16_t *ss3, uin
     *ss3 = *sp3 = 0;
     if (call_sp < WIN_NE_RING0_FLOOR || call_sp > WIN_NE_RING0_BYTES - GW_SS3 - 2u)
         return 0;
+    const uint16_t service = gate->api ? gate->api->service : 0;
+    const uint16_t cs = service == WIN_NE_SERVICE_BIOS ? GW_BIOS_CS :
+                        service == WIN_NE_SERVICE_NP || service == WIN_NE_SERVICE_GP ?
+                        GW_FAULT_CS : GW_INT_CS;
     if ((guest_get16(at + GW_CS) & 3u) == 3u) {
         *sp3 = guest_get16(at + GW_SP3);
         *ss3 = guest_get16(at + GW_SS3);
-    } else if (call_sp <= WIN_NE_RING0_BYTES - GW_INT_END &&
-               (guest_get16(at + GW_INT_CS) & 3u) == 3u) {
-        *sp3 = guest_get16(at + GW_INT_SP3);
-        *ss3 = guest_get16(at + GW_INT_SS3);
+    } else if (call_sp <= WIN_NE_RING0_BYTES - GW_INT_END - cs &&
+               (guest_get16(at + cs) & 3u) == 3u) {
+        *sp3 = guest_get16(at + cs + GW_INT_SP3);
+        *ss3 = guest_get16(at + cs + GW_INT_SS3);
     }
     return call_sp;
 }
@@ -237,9 +242,13 @@ static int invoke_native(void *opaque, CPU *cpu, uint16_t service)
      * registers and an interrupt's frame on the ring 0 stack */
     win_ne_regs guest;
     memcpy(guest.gprx, cpu->gprx, sizeof(guest.gprx));
+    const uint16_t outer = gate->api->service;          /* a callback's: that call's */
+    gate->api->service = service;
     uint16_t call_sp = gateway_entry(gate, &guest.ss, &guest.gprx[regsp].r16);
-    if (!call_sp)
+    if (!call_sp) {
+        gate->api->service = outer;
         return 0;
+    }
     guest.frame = gate->ring0_linear + call_sp + 4u;
     guest.ds = guest_get16(guest.frame - 22u);          /* as the gateway saved it */
 
@@ -273,6 +282,7 @@ static int invoke_native(void *opaque, CPU *cpu, uint16_t service)
     /* a fault or an exit in a callback this call made ends the program */
     if (handled == 1 && (gate->api->dead || gate->api->exited || gate->api->stopped))
         handled = WINX86_SERVICE_EXIT;
+    gate->api->service = outer;
     restore_cpu(cpu, &transient);
     cpu->gprx[regax].r16 = guest.gprx[regax].r16;
     cpu->gprx[regdx].r16 = guest.gprx[regdx].r16;

@@ -214,7 +214,7 @@ static LRESULT dlg_default(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ERASEBKGND: {
         HBRUSH b = (HBRUSH)SendMessage(h, WM_CTLCOLOR, wp, MAKELPARAM(h, CTLCOLOR_DLG));
         if (!b)
-            b = user_sys_brush(COLOR_WINDOW);
+            b = user_sys_brush(U.look95 ? COLOR_BTNFACE : COLOR_WINDOW);
         RECT rc;
         GetClientRect(h, &rc);
         FillRect((HDC)wp, &rc, b);
@@ -415,8 +415,16 @@ HWND WINAPI CreateDialogIndirectN(HINSTANCE inst, const DLGTEMPLATE_N *t,
             cw = GetSystemMetrics(SM_CXICON);
             ch = GetSystemMetrics(SM_CYICON);
         }
+        int edge = 0;
+        if (U.look95 && (cs & WS_BORDER) && (!lstrcmpi(k, "EDIT") || !lstrcmpi(k, "LISTBOX"))) {
+            /* Windows 95's edge for its line: a pixel more around it */
+            cs &= ~(DWORD)WS_BORDER;
+            cex |= WS_EX_CLIENTEDGE;
+            edge = 1;
+        }
         HWND c = CreateWindowEx(cex, k, it->text ? it->text : "", cs,
-                                it->x * bx / 4, it->y * by / 8, cw, ch,
+                                it->x * bx / 4 - edge, it->y * by / 8 - edge,
+                                cw + 2 * edge, ch + 2 * edge,
                                 h, (HMENU)it->id, inst, NULL);
         if (!c) {
             WNDCLASS wc;

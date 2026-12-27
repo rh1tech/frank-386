@@ -1,0 +1,83 @@
+# WINWEB, the web browser, on the pages of mkweb.py (host_net.c is the
+# network): the first page, down it, a link by the keyboard, Back, a
+# redirection, compressed data, what is not there, a server that does not
+# answer, Find, the form sent and answered, the source, a bookmark, a file,
+# the first page of the browser's own:
+#     ./winhost scripts/winweb.txt 'WINWEB http://test/'
+wait 300
+snap web_page.ppm
+key PGDN
+wait 30
+snap web_down.ppm
+key HOME
+key TAB
+key RETURN
+wait 100
+snap web_link.ppm
+key BACK
+wait 100
+key TAB
+key TAB
+key RETURN
+wait 100
+snap web_moved.ppm
+key F6
+type http://test/packed.htm
+key RETURN
+wait 100
+snap web_packed.ppm
+key F6
+type http://test/none.htm
+key RETURN
+wait 100
+snap web_none.ppm
+key F6
+type http://dead/
+key RETURN
+wait 100
+snap web_dead.ppm
+key F6
+type http://test/
+key RETURN
+wait 100
+keydown CTRL
+key F
+keyup CTRL
+wait 30
+type check
+key RETURN
+wait 30
+key ESC
+wait 30
+snap web_find.ppm
+key TAB
+wait 30
+snap web_focus.ppm
+type x=1 &
+key RETURN
+wait 100
+snap web_form.ppm
+keydown CTRL
+key D
+keyup CTRL
+wait 30
+key F6
+type view-source:http://echo/form
+key RETURN
+wait 100
+snap web_source.ppm
+key F6
+type C:\HOSTWIN\WEB\TEST\PAGE2.HTM
+key RETURN
+wait 100
+snap web_file.ppm
+key F6
+type about:home
+key RETURN
+wait 100
+keydown ALT
+key B
+keyup ALT
+wait 30
+snap web_home.ppm
+exit

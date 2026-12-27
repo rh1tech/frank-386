@@ -21,8 +21,8 @@
 #include <hardware/watchdog.h>
 #include "bios/bios.h"
 #include "bulk_bounce.h"
+#include "../drivers/sdcard/sdcard.h"   /* before psram_init.h: has the board's size of the PSRAM */
 #include "psram_init.h"
-#include "../drivers/sdcard/sdcard.h"
 #include "config_save.h"
 #include "csm_psg.h"
 #include "font8x14.h"

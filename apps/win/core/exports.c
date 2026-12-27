@@ -109,6 +109,7 @@ extern void DeleteMetaFile(void);
 extern void DeleteObject(void);
 extern void DeletePQ(void);
 extern void DeleteSpoolPage(void);
+extern void DeregisterShellHookWindow(void);
 extern void DestroyAcceleratorTableN(void);
 extern void DestroyCaret(void);
 extern void DestroyIcon(void);
@@ -188,6 +189,7 @@ extern void FindText(void);
 extern void FindWindow(void);
 extern void FindWindowEx(void);
 extern void FlashWindow(void);
+extern void FlashWindowEx(void);
 extern void FloodFill(void);
 extern void FlushCachedFileHandle(void);
 extern void FlushComm(void);
@@ -276,6 +278,7 @@ extern void GetLastActivePopup(void);
 extern void GetLastError(void);
 extern void GetLayout(void);
 extern void GetLocalTimeN(void);
+extern void GetLookN(void);
 extern void GetMapMode(void);
 extern void GetMenu(void);
 extern void GetMenuCheckMarkDimensions(void);
@@ -348,6 +351,7 @@ extern void GetSystemPaletteEntries(void);
 extern void GetSystemPaletteUse(void);
 extern void GetTabbedTextExtent(void);
 extern void GetTaskQueue(void);
+extern void GetTaskmanWindow(void);
 extern void GetTextAlign(void);
 extern void GetTextCharacterExtra(void);
 extern void GetTextCharset(void);
@@ -360,6 +364,7 @@ extern void GetTextMetrics(void);
 extern void GetTickCount(void);
 extern void GetTimerResolution(void);
 extern void GetTopWindow(void);
+extern void GetTrayIconN(void);
 extern void GetUpdateRect(void);
 extern void GetUpdateRgn(void);
 extern void GetVersion(void);
@@ -372,6 +377,7 @@ extern void GetWindowContextHelpID(void);
 extern void GetWindowDC(void);
 extern void GetWindowExt(void);
 extern void GetWindowExtEx(void);
+extern void GetWindowIconN(void);
 extern void GetWindowLong(void);
 extern void GetWindowOrg(void);
 extern void GetWindowOrgEx(void);
@@ -487,6 +493,7 @@ extern void OpenFile(void);
 extern void OpenIcon(void);
 extern void OpenJob(void);
 extern void OutputDebugString(void);
+extern void PaintDesktop(void);
 extern void PaintRect(void);
 extern void PaintRgn(void);
 extern void PatBlt(void);
@@ -522,6 +529,7 @@ extern void Rectangle(void);
 extern void RedrawWindow(void);
 extern void RegisterClass(void);
 extern void RegisterClipboardFormat(void);
+extern void RegisterShellHookWindow(void);
 extern void RegisterWindowMessage(void);
 extern void ReleaseCapture(void);
 extern void ReleaseDC(void);
@@ -539,6 +547,7 @@ extern void RestoreDC(void);
 extern void RestoreVisRgn(void);
 extern void Resurrection(void);
 extern void RoundRect(void);
+extern void SHAppBarMessage(void);
 extern void SaveDC(void);
 extern void SaveVisRgn(void);
 extern void ScaleViewportExt(void);
@@ -600,12 +609,15 @@ extern void SetKeyboardState(void);
 extern void SetLastError(void);
 extern void SetLayout(void);
 extern void SetLocalTimeN(void);
+extern void SetLookN(void);
 extern void SetMapMode(void);
 extern void SetMapperFlags(void);
 extern void SetMenu(void);
 extern void SetMenuContextHelpId(void);
 extern void SetMenuDefaultItem(void);
 extern void SetMenuItemBitmaps(void);
+extern void SetMenuItemIconN(void);
+extern void SetMenuLookN(void);
 extern void SetMessageExtraInfo(void);
 extern void SetMessageQueue(void);
 extern void SetMetaFileBits(void);
@@ -625,6 +637,7 @@ extern void SetRectRgn(void);
 extern void SetRelAbs(void);
 extern void SetScrollPos(void);
 extern void SetScrollRange(void);
+extern void SetShellWindow(void);
 extern void SetStretchBltMode(void);
 extern void SetSwapAreaSize(void);
 extern void SetSysColors(void);
@@ -633,6 +646,7 @@ extern void SetSystemMenu(void);
 extern void SetSystemPaletteUse(void);
 extern void SetSystemTimer(void);
 extern void SetTaskQueue(void);
+extern void SetTaskmanWindow(void);
 extern void SetTextAlign(void);
 extern void SetTextCharacterExtra(void);
 extern void SetTextColor(void);
@@ -652,6 +666,7 @@ extern void SetWindowPlacement(void);
 extern void SetWindowPos(void);
 extern void SetWindowText(void);
 extern void SetWindowWord(void);
+extern void Shell_NotifyIcon(void);
 extern void ShowCaret(void);
 extern void ShowCursor(void);
 extern void ShowOwnedPopups(void);
@@ -1414,7 +1429,7 @@ static const void *const exports_user[931] = {
     [930] = (const void *)MessageBoxEx,
 };
 
-static const void *const exports_winn[39] = {
+static const void *const exports_winn[54] = {
     [1] = (const void *)DialogBoxIndirectN,
     [2] = (const void *)CreateDialogIndirectN,
     [3] = (const void *)CreateAcceleratorTableN,
@@ -1453,6 +1468,21 @@ static const void *const exports_winn[39] = {
     [36] = (const void *)PlayMetaFileRectN,
     [37] = (const void *)SetClipboardDataBatchN,
     [38] = (const void *)WinRegQueryClassStringN,
+    [39] = (const void *)SetLookN,
+    [40] = (const void *)GetLookN,
+    [41] = (const void *)SetShellWindow,
+    [42] = (const void *)SetTaskmanWindow,
+    [43] = (const void *)GetTaskmanWindow,
+    [44] = (const void *)PaintDesktop,
+    [45] = (const void *)RegisterShellHookWindow,
+    [46] = (const void *)DeregisterShellHookWindow,
+    [47] = (const void *)FlashWindowEx,
+    [48] = (const void *)Shell_NotifyIcon,
+    [49] = (const void *)GetTrayIconN,
+    [50] = (const void *)SHAppBarMessage,
+    [51] = (const void *)SetMenuLookN,
+    [52] = (const void *)SetMenuItemIconN,
+    [53] = (const void *)GetWindowIconN,
 };
 
 static const void *const exports_commdlg[28] = {

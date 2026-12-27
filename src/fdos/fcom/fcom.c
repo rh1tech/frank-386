@@ -7066,6 +7066,22 @@ static void __hfa_func(fcom_net_remove)(void *context, const char *name)
   (void)dos_unlink(c->cpu, c->command_psp, *c->g, name);
 }
 
+/* A program had the modem for its requests and ended without giving it back.
+   Not inline: exec_once() is on the stack while programs run. */
+static void __attribute__((noinline))
+__hfa_func(fcom_net_recover)(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g)
+{
+  fcom_net_context context = { cpu, command_psp, &g };
+  const netdrv_shell shell = { &context, fcom_net_print, fcom_net_wait,
+                               fcom_net_set_clock, NULL,
+                               fcom_net_open, fcom_net_read, fcom_net_write,
+                               fcom_net_close, fcom_net_remove,
+                               fcom_net_key, fcom_net_video };
+
+  if (netdrv_abandoned())
+    netdrv_recover(&shell);
+}
+
 /* WIFI, PING and WGET: see netdrv.c */
 static int __hfa_func(builtin_net)(CPU *cpu, UWORD command_psp,
                                    const fcom_guest_ref &g, char *args)
@@ -7503,6 +7519,7 @@ static int exec_once(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
   {
     int rc = int21_failed(cpu) ? -(int)CPU_AX : 0;
     capture_exec_status(cpu, command_psp, g, rc);
+    fcom_net_recover(cpu, command_psp, g);
     return rc;
   }
 }

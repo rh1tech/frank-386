@@ -1,5 +1,6 @@
 /*
- * gzip (RFC 1952, RFC 1951), unpacked in pieces of any size as they arrive.
+ * gzip, zlib and deflate (RFC 1952, 1950, 1951), unpacked in pieces of any size
+ * as they arrive.
  *
  * Every bit moves a state machine, so it can stop anywhere and needs no input
  * buffer. That is slow for a decompressor, but the data comes at 20 KB/s.
@@ -12,6 +13,7 @@
 
 enum {
     HEAD, EXTRA_LENGTH, EXTRA, NAME, COMMENT, HEAD_CRC,         /* gzip, in bytes */
+    ZLIB_HEAD,                                                  /* zlib, in bytes */
     STORED_LENGTH, STORED,                                      /* a block, in bytes */
     BLOCK, COUNTS, CODE_LENGTHS, LENGTHS, REPEAT,               /* in bits */
     SYMBOL, LENGTH_EXTRA, DISTANCE, DISTANCE_EXTRA,
@@ -20,13 +22,22 @@ enum {
 
 enum { HAS_CRC = 2, HAS_EXTRA = 4, HAS_NAME = 8, HAS_COMMENT = 16 };
 
-void inflate_start(struct inflate *z, bool (*out)(void *, const uint8_t *, uint32_t),
-                   void *context)
+static void expect(struct inflate *z, uint8_t state, uint8_t bits)
+{
+    z->state = state;
+    z->need = bits;
+}
+
+void inflate_start(struct inflate *z, int format,
+                   int (*out)(void *context, const uint8_t *data, uint32_t len), void *context)
 {
     memset(z, 0, offsetof(struct inflate, window));
     z->out = out;
     z->context = context;
-    z->state = HEAD;
+    if (format == DOS_NET_DEFLATE)
+        expect(z, BLOCK, 3);
+    else
+        z->state = format == DOS_NET_ZLIB ? ZLIB_HEAD : HEAD;
 }
 
 static bool give(struct inflate *z)
@@ -81,12 +92,6 @@ static bool build(struct inflate *z, unsigned tree, const uint8_t *lengths, unsi
         if (lengths[i])
             symbols[offset[lengths[i]]++] = (uint16_t)i;
     return true;
-}
-
-static void expect(struct inflate *z, uint8_t state, uint8_t bits)
-{
-    z->state = state;
-    z->need = bits;
 }
 
 static void expect_symbol(struct inflate *z, uint8_t state, uint8_t tree)
@@ -275,6 +280,16 @@ int inflate_feed(struct inflate *z, const uint8_t *data, uint32_t len)
                 z->flags = c;
             if (++z->count == 10)
                 next_part(z);
+            break;
+        case ZLIB_HEAD:
+            /* The method and the window; a dictionary is not used */
+            if (z->count ? c & 0x20u || (z->value << 8 | c) % 31u : (c & 15u) != 8)
+                return -1;
+            z->value = c;
+            if (++z->count == 2) {
+                z->value = 0;
+                expect(z, BLOCK, 3);
+            }
             break;
         case EXTRA_LENGTH:
             z->value = z->value >> 8 | (uint32_t)c << 8;

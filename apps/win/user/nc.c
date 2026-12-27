@@ -5,7 +5,7 @@
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
 #include <string.h>
-#include "user.h"
+#include "nc.h"
 
 /* ---------------------------------------------------------------- 3D helpers */
 
@@ -69,15 +69,6 @@ void user_draw_arrow(HDC dc, const RECT *rc, int dir, COLORREF c)
 
 /* ---------------------------------------------------------------- geometry */
 
-/* Rectangles in window coordinates (relative to w->rc). */
-typedef struct {
-    int  f;                 /* frame width */
-    RECT caption;           /* caption bar, empty if none */
-    RECT sysbox, minbox, maxbox;
-    RECT menu;              /* menu bar, black line below it */
-    RECT vbar, hbar, corner;
-} ncgeo;
-
 static void nc_geo(const wwnd *w, ncgeo *g)
 {
     memset(g, 0, sizeof(*g));
@@ -87,14 +78,16 @@ static void nc_geo(const wwnd *w, ncgeo *g)
     if (user_has_caption(w->style)) {
         SetRect(&g->caption, f, f, ww - f, f + UM_CAPTION);
         int s = UM_CAPTION;
-        if (w->style & WS_SYSMENU)
+        if (U.look95)
+            user_caption_boxes95(w, g);
+        else if (w->style & WS_SYSMENU)
             SetRect(&g->sysbox, f, f, f + s, f + s);
         int x = ww - f;
-        if (w->style & WS_MAXIMIZEBOX) {
+        if ((w->style & WS_MAXIMIZEBOX) && !U.look95) {
             SetRect(&g->maxbox, x - s, f, x, f + s);
             x -= s + 1;
         }
-        if (w->style & WS_MINIMIZEBOX)
+        if ((w->style & WS_MINIMIZEBOX) && !U.look95)
             SetRect(&g->minbox, x - s, f, x, f + s);
     }
     if (user_menu_bar_height(w)) {
@@ -105,6 +98,16 @@ static void nc_geo(const wwnd *w, ncgeo *g)
     OffsetRect(&c, -w->rc.left, -w->rc.top);
     /* Bars share their outer lines with the frame and the caption line. */
     int vs = (w->style & WS_VSCROLL) != 0, hs = (w->style & WS_HSCROLL) != 0;
+    if (U.look95) {                     /* Windows 95's have none, but an edge around */
+        int r = ww - f - user_client_edge(w->exstyle), b = wh - f - user_client_edge(w->exstyle);
+        if (vs)
+            SetRect(&g->vbar, c.right, c.top, r, hs ? c.bottom : b);
+        if (hs)
+            SetRect(&g->hbar, c.left, c.bottom, vs ? c.right : r, b);
+        if (vs && hs)
+            SetRect(&g->corner, c.right, c.bottom, r, b);
+        return;
+    }
     if (vs)
         SetRect(&g->vbar, c.right, c.top - 1, ww - f + 1, hs ? c.bottom + 1 : wh - f + 1);
     if (hs)
@@ -112,9 +115,6 @@ static void nc_geo(const wwnd *w, ncgeo *g)
     if (vs && hs)
         SetRect(&g->corner, c.right + 1, c.bottom + 1, ww - f, wh - f);
 }
-
-/* Scroll bar parts in window coordinates. */
-typedef struct { RECT bar, up, down, track, thumb; int vert, len, tpos; } sbgeo;
 
 /* SB_CTL: a SCROLLBAR control keeps its state in vs and fills its window */
 static wscroll *bar_info(wwnd *w, int bar) { return bar == SB_HORZ ? &w->hs : &w->vs; }
@@ -134,34 +134,40 @@ static void sb_geo(wwnd *w, int bar, sbgeo *s)
         s->bar = s->vert ? g.vbar : g.hbar;
     }
     RECT b = s->bar;
-    int a = UM_SCROLL;
+    int line = !U.look95;               /* the parts share their outlines */
+    int a = UM_SCROLL - 1 + line;
     if (s->vert) {
         if (b.bottom - b.top < 2 * a)
             a = (b.bottom - b.top) / 2;
         SetRect(&s->up, b.left, b.top, b.right, b.top + a);
         SetRect(&s->down, b.left, b.bottom - a, b.right, b.bottom);
-        SetRect(&s->track, b.left, s->up.bottom - 1, b.right, s->down.top + 1);
+        SetRect(&s->track, b.left, s->up.bottom - line, b.right, s->down.top + line);
         s->len = s->track.bottom - s->track.top;
     } else {
         if (b.right - b.left < 2 * a)
             a = (b.right - b.left) / 2;
         SetRect(&s->up, b.left, b.top, b.left + a, b.bottom);
         SetRect(&s->down, b.right - a, b.top, b.right, b.bottom);
-        SetRect(&s->track, s->up.right - 1, b.top, s->down.left + 1, b.bottom);
+        SetRect(&s->track, s->up.right - line, b.top, s->down.left + line, b.bottom);
         s->len = s->track.right - s->track.left;
     }
     wscroll *sc = bar_info(w, bar);
     int range = sc->max - sc->min;
-    int room = s->len - UM_SCROLL;
+    s->tlen = UM_SCROLL - 1 + line;
+    if (U.look95 && sc->page > 0 && range > 0) {    /* as much of it as is seen */
+        int n = (int)((long)s->len * sc->page / (range + sc->page));
+        s->tlen = n < 8 ? 8 : n;
+    }
+    int room = s->len - s->tlen;
     if (range <= 0 || room <= 0) {
         SetRectEmpty(&s->thumb);
         return;
     }
     s->tpos = (int)((long)(sc->pos - sc->min) * room / range);
     if (s->vert)
-        SetRect(&s->thumb, b.left, s->track.top + s->tpos, b.right, s->track.top + s->tpos + UM_SCROLL);
+        SetRect(&s->thumb, b.left, s->track.top + s->tpos, b.right, s->track.top + s->tpos + s->tlen);
     else
-        SetRect(&s->thumb, s->track.left + s->tpos, b.top, s->track.left + s->tpos + UM_SCROLL, b.bottom);
+        SetRect(&s->thumb, s->track.left + s->tpos, b.top, s->track.left + s->tpos + s->tlen, b.bottom);
 }
 
 static void draw_button_box(HDC dc, const RECT *r, int pressed)
@@ -179,6 +185,10 @@ static void draw_scrollbar(HDC dc, wwnd *w, int bar, int pressed_part)
     sb_geo(w, bar, &s);
     if (IsRectEmpty(&s.bar))
         return;
+    if (U.look95) {
+        user_scrollbar95(dc, &s, pressed_part, bar_info(w, bar)->off);
+        return;
+    }
     /* track */
     RECT t = s.track;
     FrameRect(dc, &t, user_sys_brush(COLOR_WINDOWFRAME));
@@ -236,6 +246,10 @@ static void paint_iconic(wwnd *w, HDC dc)
 
 static void paint_caption(HDC dc, wwnd *w, const ncgeo *g, int pressed)
 {
+    if (U.look95) {
+        user_caption95(dc, w, g, pressed);
+        return;
+    }
     if (IsRectEmpty(&g->caption))
         return;
     int active = w->active_frame;
@@ -289,6 +303,10 @@ static void paint_caption(HDC dc, wwnd *w, const ncgeo *g, int pressed)
 static void paint_frame(HDC dc, wwnd *w, const ncgeo *g)
 {
     int ww = w->rc.right - w->rc.left, wh = w->rc.bottom - w->rc.top, f = g->f;
+    if (U.look95) {
+        user_frame95(dc, w, g);
+        return;
+    }
     if (!f)
         return;
     RECT all = { 0, 0, ww, wh };
@@ -342,7 +360,7 @@ static void nc_paint_ex(wwnd *w, int pressed, const wrgn *limit)
         if (!IsRectEmpty(&g.menu)) {
             user_menu_paint_bar(w, dc, &g.menu);
             RECT l = { g.menu.left, g.menu.bottom, g.menu.right, g.menu.bottom + 1 };
-            FillRect(dc, &l, user_sys_brush(COLOR_WINDOWFRAME));
+            FillRect(dc, &l, user_sys_brush(U.look95 ? COLOR_MENU : COLOR_WINDOWFRAME));
         }
         if (w->style & WS_VSCROLL)
             draw_scrollbar(dc, w, SB_VERT, 0);
@@ -427,6 +445,10 @@ LRESULT user_nc_hittest(wwnd *w, int x, int y)
     }
     if (PtInRect(&g.caption, q)) {
         if (PtInRect(&g.sysbox, q)) return HTSYSMENU;
+        if (PtInRect(&g.closebox, q)) return HTCLOSE;
+        /* a caption button that is there disabled (the Windows 95 look) */
+        if (PtInRect(&g.maxbox, q) && !(w->style & WS_MAXIMIZEBOX)) return HTCAPTION;
+        if (PtInRect(&g.minbox, q) && !(w->style & WS_MINIMIZEBOX)) return HTCAPTION;
         if (PtInRect(&g.maxbox, q)) return HTMAXBUTTON;
         if (PtInRect(&g.minbox, q)) return HTMINBUTTON;
         return HTCAPTION;
@@ -445,6 +467,9 @@ LRESULT user_nc_hittest(wwnd *w, int x, int y)
  * Returns 0 when nothing arrived within the wait. */
 static int track_msg(wwnd *w, MSG *m, POINT *pt)
 {
+    int busy = user_press_track(m, pt);     /* its program is: USER's own */
+    if (busy >= 0)
+        return busy;
     if (user_peek(m, 0, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE) ||
         user_peek(m, 0, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE) ||
         user_peek(m, 0, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, PM_REMOVE)) {
@@ -482,11 +507,39 @@ static HBRUSH gray_pattern(void)
     return br;
 }
 
-/* SC_MOVE / SC_SIZE with an outline. dir: 0 move, else HT* edge code. */
-static void move_size_loop(wwnd *w, int dir)
+/* the edge or corner of dir and the one of vk (an arrow), or the mouse past
+ * an edge of r (vk 0); dir itself, there is none. p0: where the mouse is as
+ * an edge is taken */
+static int size_dir(int dir, int vk, const RECT *r, POINT pt, POINT *p0)
+{
+    static const uint8_t at[3][3] = { { HTTOPLEFT, HTTOP, HTTOPRIGHT },
+                                      { HTLEFT, 0, HTRIGHT },
+                                      { HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT } };
+    int x = 1, y = 1;
+    for (int i = 0; dir && i < 9; i++)
+        if (at[i / 3][i % 3] == dir)
+            x = i % 3, y = i / 3;
+    if (x == 1) {
+        x += vk ? (vk == VK_RIGHT) - (vk == VK_LEFT) : (pt.x >= r->right) - (pt.x < r->left);
+        p0->x = pt.x;
+    }
+    if (y == 1) {
+        y += vk ? (vk == VK_DOWN) - (vk == VK_UP) : (pt.y >= r->bottom) - (pt.y < r->top);
+        p0->y = pt.y;
+    }
+    return at[y][x];
+}
+
+/* SC_MOVE / SC_SIZE with an outline. dir: 0 move, else HT* edge code. keys:
+ * the system menu's, no button held: the arrows too (Ctrl: by a pixel),
+ * Enter or a click ends it; size's edge (dir 0) is that of the first arrow,
+ * or the one the mouse passes. */
+static void move_size_loop(wwnd *w, int dir, int size, int keys)
 {
     RECT r = w->rc, start = w->rc;
     POINT p0 = { U.mouse_x, U.mouse_y };
+    user_press_from(&p0);
+    POINT by = { 0, 0 };                /* the arrows' */
     MINMAXINFO mm;
     memset(&mm, 0, sizeof(mm));
     mm.ptMinTrackSize.x = GetSystemMetrics(SM_CXMIN);
@@ -510,11 +563,13 @@ static void move_size_loop(wwnd *w, int dir)
         POINT pt;
         if (!track_msg(w, &m, &pt))
             continue;
-        if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) {
+        /* WM_SYSKEYDOWN: no window has the focus */
+        const int vk = m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN ? (int)m.wParam : 0;
+        if (vk == VK_ESCAPE) {
             cancel = done = 1;
             continue;
         }
-        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN) {
+        if (vk == VK_RETURN) {
             done = 1;
             continue;
         }
@@ -522,11 +577,25 @@ static void move_size_loop(wwnd *w, int dir)
             done = 1;
             continue;
         }
-        if (m.message != WM_MOUSEMOVE)
+        if (keys && vk >= VK_LEFT && vk <= VK_DOWN) {
+            const int was = dir;
+            if (size)
+                dir = size_dir(dir, vk, &r, pt, &p0);
+            if (dir == was) {
+                const int step = GetKeyState(VK_CONTROL) < 0 ? 1 : 8;
+                by.x += vk == VK_LEFT ? -step : vk == VK_RIGHT ? step : 0;
+                by.y += vk == VK_UP ? -step : vk == VK_DOWN ? step : 0;
+            }
+        } else if (m.message != WM_MOUSEMOVE) {
+            continue;
+        } else if (keys && size) {
+            dir = size_dir(dir, 0, &r, pt, &p0);
+        }
+        if (size && !dir)
             continue;
         RECT n = start;
-        int dx = pt.x - p0.x, dy = pt.y - p0.y;
-        if (!dir) {
+        int dx = pt.x - p0.x + by.x, dy = pt.y - p0.y + by.y;
+        if (!size) {
             OffsetRect(&n, dx, dy);
         } else {
             if (dir == HTLEFT || dir == HTTOPLEFT || dir == HTBOTTOMLEFT) n.left += dx;
@@ -566,7 +635,7 @@ static int track_box(wwnd *w, int hit)
 {
     ncgeo g;
     nc_geo(w, &g);
-    RECT box = hit == HTMAXBUTTON ? g.maxbox : g.minbox;
+    RECT box = hit == HTMAXBUTTON ? g.maxbox : hit == HTCLOSE ? g.closebox : g.minbox;
     OffsetRect(&box, w->rc.left, w->rc.top);
     int in = 1;
     nc_paint_ex(w, hit, NULL);
@@ -707,7 +776,7 @@ static void scroll_track(wwnd *w, int bar, int x, int y)
     if (code == SB_THUMBTRACK) {
         int grab = s.vert ? q.y - s.thumb.top : q.x - s.thumb.left;
         wscroll *sc = bar_info(w, bar);
-        int room = s.len - UM_SCROLL, pos = sc->pos;
+        int room = s.len - s.tlen, pos = sc->pos;
         HDC dc = user_get_dc(w, 1, NULL);
         for (;;) {
             MSG m;
@@ -801,6 +870,10 @@ void user_nc_button(wwnd *w, UINT msg, int hit, int x, int y)
             SendMessage(w->h, WM_SYSCOMMAND, (w->style & WS_MAXIMIZE) ? SC_RESTORE : SC_MAXIMIZE,
                         MAKELPARAM(x, y));
         break;
+    case HTCLOSE:
+        if (track_box(w, hit))
+            SendMessage(w->h, WM_SYSCOMMAND, SC_CLOSE, MAKELPARAM(x, y));
+        break;
     case HTVSCROLL:
         scroll_track(w, SB_VERT, x, y);
         break;
@@ -835,6 +908,33 @@ static void switch_box(HDC dc, const RECT *box, wwnd *t)
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
+/* Windows 95's: the windows' icons in a row (rows), the one chosen in a
+ * frame, its name under them */
+static void switch_box95(HDC dc, const RECT *box, wwnd *const *list, int n, int sel, int cols)
+{
+    RECT r = *box;
+    user_edge95(dc, &r, EDGE95_FRAME);
+    FillRect(dc, &r, user_sys_brush(COLOR_BTNFACE));
+    for (int i = 0; i < n; i++) {
+        int x = box->left + 12 + i % cols * 44, y = box->top + 12 + i / cols * 44;
+        HICON ic = user_window_icon(list[i], 1);
+        if (!ic || !DrawIcon(dc, x + 6, y + 6, ic))
+            user_draw_icon_id(dc, x + 6, y + 6, 101);
+        if (i == sel) {
+            RECT f = { x, y, x + 44, y + 44 };
+            FrameRect(dc, &f, user_sys_brush(COLOR_HIGHLIGHT));
+            InflateRect(&f, -1, -1);
+            FrameRect(dc, &f, user_sys_brush(COLOR_HIGHLIGHT));
+        }
+    }
+    RECT t = { box->left + 12, box->bottom - 36, box->right - 12, box->bottom - 12 };
+    user_edge95(dc, &t, EDGE95_FIELD);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+    user_draw_text(dc, list[sel]->text ? list[sel]->text : "", -1, &t,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
 /* Alt+Tab, as the fast switching of Windows 3.1: while Alt is held, every
  * Tab (Shift+Tab back) shows the next window's name in a box; releasing
  * Alt switches to it, restoring it if it is minimized; Esc cancels. The
@@ -845,24 +945,32 @@ static void alt_tab(wwnd *from)
     wwnd *list[32];
     int n = 0;
     for (wwnd *t = U.desktop->child; t && n < 32; t = t->next)
-        if (user_is_visible(t) && !t->owner)
+        if (user_task_window(t))
             list[n++] = t;
-    if (n < 2)
+    if (n < 2 && !(n && U.look95))
         return;
-    int cur = 0;
+    int cur = U.look95 ? -1 : 0;         /* -1: the desktop or the taskbar active */
     wwnd *active = user_root_owner(U.active);
     for (int i = 0; i < n; i++)
         if (list[i] == active)
             cur = i;
     int sel = (cur + 1) % n;
     if (GetKeyState(VK_SHIFT) < 0)
-        sel = (cur + n - 1) % n;
+        sel = cur < 0 ? n - 1 : (cur + n - 1) % n;
 
     int sw = win_sys.screen.width, sh = win_sys.screen.height;
     int bw = sw * 3 / 5, bh = UM_ICON + 24;
+    int cols = n < 7 ? n : 7;
+    if (U.look95) {
+        bw = (cols < 5 ? 5 : cols) * 44 + 24;
+        bh = (n + cols - 1) / cols * 44 + 24 + 32;
+    }
     RECT box = { (sw - bw) / 2, (sh - bh) / 2, (sw + bw) / 2, (sh + bh) / 2 };
     HDC dc = CreateDC("DISPLAY", NULL, NULL, NULL);
-    switch_box(dc, &box, list[sel]);
+    if (U.look95)
+        switch_box95(dc, &box, list, n, sel, cols);
+    else
+        switch_box(dc, &box, list[sel]);
     int cancel = 0;
     for (;;) {
         MSG m;
@@ -882,7 +990,10 @@ static void alt_tab(wwnd *from)
         }
         if (m.wParam == VK_TAB) {
             sel = GetKeyState(VK_SHIFT) < 0 ? (sel + n - 1) % n : (sel + 1) % n;
-            switch_box(dc, &box, list[sel]);
+            if (U.look95)
+                switch_box95(dc, &box, list, n, sel, cols);
+            else
+                switch_box(dc, &box, list[sel]);
         }
     }
     DeleteDC(dc);
@@ -907,11 +1018,10 @@ void user_syscommand(wwnd *w, UINT cmd, int x, int y)
         return;                         /* the CBT hook refused it */
     switch (cmd & 0xFFF0) {
     case SC_MOVE:
-        move_size_loop(w, 0);
+        move_size_loop(w, 0, 0, !(cmd & 0x0F));
         break;
     case SC_SIZE:
-        if (cmd & 0x0F)
-            move_size_loop(w, (int)(cmd & 0x0F) - 1 + HTLEFT);
+        move_size_loop(w, cmd & 0x0F ? (int)(cmd & 0x0F) - 1 + HTLEFT : 0, 1, !(cmd & 0x0F));
         break;
     case SC_MINIMIZE:
         ShowWindow(w->h, SW_MINIMIZE);
@@ -934,7 +1044,7 @@ void user_syscommand(wwnd *w, UINT cmd, int x, int y)
         /* the bottom-most other application comes to the front */
         wwnd *pick = NULL, *active = user_root_owner(U.active);
         for (wwnd *t = U.desktop->child; t; t = t->next)
-            if (t != active && user_is_visible(t) && !t->owner)
+            if (t != active && user_task_window(t))
                 pick = t;
         if (pick)
             user_switch_to(pick);

@@ -1,0 +1,51 @@
+# The taskbar's button of a program that does not look at its messages for a
+# while: its window minimized and restored by it, moved meanwhile; its system
+# menu, by the button and by the caption.
+#     ./winhost scripts/p98load.txt PROG98
+wait 300
+click 20 390
+key R
+wait 100
+type OWLOAD
+key RETURN
+wait 800
+live 1000
+click 200 200
+wait 300
+click 411 73
+wait 300
+snap p98l_min.ppm
+click 150 390
+wait 500
+snap p98l_restored.ppm
+down 200 73
+wait 50
+move 220 83
+wait 100
+move 240 120
+wait 100
+up 240 120
+wait 300
+snap p98l_moved.ppm
+click 150 390
+wait 300
+snap p98l_min2.ppm
+click 150 390
+wait 300
+rdown 150 390
+rup 150 390
+wait 400
+snap p98l_sysmenu.ppm
+key ESC
+wait 200
+rdown 240 120
+rup 240 120
+wait 400
+snap p98l_caption.ppm
+key X
+wait 400
+snap p98l_max.ppm
+live 0
+wait 6000
+snap p98l_done.ppm
+exit

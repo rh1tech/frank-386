@@ -23,7 +23,8 @@ directories, the firmware goes to `bin/`.
   Keep a copy of them if Microsoft's Windows is to start from there again.
 - `SYSTEM.INI` and `WIN.INI` are samples: over an installed Windows keep its
   own and take the lines needed, or its settings are lost.
-- `PROGMAN.INI` too: WINN's Program Manager keeps the groups in it as text,
+- `PROGMAN.INI` too: WINN's Program Manager (and `PROG98.EXE`, the shell in
+  the style of Windows 95: `[boot] shell=prog98.exe`) keeps the groups in it as text,
   `[Group1]` and so on, not in `.GRP` files. Add these sections to the
   installed one; without any, it makes one group of the programs it finds
   in the Windows directory.

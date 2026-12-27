@@ -103,6 +103,12 @@ void user_caret_hide_for_paint(wwnd *w)
     C.paint_hide++;
 }
 
+/* the caret's window, if that is w or in it */
+wwnd *user_caret_within(const wwnd *w)
+{
+    return C.owner && (C.owner == w->h || IsChild(w->h, C.owner)) ? user_wnd(C.owner) : NULL;
+}
+
 void user_caret_restore(wwnd *w)
 {
     if (!C.owner || w->h != C.owner || !C.paint_hide)

@@ -20,6 +20,9 @@
  *
  * The colours offered are the 16 of the VGA, which every display driver
  * shows as they are.
+ *
+ * With an applet's name on the command line (CONTROL Date/Time) there is
+ * that one alone, without the Control Panel's window.
  */
 #include <string.h>
 #include "windows.h"
@@ -1796,7 +1799,6 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
-    (void)cmd;
     hinst = inst;
     if (!prev) {
         WNDCLASS wc = { 0 };
@@ -1826,6 +1828,13 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         wc.lpszClassName = "CPTest";
         RegisterClass(&wc);
     }
+    while (cmd && *cmd == ' ')
+        cmd++;
+    for (int i = 0; cmd && *cmd && i < APP_COUNT; i++)
+        if (!lstrcmpi(cmd, app_names[i])) {
+            run_applet(i);
+            return 0;
+        }
     HMENU settings = CreatePopupMenu();
     AppendMenu(settings, MF_STRING, IDM_COLOR + APP_COLOR, "&Color...");
     AppendMenu(settings, MF_STRING, IDM_COLOR + APP_DESKTOP, "&Desktop...");

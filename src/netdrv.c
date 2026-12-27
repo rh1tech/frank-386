@@ -16,9 +16,10 @@
  * the handler calls the program's receiver, as the interrupt of a real card
  * would.
  *
- * WGET and WEB (web.c) are the exception: TLS is too much for this side, but
- * the modem has it in its command mode. So the modem leaves PPP for them, and
- * the programs have no network in that time.
+ * HTTP is the exception, for WGET, WEB (web.c) and the programs that call the
+ * API (net_api.c): TLS is too much for this side, but the modem has it in its
+ * command mode. So the modem leaves PPP for them, and the DOS programs have no
+ * network in that time.
  *
  * All buffers are in PSRAM, nothing here takes SRAM.
  */
@@ -49,7 +50,6 @@ extern uint16_t fdos_dos_cu_psp(void);
 #define PROBE_PORT      0xC386u         /* our own questions: DNS, time and ping */
 #define ADDRESSES       4u              /* of one name */
 #define HOST_SIZE       120u            /* a name with its 0 */
-#define URL_SIZE        2048u
 #define TIME_COOKIE     0x6D333836u
 
 /* Entry of INT 60h for the guest: a jump to the native stub, the signature that
@@ -89,19 +89,17 @@ struct handle {
 
 /* WGET, see there */
 struct download {
-    const struct netdrv_sink *sink;     /* of WEB, or NULL: the answer is for the file */
-    char host[HOST_SIZE];
-    char url[URL_SIZE];                 /* from the path on */
-    char line[URL_SIZE + 400u];         /* the request, then a line of the answer */
+    const dos_net_sink *sink;           /* or NULL: the answer is for WGET's file */
+    struct netdrv_address to;
+    char line[DOS_NET_URL_SIZE + 200u]; /* the request, then a line of the answer */
     char type[64];
     bool gzip;
     bool stale;                         /* the modem may be busy with the last request */
     uint8_t packet[256];                /* from the modem */
-    uint32_t port;
-    bool secure;
     uint8_t expected, number;           /* packets */
     uint32_t length, connection;
     bool closed;                        /* by the server */
+    bool stopped;                       /* by the sink */
     uint8_t state;
     uint16_t status;
     bool moved, chunked, limited;
@@ -148,6 +146,9 @@ static struct netdrv {
     uint32_t ping_size;
 
     struct handle handles[NET_HANDLES];
+    bool session;                       /* the modem is for HTTP ... */
+    uint16_t owner;                     /* ... of this process */
+    bool abandoned;                     /* it has ended without giving it back */
     uint16_t receive_mode;
     uint32_t packets_in, packets_out, bytes_in, bytes_out;
     uint32_t damaged, dropped;
@@ -908,6 +909,10 @@ void netdrv_process_end(uint16_t psp)
     for (unsigned i = 0; i < NET_HANDLES; ++i)
         if (net->handles[i].psp == psp)
             net->handles[i].used = false;
+    if (net->session && net->owner == psp) {
+        net->session = false;
+        net->abandoned = true;
+    }
 }
 
 /* ---- The WIFI command ---------------------------------------------------- */
@@ -1483,6 +1488,26 @@ static bool parse_option(const char *p, struct options *o)
     return option == 'D' && parse_address(p, o->dns) && o->dns[0];
 }
 
+/* Or a program that has been interrupted for this one has it */
+static bool busy(const struct netdrv_shell *shell)
+{
+    if (!netdrv_active || !net->session)
+        return false;
+    print("Another program has the network. Close it first.\n");
+    return true;
+}
+
+static bool not_connected(const struct netdrv_shell *shell)
+{
+    netdrv_recover(shell);
+    if (busy(shell))
+        return true;
+    if (connected())
+        return false;
+    print("Not connected. WIFI /? shows how to connect.\n");
+    return true;
+}
+
 int netdrv_command(CPU *cpu, const struct netdrv_shell *shell, char *args)
 {
     struct options o = { .baud = 230400 };
@@ -1520,6 +1545,9 @@ int netdrv_command(CPU *cpu, const struct netdrv_shell *shell, char *args)
         print("Set the USB modem to COM1 in the settings, Win+F11. It needs PSRAM.\n");
         return 1;
     }
+    netdrv_recover(shell);
+    if (!off && busy(shell))
+        return 1;
     if (off) {
         disconnect(shell);
         print("Disconnected. COM1 has the modem again.\n");
@@ -1570,14 +1598,6 @@ int netdrv_command(CPU *cpu, const struct netdrv_shell *shell, char *args)
         print("Stopped.\n");
     stop();                             /* it resets the modem */
     return result == DONE ? 0 : 1;
-}
-
-static bool not_connected(const struct netdrv_shell *shell)
-{
-    if (connected())
-        return false;
-    print("Not connected. WIFI /? shows how to connect.\n");
-    return true;
 }
 
 /* A name or an address: for DNS, and for the modem's command line */
@@ -1750,14 +1770,14 @@ static uint8_t crc8(const uint8_t *p, uint32_t len)
 }
 
 /* /a/./b/../c is /a/c */
-static void remove_dots(char *url)
+static void remove_dots(char *path)
 {
-    char *to = url;
-    const char *from = url;
+    char *to = path;
+    const char *from = path;
     while (*from == '/') {
         const uint32_t len = 1u + (uint32_t)strcspn(from + 1, "/?");
         const bool up = len == 3 && from[1] == '.' && from[2] == '.';
-        while (up && to > url && *--to != '/') {}
+        while (up && to > path && *--to != '/') {}
         if (!up && !(len == 2 && from[1] == '.')) {
             memmove(to, from, len);
             to += len;
@@ -1769,97 +1789,99 @@ static void remove_dots(char *url)
     memmove(to, from, strlen(from) + 1u);
 }
 
-/* The path of a URL to `at` in download.url. What a request cannot contain, like
- * a space or a letter that is not ASCII, becomes %XX. */
-static bool set_path(uint32_t at, const char *path)
+/* What follows the first `at` characters of the path. What a request cannot
+ * contain, like a space or a letter that is not ASCII, becomes %XX. */
+static bool set_path(struct netdrv_address *a, uint32_t at, const char *path)
 {
-    char *url = net->download.url;
-    if (!at && *path != '/')
-        url[at++] = '/';
+    at += a->path;
+    if (at == a->path && *path != '/')
+        a->url[at++] = '/';
     for (; *path && *path != '#'; ++path) {
         const uint8_t c = (uint8_t)*path;
-        if (at + 4u > URL_SIZE)
+        if (at + 4u > sizeof(a->url))
             return false;
         if (c > ' ' && c < 0x7F)
-            url[at++] = (char)c;
+            a->url[at++] = (char)c;
         else
-            at += (uint32_t)snprintf(url + at, 4, "%%%02X", c);
+            at += (uint32_t)snprintf(a->url + at, 4, "%%%02X", c);
     }
-    url[at] = 0;
-    remove_dots(url);
+    a->url[at] = 0;
+    remove_dots(a->url + a->path);
     return true;
 }
 
 /* host, host:port, and the path */
-static bool set_host(const char *text, bool secure)
+static bool set_host(struct netdrv_address *a, const char *text, bool secure)
 {
-    struct download *d = &net->download;
     const uint32_t len = (uint32_t)strcspn(text, ":/?#");
-    if (len >= HOST_SIZE)
+    char port[8] = "";
+    if (len >= sizeof(a->host))
         return false;
-    memcpy(d->host, text, len);
-    d->host[len] = 0;
+    memcpy(a->host, text, len);
+    a->host[len] = 0;
     text += len;
-    d->secure = secure;
-    d->port = secure ? 443 : 80;
+    a->secure = secure;
+    a->port = secure ? 443 : 80;
     if (*text == ':') {
         ++text;
-        if (!parse_number(&text, 65535, &d->port) || !d->port)
+        if (!parse_number(&text, 65535, &a->port) || !a->port)
             return false;
     }
-    return valid_host(d->host) && (!*text || strchr("/?#", *text)) && set_path(0, text);
+    if (!valid_host(a->host) || (*text && !strchr("/?#", *text)))
+        return false;
+    if (a->port != (secure ? 443u : 80u))
+        snprintf(port, sizeof(port), ":%u", (unsigned)a->port);
+    a->path = (uint32_t)snprintf(a->url, sizeof(a->url), "http%s://%s%s", secure ? "s" : "",
+                                 a->host, port);
+    return set_path(a, 0, text);
 }
 
-static bool set_url(const char *url)
+static bool set_url(struct netdrv_address *a, const char *url)
 {
     if (!strncasecmp(url, "http://", 7))
-        return set_host(url + 7, false);
-    return set_host(strncasecmp(url, "https://", 8) ? url : url + 8, true);
+        return set_host(a, url + 7, false);
+    return set_host(a, strncasecmp(url, "https://", 8) ? url : url + 8, true);
 }
 
-/* Where the server sends us: another URL, or one relative to the last */
-static bool set_location(const char *to)
+/* Another address, or one relative to the last: a link, or where the server
+ * sends us */
+static bool follow(struct netdrv_address *a, const char *to)
 {
-    const struct download *d = &net->download;
     if (!strncasecmp(to, "http://", 7) || !strncasecmp(to, "https://", 8))
-        return set_url(to);
+        return set_url(a, to);
     if (to[0] == '/' && to[1] == '/')
-        return set_host(to + 2, d->secure);
+        return set_host(a, to + 2, a->secure);
     if (to[strcspn(to, ":/?#")] == ':')
         return false;                   /* neither http nor https */
     if (!*to || *to == '#')
         return true;
+    const char *const path = a->url + a->path;
     uint32_t keep = 0;
     if (*to != '/') {
-        keep = (uint32_t)strcspn(d->url, "?");
+        keep = (uint32_t)strcspn(path, "?");
         if (*to != '?')
-            while (d->url[keep - 1u] != '/')
+            while (path[keep - 1u] != '/')
                 --keep;
     }
-    return set_path(keep, to);
+    return set_path(a, keep, to);
 }
 
-bool netdrv_url_set(const char *url) { return set_url(url); }
-bool netdrv_url_follow(const char *link) { return set_location(link); }
-
-const char *netdrv_url_host(void) { return net->download.host; }
-
-void netdrv_url(char *to)
+bool netdrv_url_join(struct netdrv_address *to, const char *base, const char *link)
 {
-    const struct download *d = &net->download;
-    char port[8] = "";
-    if (d->port != (d->secure ? 443u : 80u))
-        snprintf(port, sizeof(port), ":%u", (unsigned)d->port);
-    snprintf(to, NETDRV_URL_SIZE, "http%s://%s%s%s", d->secure ? "s" : "", d->host, port, d->url);
+    if (!base || !*base)
+        return set_url(to, link);
+    return (base == to->url || set_url(to, base)) && follow(to, link);
 }
 
 /* The name for the file, 8.3, from the end of the path */
-void netdrv_file_name(char *name)
+void netdrv_file_name(char *name, const char *url)
 {
-    const char *path = net->download.url;
-    const uint32_t end = (uint32_t)strcspn(path, "?");
+    const char *path = strstr(url, "://");
+    path = path ? path + 3 : url;
+    path += strcspn(path, "/?#");
+    const uint32_t end = (uint32_t)strcspn(path, "?#");
     uint32_t start = end, dot = end;
-    while (path[start - 1u] != '/')
+    while (start && path[start - 1u] != '/')
         --start;
     if (start == end) {
         strcpy(name, "INDEX.HTM");
@@ -1997,7 +2019,8 @@ static bool put_data(const struct netdrv_shell *shell, const uint8_t *data, uint
     struct download *d = &net->download;
     if (d->sink) {
         d->received += len;
-        return d->sink->data(shell->context, data, len);
+        d->stopped = !d->sink->data(shell->context, data, len);
+        return !d->stopped;
     }
     if (shell->write(shell->context, d->file, data, len) != (int)len) {
         end_progress(shell);
@@ -2035,9 +2058,14 @@ static bool begin_file(const struct netdrv_shell *shell)
     if (d->chunked)
         d->limited = false;
     if (d->sink) {
-        const struct netdrv_answer answer = { d->status, d->type, d->gzip, d->limited, d->left };
-        if (!d->sink->begin(shell->context, &answer))
+        const dos_net_answer answer = {
+            .status = d->status, .type = d->type, .url = d->to.url, .length = d->left,
+            .limited = d->limited, .gzip = d->gzip
+        };
+        if (!d->sink->begin(shell->context, &answer)) {
+            d->stopped = true;
             return false;
+        }
         if (d->status == 204 || d->status == 304) {
             d->limited = true;
             d->left = 0;
@@ -2086,8 +2114,12 @@ static bool take_line(const struct netdrv_shell *shell)
     case HEAD_FIELDS:
         if (!*line)
             return begin_file(shell);
+        if (d->sink && d->sink->field && !d->sink->field(shell->context, d->to.url, line)) {
+            d->stopped = true;
+            return false;
+        }
         if (d->status / 100u == 3 && (value = field(line, "Location")) != NULL) {
-            if (!set_location(value)) {
+            if (!follow(&d->to, value)) {
                 print("The server sends us to an address that is not http or https.\n");
                 return false;
             }
@@ -2305,15 +2337,51 @@ static int send_request(const struct netdrv_shell *shell, const char *p)
     return DONE;
 }
 
+/* The head of the request, in pieces: what the program adds may be long */
+static int send_head(const struct netdrv_shell *shell, const dos_net_request *request,
+                     const char *body)
+{
+    struct download *d = &net->download;
+    const struct netdrv_address *a = &d->to;
+    const char *const host = strstr(a->url, "://") + 3;
+    const bool sink = d->sink != NULL;
+    const char *fields = request && request->fields ? request->fields(shell->context, a->url) :
+                         NULL;
+    uint32_t n = (uint32_t)snprintf(d->line, sizeof(d->line), "%s %s HTTP/1.1\r\nHost: %.*s\r\n",
+                                    body ? "POST" : "GET", a->url + a->path,
+                                    (int)(a->url + a->path - host), host);
+    int result = send_request(shell, d->line);
+    n = (uint32_t)snprintf(d->line, sizeof(d->line), "User-Agent: %s\r\nAccept: %.200s\r\n%s",
+                           sink ? "Mozilla/5.0 (compatible; murm386)" : "murm386",
+                           request && request->accept ? request->accept : "*/*",
+                           sink ? "Accept-Encoding: gzip\r\n" : "");
+    if (body)
+        n += (uint32_t)snprintf(d->line + n, sizeof(d->line) - n,
+                                "Content-Type: application/x-www-form-urlencoded\r\n"
+                                "Content-Length: %u\r\n", (unsigned)strlen(body));
+    n += (uint32_t)snprintf(d->line + n, sizeof(d->line) - n, "Connection: close\r\n%s",
+                            fields ? "" : "\r\n");
+    if (!result)
+        result = send_request(shell, d->line);
+    if (!result && fields) {
+        result = send_request(shell, fields);
+        if (!result)
+            result = send_request(shell, "\r\n");
+    }
+    return result;
+}
+
 /* One request and its answer. body: the fields of a form for POST, or NULL. */
-static int fetch(const struct netdrv_shell *shell, const char *body)
+static int fetch(const struct netdrv_shell *shell, const dos_net_request *request,
+                 const char *body)
 {
     struct download *d = &net->download;
     d->expected = 1;
     d->closed = false;
     d->state = HEAD_STATUS;
     d->line_len = 0;
-    int result = AT(60000, "ATC%s\"%s:%u\"\r", d->secure ? "S" : "", d->host, (unsigned)d->port);
+    int result = AT(60000, "ATC%s\"%s:%u\"\r", d->to.secure ? "S" : "", d->to.host,
+                    (unsigned)d->to.port);
     if (result) {
         if (result != CANCELLED)
             print("No connection.\n");
@@ -2324,20 +2392,7 @@ static int fetch(const struct netdrv_shell *shell, const char *body)
     p += *p == ' ';
     parse_number(&p, 0xFFFFFF, &d->connection);
 
-    char port[8] = "";
-    if (d->port != (d->secure ? 443u : 80u))
-        snprintf(port, sizeof(port), ":%u", (unsigned)d->port);
-    uint32_t n = (uint32_t)snprintf(d->line, sizeof(d->line), "%s %s HTTP/1.1\r\nHost: %s%s\r\n"
-                                    "User-Agent: %s\r\nAccept: */*\r\n%s",
-                                    body ? "POST" : "GET", d->url, d->host, port,
-                                    d->sink ? "Mozilla/5.0 (compatible; murm386)" : "murm386",
-                                    d->sink ? "Accept-Encoding: gzip\r\n" : "");
-    if (body)
-        n += (uint32_t)snprintf(d->line + n, sizeof(d->line) - n,
-                                "Content-Type: application/x-www-form-urlencoded\r\n"
-                                "Content-Length: %u\r\n", (unsigned)strlen(body));
-    snprintf(d->line + n, sizeof(d->line) - n, "Connection: close\r\n\r\n");
-    result = send_request(shell, d->line);
+    result = send_head(shell, request, body);
     if (!result && body)
         result = send_request(shell, body);
     if (result)
@@ -2377,13 +2432,18 @@ static void enter_ppp(const struct netdrv_shell *shell)
     }
 }
 
-int netdrv_http_get(const struct netdrv_shell *shell, const struct netdrv_sink *sink,
-                    const char *body)
+int netdrv_http_get(const struct netdrv_shell *shell, const dos_net_request *request,
+                    const dos_net_sink *sink)
 {
     struct download *d = &net->download;
-    if (!netdrv_active || !usbserial_net_link()) {
+    const char *body = request->body;
+    if (!netdrv_active || !net->session || !usbserial_net_link()) {
         print("The modem is gone.\n");
-        return NETDRV_HTTP_FAILED;
+        return DOS_NET_FAILED;
+    }
+    if (!set_url(&d->to, request->url)) {
+        print("This is not an address like https://host/path.\n");
+        return DOS_NET_FAILED;
     }
     int result = FAILED;
     if (net->mode == MODE_AT && !d->stale)
@@ -2391,11 +2451,12 @@ int netdrv_http_get(const struct netdrv_shell *shell, const struct netdrv_sink *
     if (result == FAILED || result == TIMEOUT)
         result = leave_ppp(shell);
     d->stale = true;
+    d->stopped = false;
     d->sink = sink;
     d->file = -1;
     d->received = 0;
     for (unsigned i = 0; result == DONE; ++i) {
-        result = fetch(shell, body);
+        result = fetch(shell, request, body);
         if (result || !d->moved)
             break;
         if (i == REDIRECTS) {
@@ -2405,33 +2466,66 @@ int netdrv_http_get(const struct netdrv_shell *shell, const struct netdrv_sink *
         }
         if (d->status < 307)
             body = NULL;                /* the answer is at the other address */
-        print_format("Connecting to %.119s... ESC stops.\n", d->host);
+        print_format("Connecting to %.119s... ESC stops.\n", d->to.host);
         AT(5000, "ATH\r");
     }
     d->sink = NULL;
     d->stale = result != DONE;
-    return result == DONE ? NETDRV_HTTP_DONE :
-           result == CANCELLED ? NETDRV_HTTP_CANCELLED : NETDRV_HTTP_FAILED;
+    return result == DONE ? DOS_NET_DONE :
+           result == CANCELLED || d->stopped ? DOS_NET_CANCELLED : DOS_NET_FAILED;
 }
 
 void netdrv_http_progress(uint32_t *received, uint32_t *speed)
 {
-    *received = net->download.received;
-    *speed = download_speed();
+    *received = net ? net->download.received : 0;
+    *speed = net && net->download.started ? download_speed() : 0;
 }
 
-bool netdrv_http_begin(const struct netdrv_shell *shell)
+int netdrv_http_begin(const struct netdrv_shell *shell)
 {
     if (not_connected(shell))
-        return false;
+        return netdrv_active && net->session ? DOS_NET_BUSY : DOS_NET_OFFLINE;
     memset(&net->download, 0, sizeof(net->download));
-    return true;
+    net->session = true;
+    net->owner = fdos_dos_cu_psp();
+    return DOS_NET_DONE;
 }
 
 void netdrv_http_end(const struct netdrv_shell *shell)
 {
-    if (netdrv_active && net->mode == MODE_AT)
+    if (!netdrv_active)
+        return;
+    net->session = false;
+    if (net->mode == MODE_AT)
         enter_ppp(shell);
+}
+
+bool netdrv_abandoned(void) { return netdrv_active && net->abandoned; }
+
+void netdrv_recover(const struct netdrv_shell *shell)
+{
+    if (!netdrv_abandoned())
+        return;
+    net->abandoned = false;
+    net->download.stale = true;         /* it may have ended in the middle */
+    netdrv_http_end(shell);
+}
+
+void netdrv_state(dos_net_state *state)
+{
+    const uint32_t size = state->size;
+    memset(state, 0, size);
+    state->size = size;
+    state->modem = net != NULL;
+    if (!netdrv_active)
+        return;
+    state->busy = net->session;
+    state->connected = net->ipcp_ours || net->session || net->abandoned;
+    memcpy(state->ip, net->ip, 4);
+    memcpy(state->dns, net->dns, 4);
+    state->baud = net->baud;
+    snprintf(state->network, sizeof(state->network), "%s", net->ssid);
+    snprintf(state->version, sizeof(state->version), "%s", net->version);
 }
 
 int netdrv_download(const struct netdrv_shell *shell, char *args)
@@ -2477,7 +2571,7 @@ int netdrv_download(const struct netdrv_shell *shell, char *args)
         d->line[strcspn(d->line, " \t\r\n\x1A")] = 0;
         url = d->line;
     }
-    if (!set_url(url)) {
+    if (!set_url(&d->to, url)) {
         print("This is not an address like https://host/path.\n");
         return 1;
     }
@@ -2488,7 +2582,7 @@ int netdrv_download(const struct netdrv_shell *shell, char *args)
     }
     memcpy(d->name, name ? name : "", len + 1u);
     if (!len || strchr("\\/:", name[len - 1u]))
-        netdrv_file_name(d->name + len);
+        netdrv_file_name(d->name + len, d->to.url);
     const int file = overwrite ? -1 : shell->open(shell->context, d->name, false);
     if (file >= 0) {
         shell->close(shell->context, file);
@@ -2496,11 +2590,11 @@ int netdrv_download(const struct netdrv_shell *shell, char *args)
         return 1;
     }
 
-    print_format("Connecting to %.119s... ESC stops.\n", d->host);
+    print_format("Connecting to %.119s... ESC stops.\n", d->to.host);
     int result = leave_ppp(shell);
     d->stale = true;
     for (unsigned i = 0; result == DONE; ++i) {
-        result = fetch(shell, NULL);
+        result = fetch(shell, NULL, NULL);
         if (result || !d->moved)
             break;
         if (i == REDIRECTS) {
@@ -2508,7 +2602,7 @@ int netdrv_download(const struct netdrv_shell *shell, char *args)
             result = FAILED;
             break;
         }
-        print_format("The file is at %.119s...\n", d->host);
+        print_format("The file is at %.119s...\n", d->to.host);
         AT(5000, "ATH\r");
     }
     if (d->file >= 0) {

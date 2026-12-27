@@ -15,6 +15,7 @@
 #include "fontfile.h"
 
 void (*gdi_overlay_hook)(HWND source, const RECT *damage);
+void (*gdi_under_hook)(const wdc *dc, const RECT *b);
 
 #define DC_OR_RET(h, r) wdc *dc = gdi_dc(h); if (!dc) return r
 
@@ -431,6 +432,8 @@ static void dib_row_to(const gdi_dib *b, const uint8_t map[256], int sy, wsurf *
 {
     uint8_t *row = s->bits + (size_t)y * (size_t)s->pitch;
     const int w = b->w < s->width ? b->w : s->width;
+    if (!(y & 15))
+        (void)win_busy();               /* the pointer goes on */
     if (b->bpp == 8 && s->bpp != 1) {
         const uint8_t *p = b->bits + (size_t)(b->top_down ? sy : b->h - 1 - sy) * (size_t)b->pitch;
         for (int x = 0; x < w; x++)
@@ -2090,8 +2093,11 @@ void gdi_begin_draw(wdc *dc, const RECT *b)
 {
     if (dc->bounds_flags & DCB_ENABLE)          /* SetBoundsRect's accumulation */
         UnionRect(&dc->bounds, &dc->bounds, b);
-    if (dc->is_screen)
+    if (dc->is_screen) {
+        if (gdi_under_hook)
+            gdi_under_hook(dc, b);
         cursor_exclude(b);
+    }
 }
 
 void gdi_end_draw(wdc *dc, const RECT *b)
@@ -2866,7 +2872,7 @@ static int meta_rect(wdc *dc, const RECT *rc, HBRUSH br, int frame)
 int WINAPI FillRect(HDC h, const RECT *rc, HBRUSH br)
 {
     DC_OR_RET(h, 0);
-    if (br && (uintptr_t)br <= COLOR_MAX && gdi_sys_color_brush &&
+    if (br && (uintptr_t)br <= COLOR_INFOBK + 1 && gdi_sys_color_brush &&
         !win_handle_get(br, WOBJ_BRUSH))
         br = gdi_sys_color_brush((int)(uintptr_t)br - 1);
     if (dc->meta)

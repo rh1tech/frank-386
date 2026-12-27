@@ -85,7 +85,19 @@ static void in_poll(void)
     }
 }
 
-static uint32_t in_ticks(void) { return now_ms; }
+/* The script's time stands while a program is busy, but after "live US":
+ * each look at the clock is so many microseconds later, and the script goes
+ * on meanwhile (track). */
+static unsigned live_us, us_rem;
+void host_live(unsigned us) { live_us = us; }
+
+static uint32_t in_ticks(void)
+{
+    us_rem += live_us;
+    now_ms += us_rem / 1000u;
+    us_rem %= 1000u;
+    return now_ms;
+}
 void host_script_idle(uint32_t now) __attribute__((weak));
 void host_script_idle(uint32_t now) { (void)now; }
 static void in_idle(void)
@@ -94,9 +106,18 @@ static void in_idle(void)
     host_script_idle(now_ms);
 }
 
-/* the script's time stands while the core is busy: its events wait for
- * the poll */
-static void in_track(void) {}
+/* the events wait for the poll; the pointer is where the last has it */
+static void in_track(void)
+{
+    if (!live_us)
+        return;
+    host_script_idle(now_ms);
+    for (int i = qt; i != qh;)
+        if (q[--i % QMAX].kind == 1) {
+            win_ddi_mouse_track(q[i % QMAX].a, q[i % QMAX].b);
+            break;
+        }
+}
 
 const win_input_driver host_script_input = {
     WINDDI_VERSION, "SCRIPT", in_enable, in_disable, in_poll, in_ticks, in_idle, in_track,

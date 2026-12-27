@@ -111,12 +111,43 @@ int WINAPI ReleaseDC(HWND hwnd, HDC hdc)
          * BeginPaint had to paint), as the window is when next used */
         gdi_set_dc_follow(hdc, 1, 0);
         win_sys.vis_gen++;
+        U.dc_released++;
         return 1;
     }
     return DeleteDC(hdc) ? 1 : 0;
 }
 
 /* ---------------------------------------------------------------- paint */
+
+/* What is to be painted of a window that USER sized or moved while its
+ * program is busy: the frame, or the icon, now, and the background where
+ * the client area is. Nothing is off the list, the program paints it all
+ * when it takes its messages. */
+void user_paint_for_busy(wwnd *w)
+{
+    if (!user_is_visible(w))
+        return;
+    if (w->ncpaint)
+        user_nc_paint(w);
+    if (w->style & WS_MINIMIZE)
+        return;
+    wrgn part;
+    wrgn_init(&part);
+    wrgn_copy(&part, &w->update);
+    wrgn_and_rect(&part, &w->client);
+    /* not the client DC: that may be the class's own, as the program set it */
+    HDC dc = part.n ? user_get_dc(w, 1, &part) : 0;
+    if (dc) {
+        HBRUSH b = user_class_brush(w);
+        RECT r = w->client;
+        OffsetRect(&r, -w->rc.left, -w->rc.top);
+        FillRect(dc, &r, b ? b : user_sys_brush(COLOR_WINDOW));
+        DeleteDC(dc);
+    }
+    wrgn_free(&part);
+    for (wwnd *c = w->child; c; c = c->next)
+        user_paint_for_busy(c);
+}
 
 HDC WINAPI BeginPaint(HWND hwnd, LPPAINTSTRUCT ps)
 {
@@ -400,6 +431,8 @@ static void scroll(wwnd *w, int dx, int dy, const RECT *rc, const RECT *clip, in
     wrgn_diff(&need, &need, &dst);
     if (invalidate)
         user_invalidate(w, &need, erase, 0);
+    else
+        user_menu_not_kept(w, &need);
     if (exposed) {
         wrgn_copy(exposed, &need);
         wrgn_offset(exposed, -w->client.left, -w->client.top);

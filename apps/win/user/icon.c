@@ -213,6 +213,138 @@ HICON WINAPI CreateIcon(HINSTANCE inst, int w, int h, BYTE planes, BYTE bpp,
 
 static HCURSOR current_cursor;     /* SetCursor's (below) */
 
+/* ---------------------------------------------------------------- icons at 16 x 16 */
+
+/* The ones drawn small of late (captions, menus, the taskbar in the
+ * Windows 95 look), made once: the icon's mask and colours reduced */
+#define SMALL_ICONS 24
+static struct {
+    HICON    icon;                  /* 0: free */
+    HBITMAP  mask, color;
+    uint32_t used;
+} small_icons[SMALL_ICONS];
+static uint32_t small_use;
+
+static void small_drop(int i)
+{
+    if (!small_icons[i].icon)
+        return;
+    DeleteObject(small_icons[i].mask);
+    DeleteObject(small_icons[i].color);
+    small_icons[i].icon = 0;
+}
+
+void user_small_icon_forget(HICON icon)
+{
+    for (int i = 0; i < SMALL_ICONS; i++)
+        if (small_icons[i].icon == icon)
+            small_drop(i);
+}
+
+static int brightness(COLORREF c)
+{
+    return GetRValue(c) * 3 + GetGValue(c) * 6 + GetBValue(c);
+}
+
+/* A pixel of 2 x 2 of the icon's: there if two of them are, of the colour
+ * most of them have, the darkest of as many (lines stay) */
+static void small_pixel(HDC mask, HDC color, HDC sm, HDC sc, int x, int y)
+{
+    COLORREF c[4], best = 0;
+    int n = 0, most = 0;
+    for (int k = 0; k < 4; k++) {
+        int sx = x * 2 + (k & 1), sy = y * 2 + (k >> 1);
+        if (GetPixel(mask, sx, sy) == RGB(0, 0, 0))
+            c[n++] = GetPixel(color, sx, sy);
+    }
+    for (int i = 0; i < n; i++) {
+        int same = 0;
+        for (int k = 0; k < n; k++)
+            same += c[k] == c[i];
+        if (same > most || (same == most && brightness(c[i]) < brightness(best))) {
+            most = same;
+            best = c[i];
+        }
+    }
+    SetPixel(sm, x, y, n < 2 ? RGB(255, 255, 255) : RGB(0, 0, 0));
+    SetPixel(sc, x, y, n < 2 ? RGB(0, 0, 0) : best);
+}
+
+static int small_make(HICON icon)
+{
+    ICONINFO info;
+    int at = 0;
+    for (int i = 0; i < SMALL_ICONS; i++) {
+        if (small_icons[i].icon == icon) {
+            small_icons[i].used = ++small_use;
+            return i;
+        }
+        if (!small_icons[i].icon)
+            at = i;
+        else if (small_icons[at].icon && small_icons[i].used < small_icons[at].used)
+            at = i;
+    }
+    if (!GetIconInfo(icon, &info))
+        return -1;
+    small_drop(at);
+    HDC sdc = GetDC(0), dc[4];
+    HBITMAP bm[4] = { info.hbmMask, info.hbmColor, CreateBitmap(16, 16, 1, 1, NULL),
+                      CreateCompatibleBitmap(sdc, 16, 16) };
+    HGDIOBJ old[4];
+    int ok = info.fIcon && bm[2] && bm[3];
+    for (int k = 0; ok && k < 4; k++) {
+        dc[k] = CreateCompatibleDC(sdc);
+        old[k] = SelectObject(dc[k], bm[k]);
+    }
+    for (int y = 0; ok && y < 16; y++)
+        for (int x = 0; x < 16; x++)
+            small_pixel(dc[0], dc[1], dc[2], dc[3], x, y);
+    for (int k = 0; ok && k < 4; k++) {
+        SelectObject(dc[k], old[k]);
+        DeleteDC(dc[k]);
+    }
+    ReleaseDC(0, sdc);
+    DeleteObject(bm[0]);
+    if (bm[1])
+        DeleteObject(bm[1]);
+    if (!ok) {
+        if (bm[2])
+            DeleteObject(bm[2]);
+        if (bm[3])
+            DeleteObject(bm[3]);
+        return -1;
+    }
+    small_icons[at].icon = icon;
+    small_icons[at].mask = bm[2];
+    small_icons[at].color = bm[3];
+    small_icons[at].used = ++small_use;
+    return at;
+}
+
+/* the mask cuts the shape out, the colours go in */
+static void draw_pair(HDC dc, int x, int y, int size, HBITMAP mask, HBITMAP color)
+{
+    HDC m = CreateCompatibleDC(dc);
+    COLORREF fg = SetTextColor(dc, RGB(0, 0, 0)), bk = SetBkColor(dc, RGB(255, 255, 255));
+    HGDIOBJ old = SelectObject(m, mask);
+    BitBlt(dc, x, y, size, size, m, 0, 0, SRCAND);
+    SelectObject(m, color);
+    BitBlt(dc, x, y, size, size, m, 0, 0, SRCINVERT);
+    SelectObject(m, old);
+    DeleteDC(m);
+    SetTextColor(dc, fg);
+    SetBkColor(dc, bk);
+}
+
+BOOL user_draw_small_icon(HDC dc, int x, int y, HICON icon)
+{
+    int i = icon ? small_make(icon) : -1;
+    if (i < 0)
+        return FALSE;
+    draw_pair(dc, x, y, 16, small_icons[i].mask, small_icons[i].color);
+    return TRUE;
+}
+
 BOOL WINAPI DestroyIcon(HICON icon)
 {
     uicon *u = icon_of(icon);
@@ -227,6 +359,7 @@ BOOL WINAPI DestroyIcon(HICON icon)
     }
     if (!u)
         return FALSE;               /* the built-in ones stay */
+    user_small_icon_forget(icon);
     DeleteObject(u->mask);
     DeleteObject(u->color);
     u->magic = 0;
@@ -401,17 +534,7 @@ BOOL WINAPI DrawIcon(HDC dc, int x, int y, HICON icon)
 {
     uicon *u = icon_of(icon);
     if (u) {
-        /* the mask cuts the shape out, the colours go in */
-        HDC m = CreateCompatibleDC(dc);
-        COLORREF fg = SetTextColor(dc, RGB(0, 0, 0)), bk = SetBkColor(dc, RGB(255, 255, 255));
-        HGDIOBJ old = SelectObject(m, u->mask);
-        BitBlt(dc, x, y, 32, 32, m, 0, 0, SRCAND);
-        SelectObject(m, u->color);
-        BitBlt(dc, x, y, 32, 32, m, 0, 0, SRCINVERT);
-        SelectObject(m, old);
-        DeleteDC(m);
-        SetTextColor(dc, fg);
-        SetBkColor(dc, bk);
+        draw_pair(dc, x, y, 32, u->mask, u->color);
         return TRUE;
     }
     int id = (int)(intptr_t)win_handle_get(icon, WOBJ_CURSOR);
@@ -704,6 +827,9 @@ BOOL WINAPI DrawIconEx(HDC dc, int x, int y, HICON icon, int cx, int cy, UINT st
     }
     if (!(flags & DI_NORMAL))
         flags |= DI_NORMAL;
+    if (U.look95 && w == 16 && h == 16 && (flags & DI_NORMAL) == DI_NORMAL &&
+        user_draw_small_icon(dc, x, y, icon))
+        return TRUE;
     if (!u)
         return (w == 32 && h == 32) ? DrawIcon(dc, x, y, icon) : FALSE;
     HDC m = CreateCompatibleDC(dc);

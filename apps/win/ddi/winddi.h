@@ -66,7 +66,9 @@ typedef struct win_input_driver {
     void     (*disable)(void);
     /* Collect pending device events and pass them to win_ddi_*_event(). */
     void     (*poll)(void);
-    /* Milliseconds since some fixed point. */
+    /* Milliseconds since some fixed point, as they pass also between the
+     * calls of poll, idle and track: the core times its busy work by them.
+     * Asked often: cheap. */
     uint32_t (*ticks_ms)(void);
     /* Nothing to do: give the platform a service point (may sleep). */
     void     (*idle)(void);

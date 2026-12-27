@@ -293,6 +293,15 @@ typedef struct {
     uint8_t fg, bk;
 } srcmap;
 
+/* A large blit takes a good part of the time a screen is shown for, some
+ * raster operations several times that: the pointer goes on meanwhile (it
+ * is not drawn over what the blit changes, cursor_exclude). */
+static inline void pointer_time(int row)
+{
+    if (!(row & 15))
+        (void)win_busy();
+}
+
 static inline uint8_t src_px(const srcmap *m, int x, int y)
 {
     uint8_t v = px_get(m->s, x, y);
@@ -364,8 +373,10 @@ void dib_blit(wsurf *d, const wclip *c, int dx, int dy, int w, int h,
     if (!same) {
         int i = 0;
         while (clip_next(d, c, &i, &rc, &r))
-            for (int y = r.top; y < r.bottom; y++)
+            for (int y = r.top; y < r.bottom; y++) {
+                pointer_time(y);
                 blit_span(d, y, r.left, r.right, &m, ox, oy, pat, rop3, 0);
+            }
         return;
     }
 
@@ -383,6 +394,7 @@ void dib_blit(wsurf *d, const wclip *c, int dx, int dy, int w, int h,
             }
     for (int yy = 0; yy < h; yy++) {
         int y = bottom_up ? dy + h - 1 - yy : dy + yy;
+        pointer_time(yy);
         for (int k = 0; k < n; k++) {
             if (y < parts[k].top || y >= parts[k].bottom)
                 continue;
@@ -422,6 +434,7 @@ void dib_stretch(wsurf *d, const wclip *c, int dx, int dy, int dw, int dh,
     int i = 0;
     while (clip_next(d, c, &i, &rc, &r)) {
         for (int y = r.top; y < r.bottom; y++) {
+            pointer_time(y);
             int ry = y - dy;
             int syy = sy + (int)(((long)(fy ? dh - 1 - ry : ry) * sh) / dh);
             if (syy < 0 || syy >= s->height)

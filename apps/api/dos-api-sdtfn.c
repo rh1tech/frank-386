@@ -1305,6 +1305,23 @@ static void dos_term_point(void)
         exit(0);
 }
 
+/* An application's own work between the pieces of a transfer (its pointer,
+ * its sound) in place of dos_term_point(). */
+static void (*native_io_service)(void);
+
+void dos_set_io_service(void (*service)(void))
+{
+    native_io_service = service;
+}
+
+static void native_io_point(void)
+{
+    if (native_io_service)
+        native_io_service();
+    else if (!native_term_locked)
+        dos_term_point();
+}
+
 int read(int handle, void *buffer, unsigned int count)
 {
     unsigned char *dst = (unsigned char *)buffer;
@@ -1325,8 +1342,7 @@ int read(int handle, void *buffer, unsigned int count)
                 ? native_io_buffer_size
                 : remain);
 
-        if (!native_term_locked)
-            dos_term_point();
+        native_io_point();
 
         regs.h.ah = 0x3f;
         regs.w.bx = (uint16_t)handle;
@@ -1385,8 +1401,7 @@ int write(int handle, const void *buffer, unsigned int count)
 
         native_guest_write(native_io_segment, 0, src + total, chunk);
 
-        if (!native_term_locked)
-            dos_term_point();
+        native_io_point();
 
         regs.h.ah = 0x40;
         regs.w.bx = (uint16_t)handle;
