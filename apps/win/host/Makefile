@@ -236,7 +236,7 @@ winweb.o: ../../winapps/winweb/winweb.c ../../winapps/winweb/winweb.h ../../api/
 winweb-%.o: ../../winapps/winweb/%.c $(wildcard ../../winapps/winweb/*.h) ../../api/dos_net.h
 	$(CC) $(CFLAGS) $(WINWEB_INC) -c -o $@ $<
 winweb-prelude.o: ../../winapps/winweb/prelude.S ../../winapps/winweb/prelude.js
-	$(CC) $(M32) -I../../winapps/winweb -c -o $@ $<
+	$(CC) $(M32) $(if $(XRIP),-D__arm__) -I../../winapps/winweb -c -o $@ $<
 # the engine without the sanitizers: it is not under test
 host_js.o: host_js.c ../../../src/js_api.c $(wildcard ../../../src/quickjs/*) ../../api/dos_js.h ../../api/dos_js_list.h
 	$(CC) $(M32) -O2 -g -w -c -o $@ $<
