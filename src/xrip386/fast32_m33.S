@@ -2111,13 +2111,22 @@ fast32p_sync:
 .Ltrace_trapped:
     push    {lr}
     push    {r0-r5, r7, r9, r10, r12, lr}
+    mrs     r4, apsr            /* (maybe only the host has the flags) */
+    vmrs    r5, fpscr
     ldr     r2, =jit32_trap
     ldrd    r0, r1, [r2]
     str     r0, [sp, #44]       /* (its site is right there) */
     vpush   {s8-s15}
+    add     r2, sp, #32
     bl      jit32_trapped
     vpop    {s8-s15}
-    b       .Ltrace_leaves
+    cmp     r0, #0
+    beq     .Ltrace_leaves
+    str     r0, [sp, #44]       /* C has done it: behind it */
+    vmsr    fpscr, r5
+    msr     apsr_nzcvq, r4
+    pop     {r0-r5, r7, r9, r10, r12, lr}
+    pop     {pc}
 .Ltrace_slow:                   /* (lr is on the stack already) */
     vpush   {s8-s15}
     vmrs    r4, fpscr
@@ -2137,6 +2146,7 @@ fast32p_sync:
     ldr     r2, [sp, #48 + K_FPU]
     vpush   {s8-s23}
     mov     r0, sp
+    mov     r3, r4
     bl      jit32_leave
     add     sp, sp, #64
     add     r8, r8, r0

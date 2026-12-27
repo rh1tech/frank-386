@@ -70,10 +70,13 @@ static unsigned index_at(uint32_t word)
     return lo;
 }
 
+/* The word before a return address: that may be the next trace's */
+static inline uint32_t behind(uint32_t ret) { return ((ret & ~1u) - 2u - (uint32_t)(uintptr_t)arena) >> 2; }
+
 static const site_t *site_at(uint32_t ret)
 {
     const uint32_t at = (ret & ~1u) - (uint32_t)(uintptr_t)arena;
-    const unsigned k = index_at(at >> 2);
+    const unsigned k = index_at(behind(ret));
     if (k < n_traces) {
         const trace_t *const t = TRACE_AT(k);
         const uint32_t off = at - 4u * start[k] - HEAD;

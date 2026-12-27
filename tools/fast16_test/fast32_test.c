@@ -610,6 +610,48 @@ static void table_reads(unsigned g)
     }
     if (!below(5)) { begin(); put(0x81); put((uint8_t)(0xC0 | g)); put32(0x1000u << below(5)); }
 }
+/* A step of two halves by a carry, as inner loops go through textures: ADD,
+ * loads, SBB r, r or ADC, a table by that borrow */
+static void carry_steps(unsigned p, unsigned v, unsigned w, unsigned c)
+{
+    const uint32_t table = below(4) ? 0x100000u + below(0x2C000u) : 0x1000u + below(LOW - 0x2000u);
+    begin(); put(ANY(0x01, 0x01, 0x29, 0x39, 0x03, 0x85)); put((uint8_t)(0xC0 | w << 3 | v));
+    for (unsigned n = below(3); n--;) { begin(); put(0x8A); near_address((int)(c < 4u ? c | below(2) << 2 : 0), p); }
+    if (below(4)) { begin(); put(ANY(0x19, 0x1B)); put((uint8_t)(0xC0 | c << 3 | c)); }
+    if (!below(4)) { begin(); put(0x8B); put((uint8_t)(0x05 | w << 3)); put32(table); }
+    if (!below(4)) { begin(); put(ANY(0x01, 0x29)); put((uint8_t)(0xC0 | v << 3 | w)); }
+    if (below(3)) {                                     /* ADC, SBB or ADD v, [table + c * 4], or MOV */
+        begin(); put(ANY(0x13, 0x13, 0x1B, 0x03, 0x8B)); put((uint8_t)(0x04 | v << 3)); put((uint8_t)(below(4) << 6 | c << 3 | 5)); put32(table + below(12));
+    }
+    if (!below(3)) { begin(); put(ANY(0x13, 0x1B)); put((uint8_t)(0x05 | w << 3)); put32(table + 4u * below(4)); }
+    if (!below(3)) { begin(); put(ANY(0x11, 0x19)); put((uint8_t)(0xC0 | v << 3 | w)); }
+    if (!below(4)) { begin(); put(ANY(0x40, 0x48) | c); }
+}
+static void a_frame(void)               /* PUSH EBP; MOV EBP, ESP; ... LEAVE */
+{
+    begin(); put(0x55);
+    begin(); put(0x89); put(0xE5);
+    while (!below(3)) { begin(); put((uint8_t)(0x50 | below(8))); }
+    begin(); put(0xC9);
+}
+/* Loads between an instruction that sets flags and one that reads them, by a
+ * pointer that goes from page to page */
+static void flags_across(const uint8_t *pointer, const uint8_t *value)
+{
+    const unsigned p = pointer[below(4)], v = value[below(3)], w = value[below(3)];
+    if (below(4)) { begin(); put(0x81); put((uint8_t)(0xC0 | p)); put32(0x40u << below(8)); }
+    begin(); put((uint8_t)(below(8) << 3 | (below(2) ? 1 : 3))); put((uint8_t)(0xC0 | v << 3 | w));
+    for (unsigned n = 1 + below(2); n--;) {
+        begin();
+        if (below(2)) put(0x8B); else { put(0x0F); put(ANY(0xB6, 0xB7, 0xBE, 0xBF)); }
+        near_address(value[below(3)], n ? pointer[below(4)] : p);
+    }
+    switch (below(3)) {
+        case 0: begin(); put(0x0F); put((uint8_t)(0x90 | below(16))); put((uint8_t)(0xC0 | below(4))); break;
+        case 1: begin(); put(ANY(0x11, 0x19)); put((uint8_t)(0xC0 | v << 3 | w)); break;
+        default: begin(); put((uint8_t)(0x70 | below(16))); put(1); begin(); put((uint8_t)(0x40 | v)); break;
+    }
+}
 static void a_loop(void)
 {
     uint8_t seven[7] = { 0, 1, 2, 3, 5, 6, 7 };           /* four pointers, three values */
@@ -628,6 +670,9 @@ static void a_loop(void)
         const bool half = !below(4);
         if (!below(3)) { loop_load(pointer, value); continue; }
         if (!below(8)) { loop_helper(counter); continue; }
+        if (!below(8)) { const unsigned c = value[below(3)]; carry_steps(p, v, w, c); continue; }
+        if (!below(16)) { a_frame(); continue; }
+        if (!below(8)) { flags_across(pointer, value); continue; }
         if (tables ? below(4) : !below(12)) { table_reads(value[n % 3u] < 4 ? value[n % 3u] : below(4)); continue; }
         begin();
         switch (below(14)) {
