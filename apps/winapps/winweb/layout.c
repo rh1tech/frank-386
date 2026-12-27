@@ -213,6 +213,8 @@ static bool is_replaced(const node *n)
            (n->x && n->x->f && n->name != N_button && n->name != N_option);
 }
 
+static bool is_frame(const node *n) { return n->type == ELEMENT && n->x && n->x->frame; }
+
 /* What is in it, with ::before and ::after */
 static node *child_first(const node *n)
 {
@@ -445,6 +447,11 @@ static void own_size(page *p, node *n, int avail, int high, int *w, int *h)
             *w = has_w && fits ? *w : LARGER(1, (int)((int64_t)*w * most_h / *h));
             *h = most_h;
         }
+        return;
+    }
+    if (is_frame(n)) {
+        *w = 300;
+        *h = 150;
         return;
     }
     if (n->name == N_iframe || n->name == N_frame) {
@@ -1743,11 +1750,31 @@ static int overflow_of(const page *p, const node *n, const box *b)
     return n == p->html || n == p->body ? FLOW_VISIBLE : b->overflow;
 }
 
+/* <frameset>, and there are pages in its frames */
+static bool is_frames(const node *n)
+{
+    if (!is(n, N_frameset))
+        return false;
+    for (const node *m = n->first; m; m = m->next)
+        if ((is(m, N_frame) && is_frame(m)) || is_frames(m))
+            return true;
+    return false;
+}
+
+bool page_set(const page *p)
+{
+    const node *n = p->body->first;
+    while (n && !is_frames(n))
+        n = n->next;
+    return n != NULL;
+}
+
 /* What is in it does not mix with what is around it */
 static bool is_own(const page *p, const node *n, const box *b)
 {
     return overflow_of(p, n, b) || flex_like(b->display) || b->display == D_TABLE || b->display == D_INLINE_TABLE ||
-           b->display == D_ROOT || is_replaced(n) || n->name == N_button || n->name == N_fieldset;
+           b->display == D_ROOT || is_replaced(n) || n->name == N_button || n->name == N_fieldset ||
+           is_frames(n);
 }
 
 static void put_item_mark(flow *f, int top, int base);
@@ -3170,6 +3197,71 @@ static int shorten(page *p, node *n, uint32_t from, int y, int right, int h)
     return h;
 }
 
+/* rows="100,*,20%": how many there are, and how high each one is */
+enum { MOST_FRAMES = 16 };
+static int frames_share(const char *t, int whole, int to[MOST_FRAMES])
+{
+    int stars[MOST_FRAMES] = { 0 }, count = 0, used = 0, all = 0;
+    while (t && count < MOST_FRAMES) {
+        while (blank(*t))
+            t++;
+        const float v = number_read(t);
+        t += until(t, "%*,");
+        to[count] = *t == '%' ? (int)((float)whole * v / 100) : *t == '*' ? 0 : (int)v;
+        to[count] = LARGER(0, SMALLER(to[count], 4000));
+        stars[count] = *t == '*' ? LARGER(1, SMALLER((int)v, 100)) : 0;
+        used += to[count];
+        all += stars[count++];
+        t += until(t, ",");
+        if (!*t++)
+            break;
+    }
+    if (!count) {
+        to[0] = whole;
+        return 1;
+    }
+    const int rest = whole - used;
+    int given = 0;
+    for (int i = 0; i < count; i++) {
+        if (all && rest > 0)
+            to[i] += rest * stars[i] / all;
+        else if (used > 0)              /* they do not fit: all of them smaller, or larger */
+            to[i] = to[i] * whole / used;
+        given += to[i];
+    }
+    for (int i = count; i-- && given < whole; )
+        if (to[i] || !i) {
+            to[i] += whole - given;
+            break;
+        }
+    return count;
+}
+
+static int box_place(work *k, node *n, int x, int y, int w, int h, int high, int *base);
+
+static void frames_place(work *k, node *n, int x, int y, int w, int h)
+{
+    int rows[MOST_FRAMES], cols[MOST_FRAMES], i = 0;
+    const int down = frames_share(attribute_get(n, N_rows), h, rows),
+              across = frames_share(attribute_get(n, N_cols), w, cols);
+    int at_x = x;
+    for (node *m = n->first; m; m = m->next) {
+        if (!is(m, N_frame) && !is(m, N_frameset))
+            continue;
+        if (i >= down * across) {
+            m->px = m->py = m->pw = m->ph = 0;
+            continue;
+        }
+        const int col = i % across, row = i / across;
+        box_place(k, m, at_x, y, cols[col], rows[row], rows[row], NULL);
+        at_x += cols[col];
+        if (++i % across == 0) {
+            at_x = x;
+            y += rows[row];
+        }
+    }
+}
+
 static int box_place(work *k, node *n, int x, int y, int w, int h, int high, int *base)
 {
     page *p = k->p;
@@ -3204,6 +3296,9 @@ static int box_place(work *k, node *n, int x, int y, int w, int h, int high, int
     } else if (field) {
         int fw;
         own_size(p, n, cw, high, &fw, &c);
+    } else if (is_frames(n)) {
+        c = want >= 0 ? want - t - d : p->view_h;
+        frames_place(k, n, cx, cy, cw, c);
     } else if (table) {
         c = table_place(k, n, cx, cy, cw, want >= 0 ? want - t - d : least, &own);
     } else if (b->display == D_FLEX || b->display == D_INLINE_FLEX) {
@@ -3233,8 +3328,11 @@ static int box_place(work *k, node *n, int x, int y, int w, int h, int high, int
     if (field && total > 0) {
         const int bl = b->border[LEFT], bt = b->border[TOP], fh = total - bt - b->border[BOTTOM];
         const face *f = face_for(p, n);
-        place_add(p, n->x && n->x->f ? P_FIELD : P_LABEL, n, x + bl, y + bt, w - bl - b->border[RIGHT], fh);
-        own = bt - t + (fh - f->height) / 2 + f->ascent;
+        if (is_frame(n))
+            place_add(p, P_FRAME, n, cx, cy, cw, LARGER(0, total - t - d));
+        else
+            place_add(p, n->x && n->x->f ? P_FIELD : P_LABEL, n, x + bl, y + bt, w - bl - b->border[RIGHT], fh);
+        own = is_frame(n) ? -1 : bt - t + (fh - f->height) / 2 + f->ascent;
         if (n->x && n->x->f && (n->x->f->type == FIELD_CHECK || n->x->f->type == FIELD_RADIO))
             own = total - 2 - t;
     }
@@ -3341,6 +3439,90 @@ void page_layout(page *p, HDC dc, int width, int height)
     p->width = p->width > width ? SMALLER(p->width, 6 * width) : width;
     p->changed = false;
     measuring = 0;
+    for (frame *fr = p->frames; fr; fr = fr->next)
+        fr->box_w = fr->box_h = 0;
+    for (uint32_t i = 0; p->frames && i < p->count; i++)
+        if (p->places[i].kind == P_FRAME && is_frame(p->places[i].n)) {
+            p->places[i].n->x->frame->box_w = p->places[i].w;
+            p->places[i].n->x->frame->box_h = p->places[i].h;
+        }
+}
+
+/* ------------------------------------------------------- pages in the page */
+
+void frame_view(const frame *f, int *w, int *h)
+{
+    *w = LARGER(0, f->box_w - (f->right ? BAR : 0));
+    *h = LARGER(0, f->box_h - (f->below ? BAR : 0));
+}
+
+void page_origin(const page *p, int *x, int *y)
+{
+    *x = *y = 0;
+    for (const frame *f; (f = p->frame) != NULL; p = f->up) {
+        if (!f->n)
+            return;
+        const box *b = box_of(f->up, f->n);
+        *x += f->n->px + edge(b, LEFT, f->n->pw) - f->x;
+        *y += f->n->py + edge(b, TOP, f->n->pw) - f->y;
+    }
+}
+
+/* scrolling="no" and overflow: hidden: it has no bars; "yes": always */
+static int frame_bars(const frame *f)
+{
+    const page *p = f->p;
+    const char *t = attribute_get(f->n, N_scrolling);
+    if ((t && (same_text(t, "no") || same_text(t, "off"))) || box_of(p, p->html)->overflow == FLOW_HIDDEN ||
+        box_of(p, p->body)->overflow == FLOW_HIDDEN)
+        return -1;
+    return t && same_text(t, "yes");
+}
+
+bool frame_due(const frame *f)
+{
+    const page *p = f->p;
+    return p && f->n && f->box_w && f->box_h &&
+           (p->changed || f->laid_w != f->box_w || f->laid_h != f->box_h || p->fonts != generation ||
+            p->paper != style_of(f->up, f->n)->back);
+}
+
+void frame_layout(frame *f, HDC dc)
+{
+    page *const p = f->p;
+    int w, h;
+    if (!p || !f->n || !f->box_w || !f->box_h)
+        return;
+    const COLORREF back = style_of(f->up, f->n)->back;
+    if (p->paper != back) {
+        p->paper = back;
+        p->root->flags |= F_RESTYLE;
+    }
+    f->laid_w = f->box_w;
+    f->laid_h = f->box_h;
+    for (int turn = 0; turn < 3; turn++) {
+        frame_view(f, &w, &h);
+        page_layout(p, dc, w, h);
+        const int bars = frame_bars(f);
+        const bool right = bars >= 0 && (bars || p->height > h || (turn && f->right)),
+                   below = bars >= 0 && (p->width > w || (turn && f->below));
+        if ((right == f->right && below == f->below) || turn == 2)
+            break;
+        f->right = right;
+        f->below = below;
+    }
+    f->x = LARGER(0, SMALLER(f->x, p->width - w));
+    f->y = LARGER(0, SMALLER(f->y, p->height - h));
+}
+
+void frame_bar(const frame *f, bool right, int *length, int *thumb, int *size)
+{
+    int w, h;
+    frame_view(f, &w, &h);
+    const int seen = right ? h : w, whole = LARGER(1, right ? f->p->height : f->p->width), at = right ? f->y : f->x;
+    *length = seen;
+    *size = SMALLER(seen, LARGER(BAR, (int)((int64_t)seen * seen / whole)));
+    *thumb = whole > seen ? (int)((int64_t)(seen - *size) * at / (whole - seen)) : 0;
 }
 
 void node_rect(page *p, const node *n, RECT *r)
@@ -3410,7 +3592,7 @@ static void fill(HDC dc, int x, int y, int w, int h, COLORREF c)
     ExtTextOut(dc, x, y, ETO_OPAQUE, &r, NULL, 0, NULL);
 }
 
-static void frame(HDC dc, int x, int y, int w, int h, COLORREF light, COLORREF dark)
+static void frame3d(HDC dc, int x, int y, int w, int h, COLORREF light, COLORREF dark)
 {
     fill(dc, x, y, w, 1, light);
     fill(dc, x, y, 1, h, light);
@@ -3472,7 +3654,7 @@ static void draw_field(page *p, HDC dc, const place *at, int x, int y)
     switch (f->type) {
     case FIELD_CHECK:
         fill(dc, x, y, w, h, WHITE);
-        frame(dc, x, y, w, h, BLACK, BLACK);
+        frame3d(dc, x, y, w, h, BLACK, BLACK);
         for (int i = 0; f->on && i < 7; i++) {
             fill(dc, x + 3 + i, y + 3 + i, 1, 1, BLACK);
             fill(dc, x + 9 - i, y + 3 + i, 1, 1, BLACK);
@@ -3509,7 +3691,7 @@ static void draw_field(page *p, HDC dc, const place *at, int x, int y)
                 break;
             }
         fill(dc, x + w - 17, y, 17, h, LIGHT);
-        frame(dc, x + w - 17, y, 17, h, WHITE, DARK);
+        frame3d(dc, x + w - 17, y, 17, h, WHITE, DARK);
         for (int i = 0; i < 4; i++)
             fill(dc, x + w - 12 + i, y + h / 2 - 2 + i, 7 - 2 * i, 1, BLACK);
         break;
@@ -3962,7 +4144,7 @@ static void draw_image(page *p, HDC dc, const place *at, int x, int y)
     }
     if (at->w < 6 || at->h < 6 || at->n->name == N_svg)
         return;
-    frame(dc, x, y, at->w, at->h, LIGHT, LIGHT);
+    frame3d(dc, x, y, at->w, at->h, LIGHT, LIGHT);
     const face *c = face_with(s);
     if (label_text(image_text(at->n), text, sizeof(text)) && at->h >= c->height)
         put_label(dc, c, text, x + 4, y + (at->h > c->height + 8 ? 4 : (at->h - c->height) / 2),
@@ -4054,7 +4236,7 @@ static node *link_of(const node *n)
 {
     for (; n; n = n->parent)
         if ((is(n, N_a) || is(n, N_area)) ? attribute_get(n, N_href) != NULL :
-            (is(n, N_iframe) || is(n, N_frame)) && attribute_get(n, N_src))
+            (is(n, N_iframe) || is(n, N_frame)) && !is_frame(n) && attribute_get(n, N_src))
             return (node *)n;
     return NULL;
 }
@@ -4064,6 +4246,8 @@ static node *active_node(const place *at)
 {
     if (at->kind == P_FIELD || (at->kind == P_IMAGE && at->n->x && at->n->x->f))
         return at->n;
+    if (at->kind == P_FRAME)            /* the keyboard goes on in it, winweb.c */
+        return is_frame(at->n) && at->n->x->frame->p ? at->n : NULL;
     if (at->kind != P_TEXT && at->kind != P_IMAGE && at->kind != P_LABEL && at->kind != P_BACK)
         return NULL;
     for (const node *n = at->n; n; n = n->parent)
@@ -4095,14 +4279,10 @@ static void wish_add(wish *w, int room, COLORREF c, int size)
     w[k].weight = SMALLER(w[k].weight, 0x3FFFFFFFu);
 }
 
-int page_colours(const page *p, COLORREF *to, int most)
+enum { ROOM = 96 };             /* for wishes */
+
+static void wishes_of(const page *p, wish *w)
 {
-    enum { ROOM = 96 };
-    wish *w = (wish *)calloc(ROOM, sizeof(wish));
-    int n = 0;
-    if (!w)
-        return 0;
-    wish_add(w, ROOM, page_back(p), 1000000);
     for (uint32_t i = 0; i < p->count; i++) {
         const place *at = &p->places[i];
         if (is_hidden(p, at))
@@ -4116,8 +4296,21 @@ int page_colours(const page *p, COLORREF *to, int most)
                     wish_add(w, ROOM, b->border_colour[k], b->border[k] * (k == LEFT || k == RIGHT ? at->h : at->w));
         } else if (at->kind == P_TEXT && at->len) {
             wish_add(w, ROOM, ink(&p->styles[at->style]), at->w * at->h / 2);
+        } else if (at->kind == P_FRAME && is_frame(at->n) && at->n->x->frame->p) {
+            wish_add(w, ROOM, page_back(at->n->x->frame->p), at->w * at->h);
+            wishes_of(at->n->x->frame->p, w);
         }
     }
+}
+
+int page_colours(const page *p, COLORREF *to, int most)
+{
+    wish *w = (wish *)calloc(ROOM, sizeof(wish));
+    int n = 0;
+    if (!w)
+        return 0;
+    wish_add(w, ROOM, page_back(p), 1000000);
+    wishes_of(p, w);
     for (; n < most; n++) {
         wish *best = w;
         for (int k = 1; k < ROOM; k++)
@@ -4157,9 +4350,54 @@ static void draw_text(const page *p, HDC dc, const place *at, int x, int y)
     }
 }
 
+static void draw_bars(const frame *f, HDC dc, int x, int y)
+{
+    int w, h, length, thumb, size;
+    frame_view(f, &w, &h);
+    if (f->right) {
+        frame_bar(f, true, &length, &thumb, &size);
+        fill(dc, x + w, y, BAR, h, RGB(224, 224, 224));
+        fill(dc, x + w, y + thumb, BAR, size, LIGHT);
+        frame3d(dc, x + w, y + thumb, BAR, size, WHITE, DARK);
+    }
+    if (f->below) {
+        frame_bar(f, false, &length, &thumb, &size);
+        fill(dc, x, y + h, w, BAR, RGB(224, 224, 224));
+        fill(dc, x + thumb, y + h, size, BAR, LIGHT);
+        frame3d(dc, x + thumb, y + h, size, BAR, WHITE, DARK);
+    }
+    if (f->right && f->below)
+        fill(dc, x + w, y + h, BAR, BAR, LIGHT);
+}
+
+static void draw_frame(HDC dc, const place *at, int x, int y, const RECT *clip)
+{
+    const frame *f = at->n->x ? at->n->x->frame : NULL;
+    RECT view = { x, y, x, y }, seen;
+    int w, h;
+    if (!f || !f->p)
+        return;
+    frame_view(f, &w, &h);
+    view.right += w;
+    view.bottom += h;
+    draw_bars(f, dc, x, y);
+    if (!dc || !IntersectRect(&seen, &view, clip))      /* page_sums() goes into it by itself */
+        return;
+    const HDC was = measuring;
+    const int saved = SaveDC(dc);
+    IntersectClipRect(dc, seen.left, seen.top, seen.right, seen.bottom);
+    fill(dc, seen.left, seen.top, seen.right - seen.left, seen.bottom - seen.top, page_back(f->p));
+    page_draw(f->p, dc, &seen, f->x - x, f->y - y);
+    RestoreDC(dc, saved);
+    measuring = was;
+}
+
 static void draw_place(page *p, HDC dc, const place *at, int x, int y, const RECT *clip)
 {
     switch (at->kind) {
+    case P_FRAME:
+        draw_frame(dc, at, x, y, clip);
+        break;
     case P_TEXT:
         draw_text(p, dc, at, x, y);
         break;
@@ -4197,7 +4435,7 @@ static void draw_place(page *p, HDC dc, const place *at, int x, int y, const REC
     default:
         break;
     }
-    if (p->focus && active_node(at) == p->focus && (at->kind == P_BACK) == is(p->focus, N_button)) {
+    if (p->focus && at->kind != P_FRAME && active_node(at) == p->focus && (at->kind == P_BACK) == is(p->focus, N_button)) {
         const int in = at->kind == P_BACK ? -3 : 1;
         const RECT r = { x - in, y - in, x + at->w + in, y + at->h + in };
         if (dc) {
@@ -4249,13 +4487,21 @@ void page_draw(page *p, HDC dc, const RECT *clip, int from_x, int from_y)
     measuring = 0;
 }
 
-void page_sums(page *p, HDC dc, int w, int h, int from_x, int from_y, uint32_t *sums)
+/* What `sum` is now goes into the numbers of all parts that r has something of */
+static void sums_add(uint32_t *sums, int across, const RECT *r)
 {
-    const RECT view = { 0, 0, w, h }, in = { from_x, from_y, from_x + w, from_y + h };
-    const int across = (w + TILE_W - 1) / TILE_W, down = (h + TILE_H - 1) / TILE_H;
-    for (int i = 0; i < across * down; i++)
-        sums[i] = colours_solid(page_back(p)) + 1;
-    measuring = dc;
+    for (int ty = r->top / TILE_H; ty * TILE_H < r->bottom; ty++)
+        for (int tx = r->left / TILE_W; tx * TILE_W < r->right; tx++) {
+            uint32_t *const to = &sums[ty * across + tx];
+            *to = (*to ^ sum) * 16777619u;
+            *to = *to ? *to : 1;
+        }
+}
+
+/* view: what is seen of the page, in the window */
+static void sums_of(page *p, const RECT *view, int from_x, int from_y, uint32_t *sums, int across)
+{
+    const RECT in = { view->left + from_x, view->top + from_y, view->right + from_x, view->bottom + from_y };
     for (uint32_t i = 0; (i = next_seen(p, i, &in)) < p->count; i++) {
         const place *at = &p->places[i];
         const int x = at->x - from_x, y = at->y - from_y;
@@ -4267,17 +4513,35 @@ void page_sums(page *p, HDC dc, int w, int h, int from_x, int from_y, uint32_t *
             note_at(c.left, c.top, c.right, c.bottom);
             IntersectRect(&r, &r, &c);
         }
-        if (!IntersectRect(&r, &r, &view))
+        if (!IntersectRect(&r, &r, view))
             continue;
         note(at->kind);
-        draw_place(p, 0, at, x, y, &view);
-        for (int ty = r.top / TILE_H; ty * TILE_H < r.bottom; ty++)
-            for (int tx = r.left / TILE_W; tx * TILE_W < r.right; tx++) {
-                uint32_t *const to = &sums[ty * across + tx];
-                *to = (*to ^ sum) * 16777619u;
-                *to = *to ? *to : 1;
-            }
+        draw_place(p, 0, at, x, y, view);
+        sums_add(sums, across, &r);
+        const frame *f = at->kind == P_FRAME && at->n->x ? at->n->x->frame : NULL;
+        if (!f || !f->p)
+            continue;
+        int w, h;
+        frame_view(f, &w, &h);
+        RECT inner = { x, y, x + w, y + h };
+        if (!IntersectRect(&inner, &inner, &r))
+            continue;
+        sum = 2166136261u;
+        note_at(x, y, w, h);
+        note(colours_solid(page_back(f->p)));
+        sums_add(sums, across, &inner);
+        sums_of(f->p, &inner, f->x - x, f->y - y, sums, across);
     }
+}
+
+void page_sums(page *p, HDC dc, int w, int h, int from_x, int from_y, uint32_t *sums)
+{
+    const RECT view = { 0, 0, w, h };
+    const int across = (w + TILE_W - 1) / TILE_W, down = (h + TILE_H - 1) / TILE_H;
+    for (int i = 0; i < across * down; i++)
+        sums[i] = colours_solid(page_back(p)) + 1;
+    measuring = dc;
+    sums_of(p, &view, from_x, from_y, sums, across);
     measuring = 0;
 }
 
@@ -4286,6 +4550,7 @@ void page_sums(page *p, HDC dc, int w, int h, int from_x, int from_y, uint32_t *
 static void target_of(const page *p, const place *at, target *t)
 {
     memset(t, 0, sizeof(*t));
+    t->p = at->n->page;
     t->at = at->n->type == TEXT ? at->n->parent : at->n;
     if (t->at && t->at->type == ELEMENT && !t->at->name)       /* ::before */
         t->at = t->at->parent;
@@ -4309,6 +4574,7 @@ static void target_of(const page *p, const place *at, target *t)
 bool page_at(page *p, int x, int y, target *t)
 {
     memset(t, 0, sizeof(*t));
+    t->p = p;
     for (uint32_t i = p->count; i--; ) {
         const place *at = &p->places[i];
         const RECT *c = at->clip ? &p->clips[at->clip] : NULL;
@@ -4316,6 +4582,18 @@ bool page_at(page *p, int x, int y, target *t)
             style_of(p, at->n)->on & ON_NOTHING ||
             (c && (x < c->left || x >= c->right || y < c->top || y >= c->bottom)) || !at->n->parent)
             continue;
+        frame *const f = at->kind == P_FRAME && is_frame(at->n) ? at->n->x->frame : NULL;
+        if (f && f->p) {
+            int w, h;
+            frame_view(f, &w, &h);
+            if (x - at->x < w && y - at->y < h) {
+                page_at(f->p, x - at->x + f->x, y - at->y + f->y, t);
+                return true;
+            }
+            target_of(p, at, t);
+            t->bars = f;
+            return true;
+        }
         target_of(p, at, t);
         return t->at != NULL;
     }
@@ -4488,6 +4766,13 @@ char *page_text(page *p)
     for (uint32_t i = 0; i < p->count; i++) {
         const place *at = &p->places[i];
         char marker[16];
+        if (at->kind == P_FRAME && is_frame(at->n) && at->n->x->frame->p) {
+            char *in = page_text(at->n->x->frame->p);
+            if (in && *in && text_put(&to, to.used ? "\r\n" : "", to.used ? 2 : 0))
+                text_put(&to, in, (uint32_t)strlen(in));
+            free(in);
+            continue;
+        }
         if ((at->kind != P_TEXT && at->kind != P_MARKER) || is_hidden(p, at))
             continue;
         if (to.used && at->y >= bottom - 2)

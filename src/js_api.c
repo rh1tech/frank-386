@@ -6,9 +6,11 @@
  * upper block of the flash and has no memory of its own: 16 bytes besides what
  * the programs give it.
  *
- * It is as it comes but for one thing, marked `murm386` in quickjs.c: a
+ * It is as it comes but for two things, marked `murm386` in quickjs.c. A
  * function does not keep a copy of its text, as one in another would keep it
- * again. String(f) gives "[native code]".
+ * again: String(f) gives "[native code]". And compiled code is not tied to the
+ * context it has been compiled in: each function made of it has its context,
+ * so several pages (frames) can run one copy of a script.
  */
 #include <errno.h>
 #include <inttypes.h>

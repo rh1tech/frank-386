@@ -24,6 +24,7 @@
  *    by __native_ez_process_requirements; JS_SetMaxStackSize() makes an
  *    exception of what would be too much.
  *  - the clock is that of DOS, taken for UTC.
+ *  - compiled code is not tied to a context: JS_IsCodeShareable().
  * Core 0, thread context only. */
 #include <stdint.h>
 #include <stddef.h>
@@ -68,11 +69,15 @@ static inline const dos_js_api *dos_js(void)
 
 extern const void *const *dos_js_function;      /* for the stubs */
 
-/* Before the first call. False: there is no engine, or an older one. */
+/* What has been added to the list later: ask before the first use whether this
+ * firmware has it. dos_js_has(JS_IsCodeShareable) */
+#define dos_js_has(name) (dos_js() && dos_js()->count > (uint32_t)DOS_JS_##name)
+
+/* Before the first call. False: there is no engine. */
 static inline int dos_js_start(void)
 {
     const dos_js_api *js = dos_js();
-    if (!js || js->count < DOS_JS_FUNCTIONS)
+    if (!js || js->count < (uint32_t)DOS_JS_JS_IsCodeShareable)
         return 0;
 #ifndef DOS_JS_HOST_API
     dos_js_function = js->function;

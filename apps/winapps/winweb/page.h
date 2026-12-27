@@ -207,11 +207,14 @@ typedef struct extra {
     uint32_t numbered;
     uint32_t form;              /* the number of the open one when it was read */
     uint8_t ran;                /* a <script>: RAN_* */
+    frame *frame;               /* <iframe>, <frame>: the page in it; NULL: only a link to that */
 } extra;
 
 struct node {
     node *parent, *prev, *next, *first, *last;
     void *js;                   /* what scripts have of it, script.c */
+    page *page;                 /* whose it is */
+    node *js_next, *js_prev;    /* of those of the page with an object */
     uint8_t type, flags;
     name name;                  /* ELEMENT */
     uint16_t style, box;
@@ -234,7 +237,7 @@ struct node {
 
 /* ---- on the screen ---- */
 
-enum { P_TEXT, P_BACK, P_IMAGE, P_FIELD, P_LABEL, P_BULLET, P_MARKER, P_BOX, P_GONE };
+enum { P_TEXT, P_BACK, P_IMAGE, P_FIELD, P_LABEL, P_BULLET, P_MARKER, P_BOX, P_FRAME, P_GONE };
 
 typedef struct place {
     int x, y, w, h;
@@ -265,6 +268,7 @@ struct page {
     node *root, *html, *head, *body;
     int title_len;
     char title[200];
+    char *base_target;                  /* <base target=>: of all its links, or NULL */
     char *base, *refresh;
     int refresh_seconds;
 
@@ -280,6 +284,7 @@ struct page {
     sheet *sheets, *last_sheet;
     const char *css_from;               /* the address of the sheet that is read, or NULL */
     COLORREF link, visited;             /* <body link=> */
+    COLORREF paper;                     /* behind all of it: of a frame, what is behind that */
 
     /* As laid out */
     bool changed;
@@ -308,6 +313,9 @@ struct page {
     bool pictures_new;                  /* page_images() has others to give */
     backdrop *backs;                    /* the first back_count are of the last layout */
     uint32_t back_count, back_room;
+    frame *frame;                       /* the one it is in, NULL: the window */
+    frame *frames;                      /* those in it, by `next` */
+    node *objects;                      /* the nodes that scripts have, by `js_next` */
 };
 
 static inline const style *style_of(const page *p, const node *n) { return &p->styles[n->style]; }
@@ -332,6 +340,9 @@ void node_remove(page *p, node *n);     /* it stays, but it is nowhere */
 void pseudo_drop(page *p, node **at);   /* extra's before, after */
 void node_drop(page *p, node *n);       /* it is nowhere, and goes, unless scripts have it */
 node *node_copy(page *p, const node *n, bool deep);
+/* A tree of another page, which is nowhere, as one of this page; what scripts
+ * have of its nodes goes along. NULL: no memory, it is as it was. */
+node *node_bring(page *p, node *n);
 void text_set(page *p, node *n, const char *text, uint32_t len);
 const char *attribute_get(const node *n, name what);            /* NULL: it has none */
 bool attribute_set(page *p, node *n, name what, const char *value);
@@ -410,4 +421,6 @@ void js_attribute(page *p, node *n, name what, const char *old);
 void js_text(page *p, node *n);
 void js_children(page *p, node *parent, node *added, node *removed, node *next);
 void js_lost(page *p, node *n);         /* its memory goes */
+void js_hand_over(node *from, node *to);        /* it is this one of another page now */
+void js_page_gone(page *p);             /* that of all of the page */
 #endif

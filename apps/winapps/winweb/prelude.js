@@ -10,9 +10,11 @@ const nothing = () => {};
 const define = Object.defineProperty;
 const hidden = (o, k, v) => { define(o, k, { value: v, writable: true, configurable: true }); return v; };
 const own = (o, all) => { for (const k of Reflect.ownKeys(all)) define(o, k, { ...Object.getOwnPropertyDescriptor(all, k), enumerable: false }); };
-const LISTENERS = Symbol('listeners'), STYLE = Symbol('style'), CLASSES = Symbol('classes'), DATA = Symbol('data'),
-      CONTENT = Symbol('content'), COMPILED = Symbol('compiled'), RULES = Symbol('rules'), CUSTOM = Symbol('custom'),
-      STATE = Symbol('state'), SHADOW = Symbol('shadow'), ATTRIBUTES = Symbol('attributes');
+/* The same ones in all pages of the window: a script may have nodes and events of another one */
+const mark = (name) => Symbol.for('WinWeb.' + name);
+const LISTENERS = mark('listeners'), STYLE = mark('style'), CLASSES = mark('classes'), DATA = mark('data'), CONTENT = mark('content'),
+      COMPILED = mark('compiled'), RULES = mark('rules'), CUSTOM = mark('custom'), STATE = mark('state'), SHADOW = mark('shadow'),
+      ATTRIBUTES = mark('attributes');
 const document = $.document;
 const Compile = Function, evaluate = eval;     /* the page may have others later */
 const words = (t) => { t = String(t).trim(); return t ? t.split(/\s+/) : []; };
@@ -20,9 +22,12 @@ const error = (name, text) => new DOMException(text || name, name);
 
 /* ---- errors ---- */
 
+/* "Date", "Map", "Error" ... also for what comes from another page */
+const sort_of = (v) => Object.prototype.toString.call(v).slice(8, -1);
+
 function text_of(e) {
     try {
-        if (e instanceof Error) return e.name + ': ' + e.message + (e.stack ? '\n' + e.stack : '');
+        if (sort_of(e) === 'Error' || e instanceof DOMException) return e.name + ': ' + e.message + (e.stack ? '\n' + e.stack : '');
         if (typeof e === 'object' && e) return JSON.stringify(e) || String(e);
         return String(e);
     } catch (x) { return '?'; }
@@ -74,7 +79,7 @@ class EventTarget {
         }
     }
     dispatchEvent(event) {
-        if (!(event instanceof Event)) throw new TypeError('not an Event');
+        if (!event || !event[STATE]) throw new TypeError('not an Event');
         return fire(this || window, event, true);
     }
 }
@@ -551,6 +556,10 @@ const float = (e, k, none) => { const v = parseFloat(e.getAttribute(k)); return 
 const number = (e, k, none) => { const v = parseInt(e.getAttribute(k)); return isNaN(v) ? none : v; };
 
 /* tags, the name of the class, what it has besides script.c's */
+const frame_methods = {
+    get contentWindow() { return window_of($.frame_of(this)); },
+    get contentDocument() { const w = $.window($.frame_of(this)); return w ? w.document : null; }
+};
 const elements = [
     ['html', 'HTMLHtmlElement'], ['head', 'HTMLHeadElement'], ['title', 'HTMLTitleElement', { get text() { return this.textContent; }, set text(v) { this.textContent = v; } }],
     ['body', 'HTMLBodyElement'], ['div', 'HTMLDivElement'], ['span', 'HTMLSpanElement'], ['p', 'HTMLParagraphElement'], ['br', 'HTMLBRElement'], ['hr', 'HTMLHRElement'],
@@ -585,7 +594,8 @@ const elements = [
         get enctype() { return this.getAttribute('enctype') || 'application/x-www-form-urlencoded'; }, set enctype(v) { this.setAttribute('enctype', v); },
         checkValidity() { let good = true; for (const e of this.elements) if (e.checkValidity && !e.checkValidity()) good = false; return good; },
         reportValidity() { return this.checkValidity(); }, get relList() { return tokens(this, 'rel'); }, [Symbol.iterator]() { return Array.from(this.elements).values(); } }]],
-    ['iframe', 'HTMLIFrameElement', { get contentWindow() { return null; }, get contentDocument() { return null; } }],
+    ['iframe', 'HTMLIFrameElement', { get sandbox() { return tokens(this, 'sandbox'); }, get srcdoc() { return this.getAttribute('srcdoc') || ''; }, set srcdoc(v) { this.setAttribute('srcdoc', v); } }, [frame_methods]],
+    ['frame', 'HTMLFrameElement', frame_methods], ['frameset', 'HTMLFrameSetElement'],
     ['canvas', 'HTMLCanvasElement', { getContext() { return null; }, toDataURL() { return 'data:,'; }, toBlob(f) { setTimeout(f, 0, null); },
         get width() { return number(this, 'width', 300); }, set width(v) { this.setAttribute('width', v); }, get height() { return number(this, 'height', 150); }, set height(v) { this.setAttribute('height', v); } }],
     ['template', 'HTMLTemplateElement', { get content() { return template(this); }, get innerHTML() { return $.html(template(this), false); }, set innerHTML(t) { const c = template(this); while (c.firstChild) c.removeChild(c.firstChild); c.appendChild($.parse(String(t), null)); } }],
@@ -1759,28 +1769,126 @@ function storage(kind) {
 
 /* ---- the rest of window ---- */
 
+/* A port whose other end is in another page has a number, and so has that */
+const ports = new Map();
 class MessagePort extends EventTarget {
-    constructor() { super(); this.onmessage = null; hidden(this, 'other', null); }
-    postMessage(data) { const to = this.other; setTimeout(() => { if (to) fire(to, new MessageEvent('message', { data })); }, 0); }
-    start() {}
-    close() { this.other = null; }
+    constructor() { super(); hidden(this, 'peer', null); hidden(this, 'number', 0); hidden(this, 'other', 0); hidden(this, 'waits', []); hidden(this, 'heard', null); }
+    get onmessage() { return this.heard; }
+    set onmessage(f) { this.heard = f; this.start(); }
+    postMessage(data, transfer) {
+        const all = port_list(transfer && !Array.isArray(transfer) && transfer.transfer || transfer);
+        data = copy(data);
+        if (this.peer && !all.length) setTimeout(() => { if (this.peer) take(this.peer, data); else if (this.other) $.port_post(this.other, data, ''); }, 0);
+        else { if (this.peer) number_ports(this); if (this.other) hand_over(all, (list) => $.port_post(this.other, data, list)); }
+    }
+    start() { const all = this.waits; this.waits = null; for (const e of all || []) setTimeout(() => fire(this, e), 0); }
+    close() { ports.delete(this.number); if (this.peer) this.peer.peer = null; this.peer = null; this.other = 0; }
 }
-class MessageChannel { constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1.other = this.port2; this.port2.other = this.port1; } }
+class MessageChannel { constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1.peer = this.port2; this.port2.peer = this.port1; } }
+const port_list = (all) => Array.from(all || []).filter((p) => p instanceof MessagePort);
 
+function take(port, data, given = []) {
+    const e = new MessageEvent('message', { data, ports: given });
+    if (port.waits) port.waits.push(e); else fire(port, e);
+}
+
+function number_ports(p) {
+    const q = p.peer;
+    if (!q) return;
+    p.number = q.other = $.next_number();
+    q.number = p.other = $.next_number();
+    p.peer = q.peer = null;
+    ports.set(p.number, p);
+    ports.set(q.number, q);
+}
+
+/* They go to another page; what they have not told yet goes after them */
+function hand_over(all, send) {
+    for (const p of all) { number_ports(p); ports.delete(p.number); }
+    send(all.map((p) => p.number + ',' + p.other).join(' '));
+    for (const p of all) { for (const e of p.waits || []) $.port_post(p.number, e.data, ''); p.waits = []; p.other = 0; }
+}
+
+function received(list) {
+    return list ? list.split(' ').map((l) => { const p = new MessagePort(); [p.number, p.other] = l.split(',').map(Number); ports.set(p.number, p); return p; }) : [];
+}
+
+/* postMessage() for the window with a number */
+function post(id, data, to, transfer) {
+    if (to && typeof to === 'object' && !Array.isArray(to)) { transfer = to.transfer; to = to.targetOrigin; }
+    to = to === undefined ? '/' : String(to);
+    if (to !== '*' && to !== '/') try { to = new URL(to).origin; } catch (e) { throw error('SyntaxError', 'not an origin: ' + to); }
+    const all = port_list(transfer);
+    data = copy(data);
+    if (id === $.number && !all.length) {
+        if (to === '*' || to === '/' || to === location.origin) setTimeout(() => fire(window, new MessageEvent('message', { data, origin: $.origin(), source: window })), 0);
+        return;
+    }
+    hand_over(all, (list) => $.post(id, data, to, list));
+}
+
+/* ---- the windows of frames, and of the pages around this one ---- */
+
+const denied = () => error('SecurityError', 'A page from another server is in this window');
+const listener_methods = new Set(['addEventListener', 'removeEventListener', 'dispatchEvent']);
+
+/* What a script gets for one: the same object all the time, whatever page is there.
+ * One from another server only lets others send messages, or another page there. */
+class Far {
+    constructor(id) { this.id = id; this.post = (data, to, transfer) => post(id, data, to, transfer); }
+    real() { const w = $.window(this.id); if (w === null) throw denied(); return w || {}; }
+    get(t, k) {
+        const id = this.id;
+        switch (k) {
+        case 'window': case 'self': case 'frames': case 'globalThis': return window_of(id);
+        case 'parent': return window_of($.about(id, -1));
+        case 'top': return window_of(1);
+        case 'length': return $.about(id, -4);
+        case 'closed': return !$.about(id, -2);
+        case 'postMessage': return this.post;
+        case 'focus': case 'blur': case 'close': return nothing;
+        case 'opener': return null;
+        }
+        if (typeof k === 'string' && /^\d+$/.test(k)) return window_of($.about(id, +k)) || undefined;
+        const w = $.window(id);
+        if (w) return listener_methods.has(k) ? w[k].bind(w) : w[k];
+        if (k === 'location') return { set href(v) { $.send(id, String(v), false); }, replace(v) { $.send(id, String(v), true); }, assign(v) { $.send(id, String(v), false); } };
+        if (w === undefined || k === 'then' || typeof k === 'symbol') return undefined;
+        throw denied();
+    }
+    set(t, k, v) { if (k === 'location') $.send(this.id, String(v), false); else this.real()[k] = v; return true; }
+    has(t, k) { return k === 'postMessage' || k === 'location' || k in this.real(); }
+    deleteProperty(t, k) { return Reflect.deleteProperty(this.real(), k); }
+    ownKeys() { return Reflect.ownKeys(this.real()); }
+    defineProperty(t, k, d) { return Reflect.defineProperty(this.real(), k, d); }
+    getOwnPropertyDescriptor(t, k) { const d = Reflect.getOwnPropertyDescriptor(this.real(), k); if (d) d.configurable = true; return d; }
+    getPrototypeOf() { const w = $.window(this.id); return w ? Object.getPrototypeOf(w) : null; }
+}
+
+const far_windows = new Map();
+function window_of(id) {
+    if (id === $.number) return window;
+    if (!id) return null;
+    if (!far_windows.has(id)) far_windows.set(id, new Proxy({}, new Far(id)));
+    return far_windows.get(id);
+}
+
+const errors = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
 function copy(v, seen = new Map()) {
     if (typeof v !== 'object' || v === null) { if (typeof v === 'function' || typeof v === 'symbol') throw error('DataCloneError'); return v; }
     if (seen.has(v)) return seen.get(v);
     let to;
     if (Array.isArray(v)) { seen.set(v, to = []); for (const k of Object.keys(v)) to[k] = copy(v[k], seen); to.length = v.length; return to; }
-    if (v instanceof Date) return new Date(+v);
-    if (v instanceof RegExp) return new RegExp(v.source, v.flags);
-    if (v instanceof ArrayBuffer) return v.slice(0);
+    const sort = sort_of(v);
+    if (sort === 'Date') return new Date(+v);
+    if (sort === 'RegExp') return new RegExp(v.source, v.flags);
+    if (sort === 'ArrayBuffer') return v.slice(0);
     if (ArrayBuffer.isView(v)) return v.slice ? v.slice() : new DataView(v.buffer.slice(0), v.byteOffset, v.byteLength);
-    if (v instanceof Map) { seen.set(v, to = new Map()); for (const [k, x] of v) to.set(copy(k, seen), copy(x, seen)); return to; }
-    if (v instanceof Set) { seen.set(v, to = new Set()); for (const x of v) to.add(copy(x, seen)); return to; }
-    if (v instanceof Error) { to = new v.constructor(v.message); to.stack = v.stack; return to; }
+    if (sort === 'Map') { seen.set(v, to = new Map()); for (const [k, x] of v) to.set(copy(k, seen), copy(x, seen)); return to; }
+    if (sort === 'Set') { seen.set(v, to = new Set()); for (const x of v) to.add(copy(x, seen)); return to; }
+    if (sort === 'Error') { to = new (errors[v.name] || Error)(v.message); to.stack = v.stack; return to; }
     if (v instanceof Blob) return v;
-    if (v instanceof Node) throw error('DataCloneError');
+    if (v.nodeType) throw error('DataCloneError');
     seen.set(v, to = {});
     for (const k of Object.keys(v)) to[k] = copy(v[k], seen);
     return to;
@@ -1868,9 +1976,9 @@ define(window, Symbol.toStringTag, { value: 'Window', configurable: true });
 
 const place = (x, y) => typeof x === 'object' && x ? [x.left, x.top] : [x, y];
 const getters = {
-    window: () => window, self: () => window, top: () => window, parent: () => window, frames: () => window, innerWidth: () => $.view()[0], innerHeight: () => $.view()[1], outerWidth: () => $.view()[0], outerHeight: () => $.view()[1],
-    scrollX: () => $.view()[2], scrollY: () => $.view()[3], pageXOffset: () => $.view()[2], pageYOffset: () => $.view()[3], devicePixelRatio: () => 1, length: () => 0, closed: () => false, name: () => '',
-    frameElement: () => null, opener: () => null, screenX: () => 0, screenY: () => 0, screenLeft: () => 0, screenTop: () => 0, origin: () => location.origin, isSecureContext: () => location.protocol === 'https:', crossOriginIsolated: () => false
+    window: () => window, self: () => window, top: () => window_of(1), parent: () => window_of($.about($.number, -1)), frames: () => window, innerWidth: () => $.view()[0], innerHeight: () => $.view()[1], outerWidth: () => $.view()[0], outerHeight: () => $.view()[1],
+    scrollX: () => $.view()[2], scrollY: () => $.view()[3], pageXOffset: () => $.view()[2], pageYOffset: () => $.view()[3], devicePixelRatio: () => 1, length: () => $.about($.number, -4), closed: () => false, name: () => $.about($.number, -3),
+    frameElement: () => $.holder(), opener: () => null, screenX: () => 0, screenY: () => 0, screenLeft: () => 0, screenTop: () => 0, origin: () => $.origin(), isSecureContext: () => location.protocol === 'https:', crossOriginIsolated: () => false
 };
 for (const k of Object.keys(getters)) define(window, k, { get: getters[k], set(v) { define(window, k, { value: v, writable: true, configurable: true, enumerable: true }); }, configurable: true, enumerable: true });
 define(window, 'document', { value: document, enumerable: true });
@@ -1895,8 +2003,14 @@ own(window, { ...kinds, ...interfaces, Window, Image, Option, Audio, DOMParser, 
     alert(t = '') { $.dialog(0, String(t), ''); }, confirm(t = '') { return $.dialog(1, String(t), ''); }, prompt(t = '', d = '') { return $.dialog(2, String(t), String(d)); },
     getComputedStyle(e) { settle(); return $.style(e, true); }, matchMedia(t) { const m = new MediaQueryList(String(t)); media_lists.push(m); return m; }, getSelection: () => selection,
     scrollTo(x, y) { [x, y] = place(x, y); const v = $.view(); $.scroll(x === undefined ? v[2] : +x || 0, y === undefined ? v[3] : +y || 0); }, scroll(x, y) { window.scrollTo(x, y); }, scrollBy(x, y) { [x, y] = place(x, y); const v = $.view(); $.scroll(v[2] + (+x || 0), v[3] + (+y || 0)); },
-    open(url) { if (url) go(url); return null; }, close: nothing, focus: nothing, blur: nothing, print: nothing, stop: nothing, moveTo: nothing, moveBy: nothing, resizeTo: nothing, resizeBy: nothing, find: () => false,
-    postMessage(data) { setTimeout(() => fire(window, new MessageEvent('message', { data: data, origin: location.origin, source: window })), 0); } });
+    open(url, name = '') {
+        name = String(name);
+        const id = name === '_self' ? $.number : name === '_parent' ? $.about($.number, -1) : name === '_top' ? 1 : $.called(name);
+        if (url && (id || $.number !== 1)) $.send(id || 1, String(url), false); else if (url) go(url);
+        return id ? window_of(id) : null;
+    },
+    close: nothing, focus: nothing, blur: nothing, print: nothing, stop: nothing, moveTo: nothing, moveBy: nothing, resizeTo: nothing, resizeBy: nothing, find: () => false,
+    postMessage(data, to, transfer) { post($.number, data, to, transfer); } });
 delete window.setImmediate;
 const queueMicrotask = window.queueMicrotask;
 for (const C of [Node, Element, HTMLElement, Document, Window, HTMLCollection, NodeList, Storage, Location, History, Navigator, CSSStyleDeclaration, ...Object.values(kinds), ...Object.values(interfaces)])
@@ -1975,6 +2089,12 @@ return {
     },
     popstate(s) { history_state = from_state(s); fire(window, new PopStateEvent('popstate', { state: history_state })); },
     hashchange(oldURL, newURL) { fire(window, new HashChangeEvent('hashchange', { oldURL, newURL })); },
+    window_of, has_port: (number) => ports.has(number),
+    message(data, port, origin, from, list) {
+        const all = received(list);
+        if (port) { const p = ports.get(port); if (p) take(p, data, all); }
+        else fire(window, new MessageEvent('message', { data, origin, source: window_of(from), ports: all }));
+    },
     image(e) { setTimeout(() => { if (!e.isConnected) fire(e, new Event('load')); }, 0); },      /* new Image(): nobody sees it */
     rejected(promise, reason, handled) { if (handled) refused.delete(promise); else refused.set(promise, reason); },
     unhandled() {

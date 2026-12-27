@@ -12,13 +12,13 @@
 #include <string.h>
 #include "pool.h"
 
-#define CHUNK       65536u
+#define CHUNK       65536u              /* the largest; the first ones can be smaller */
 #define SMALL       4096u               /* with its head; larger ones are malloc()'s */
 #define SIZES       32
 #define LARGE       0xFFFFFFFFu
 #define RESERVE     (160u * 1024u)      /* that stays for the windows and the network */
 
-typedef struct chunk { struct chunk *next; uint32_t used; } chunk;
+typedef struct chunk { struct chunk *next; uint32_t used, size; } chunk;
 
 /* Before each block: the number of its size. The first one begins 4 bytes after
  * a multiple of 8, and all are multiples of 16, so what follows the head is
@@ -37,6 +37,7 @@ struct pool {
     large *larges;
     empty *lists[SIZES];
     uint32_t bytes;
+    uint32_t next;                      /* the size of the next chunk */
 };
 
 bool (*pool_wants)(void);
@@ -73,9 +74,12 @@ static void *more(uint32_t bytes)
     }
 }
 
-pool *pool_new(void)
+pool *pool_new(unsigned kb)
 {
-    return (pool *)calloc(1, sizeof(pool));
+    pool *p = (pool *)calloc(1, sizeof(pool));
+    if (p)
+        p->next = kb * 1024;
+    return p;
 }
 
 void pool_drop(pool *p)
@@ -125,10 +129,10 @@ void *pool_get(pool *p, size_t size)
             return e;
         }
         chunk *c = p->chunks;
-        if (!c || CHUNK - c->used < bytes) {
+        if (!c || c->size - c->used < bytes) {
             /* The rest of the last one is for smaller blocks */
             for (unsigned k = kind; c && k--; )
-                while (CHUNK - c->used >= bytes_of(k)) {
+                while (c->size - c->used >= bytes_of(k)) {
                     head *h = (head *)((uint8_t *)c + c->used);
                     c->used += bytes_of(k);
                     h->size = k;
@@ -136,13 +140,16 @@ void *pool_get(pool *p, size_t size)
                     e->next = p->lists[k];
                     p->lists[k] = e;
                 }
-            c = (chunk *)more(CHUNK);
+            c = (chunk *)more(p->next);
             if (!c)
                 return NULL;
             c->next = p->chunks;
             c->used = ((sizeof(chunk) + 7) & ~7u) + 8 - sizeof(head);
             p->chunks = c;
-            p->bytes += CHUNK;
+            c->size = p->next;
+            p->bytes += c->size;
+            if (p->next < CHUNK)
+                p->next *= 2;
         }
         head *h = (head *)((uint8_t *)c + c->used);
         c->used += bytes;

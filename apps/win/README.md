@@ -1186,8 +1186,7 @@ colours; a picture is made as small as the page shows it while it is read.
 `<use>`, smooth edges; not text, clip paths, filters and animations. The few
 plain colours a page uses most (backgrounds, letters) get palette entries of
 their own, so they are exact in 256 colours.
-Not there: frames (their pages are links), WebP, other letters than those of
-Windows-1251. Pages (1 MB), pictures (2 MB), style sheets and scripts
+Not there: WebP, other letters than those of Windows-1251. Pages (1 MB), pictures (2 MB), style sheets and scripts
 (1.5 MB) stay in memory for Back; cookies are forgotten when it ends.
 
 The keys: F6, Alt+D or Ctrl+L go to the address (it has the focus when WinWeb
@@ -1229,6 +1228,26 @@ stop and the page stays. ESC stops a script that takes too long. Page
 Messages in the View menu shows errors, what `console.log()` has said, which
 files have not been loaded and why, and how much memory the last page took.
 
+A frame (`<iframe>`, `<frame>` in a `<frameset>`) shows the page it names: up to
+16 of them, three in one another. It is a `page` of its own, laid out for the
+size of its box and drawn in it, with scroll bars if it is larger; the arrow
+keys move the one that was clicked last. Links and forms go to the frame of
+their `target`, Back leads to what was in a frame. For the scripts it is a
+window of its own: `contentWindow`, `contentDocument`, `parent`, `top`,
+`frameElement`, windows by name and number, `postMessage()`, `MessagePort`. A
+page from another server only gets messages and another address, anything else
+is a `SecurityError`; `sandbox` counts, and such a page neither sees nor sets
+cookies. All of them run in one engine, each in a context of its own. The code
+of `prelude.js` and of every script that several of them load is compiled and
+kept once; that takes a firmware whose engine has `JS_IsCodeShareable()`, with
+an older one each has its own. What a frame with scripts needs for itself is
+about 350 KB (70 KB the page, 280 KB its objects), without scripts 70 KB. If the
+memory ends, the scripts of the frames are stopped first. Frames with
+`loading=lazy` and those of other servers are fetched when they are nearly in
+sight, video players stay links. Show Frames in the View menu switches them
+off: then their pages are links; Open Frame in the Window is in the menu of the
+right button.
+
 The status line tells what goes on: `Asking for <file>: <server> [waiting 5s]`
 until the answer comes, then `Loading <file>: 45% of 120 KB, 17.8 KB/s - style
 sheet 2 of 5` (without the percent if the server does not tell the length),
@@ -1254,7 +1273,7 @@ files of the page came from the disk, and what is there.
 
 `WINWEB.INI` in the Windows directory has `[Settings]` (`Home`, `Search`: the
 address that the words are appended to, `TextSize` 0..2, `Pictures`, `Styles`,
-`Scripts` and `Cache` 0 or 1, `CacheKB`: the most that the kept files may take,
+`Scripts`, `Frames` and `Cache` 0 or 1, `CacheKB`: the most that the kept files may take,
 256..65536, `CacheDir`: another directory for them, such as `D:\WEBCACHE`) and
 `[Bookmarks]` (`1=title|address`). Its command line: an address, a file
 or words to search for. The view is best with the TrueType fonts Arial and

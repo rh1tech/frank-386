@@ -10,7 +10,12 @@
  * then as long as it is there. Its parent has an object, too, and the two hold
  * each other: a tree out of the document lives while a script has any part of
  * it, and its nodes are freed when the garbage collector has found all of it
- * unused. All memory of the engine is the page's and goes with it.
+ * unused.
+ *
+ * The page of the window and those in its frames share one engine, whose memory
+ * is that page's and goes with it. Each has a context of its own (`scripts`),
+ * where its window and its document are; a script that several of them have is
+ * compiled once. A method works on the page of its node, whoever calls it.
  *
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
@@ -40,17 +45,17 @@ typedef struct import {                 /* import() */
 typedef struct query { char *text; selector *s; } query;
 
 struct scripts {
-    page *p;
-    JSRuntime *rt;
+    scripts *next;                      /* those of all pages */
+    page *p;                            /* when that has gone: the one of the window */
     JSContext *ctx;
-    JSClassID node_class, form_class, list_class, style_class, names_class;
     JSValue tools;                      /* what prelude.js has returned */
     JSValue protos[N_KNOWN];            /* by the names of elements; 0: any other */
     JSValue of_text, of_comment, of_fragment, of_document, of_list, of_nodes, of_radios, of_style, of_drawing;
     JSValue document;
     uint8_t phase;
-    int depth;                          /* how many calls into the engine are not over */
-    bool stopped, interrupted, observed, customs, refused;
+    bool stopped, observed, customs, refused;
+    bool gone;                          /* only functions of it are left somewhere */
+    bool over;                          /* nor these */
     int watched;                        /* WATCH_* */
     JSValue waiting;                    /* the <script> whose text is being loaded */
     bool waits;
@@ -61,11 +66,8 @@ struct scripts {
     int modules;                        /* without a file, how many so far */
     bool timed;
     uint32_t due;                       /* when the next timer is */
-    JSValue *release;                   /* references that go when nothing runs */
-    uint32_t releases, release_room;
     query queries[16];
     uint32_t next_query;
-    uint32_t looked;                    /* when the messages were served last */
 };
 
 /* ------------------------------------------------------ the engine's memory */
@@ -76,11 +78,39 @@ struct scripts {
 #define SPARE       (200u * 1024u)
 #define FAILURES    60                  /* the scripts are given up then */
 
+typedef struct code {                   /* a script that has been compiled */
+    struct code *next;
+    char *from;                         /* its address */
+    uint32_t len, hash;
+    JSValue f;
+} code;
+
+typedef struct mail {                   /* postMessage() */
+    struct mail *next;
+    int to, from, port;                 /* the numbers of windows; or, for a MessagePort, its own */
+    char *origin, *wanted, *ports;
+    uint8_t *data;
+    size_t len;
+} mail;
+
 static struct {
-    JSRuntime *rt;                      /* of the page that has scripts */
-    pool *mem;
+    JSRuntime *rt;                      /* NULL: no page has scripts */
+    page *top;                          /* that of the window */
+    pool *mem;                          /* its */
     void *spare;
     unsigned failures;
+    JSClassID node_class, form_class, list_class, style_class, names_class, window_class, holder_class;
+    scripts *all, *ghosts;              /* ghosts: of pages that have gone */
+    int depth;                          /* how many calls into the engine are not over */
+    bool interrupted;
+    uint32_t looked;                    /* when the messages were served last */
+    JSValue *release;                   /* references that go when nothing runs */
+    uint32_t releases, release_room;
+    bool shares, has_prelude;           /* compiled code can be used by several contexts */
+    JSValue prelude;
+    code *codes;
+    mail *mails;
+    int numbers;                        /* given to ports so far */
 } engine;
 
 /* True: it is worth another try */
@@ -139,25 +169,30 @@ static const JSMallocFunctions memory = {
     js_mem_clear, js_mem_get, js_mem_put, js_mem_resize, js_mem_size
 };
 
+/* In the memory of the engine */
+static char *own_text(const char *t)
+{
+    const size_t size = strlen(t) + 1;
+    char *to = (char *)pool_get(engine.mem, size);
+    return to ? (char *)memcpy(to, t, size) : NULL;
+}
+
 /* ------------------------------------------------------- nodes and their objects */
 
 #define OBJECT(n) JS_MKPTR(JS_TAG_OBJECT, (n)->js)
 
-static inline scripts *scripts_of(JSContext *ctx)
-{
-    return (scripts *)JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
-}
+static inline scripts *scripts_of(JSContext *ctx) { return (scripts *)JS_GetContextOpaque(ctx); }
 
-static node *node_of(const scripts *j, JSValueConst v)
+static node *node_of(JSValueConst v)
 {
     JSClassID id = 0;
     void *n = JS_GetAnyOpaque(v, &id);
-    return n && (id == j->node_class || id == j->form_class) ? (node *)n : NULL;
+    return n && (id == engine.node_class || id == engine.form_class) ? (node *)n : NULL;
 }
 
 static node *need_node(JSContext *ctx, JSValueConst v)
 {
-    node *n = node_of(scripts_of(ctx), v);
+    node *n = node_of(v);
     if (!n)
         JS_ThrowTypeError(ctx, "not a Node");
     return n;
@@ -192,13 +227,30 @@ static JSValueConst proto_of(const scripts *j, const node *n)
     return n->name < N_KNOWN && !JS_IsUndefined(j->protos[n->name]) ? j->protos[n->name] : j->protos[0];
 }
 
+/* It has no object any more */
+static void object_off(node *n)
+{
+    n->js = NULL;
+    if (n->js_next)
+        n->js_next->js_prev = n->js_prev;
+    if (n->js_prev)
+        n->js_prev->js_next = n->js_next;
+    else
+        n->page->objects = n->js_next;
+    n->js_next = n->js_prev = NULL;
+}
+
 static JSValue object_new(scripts *j, node *n)
 {
-    JSValue v = JS_NewObjectProtoClass(j->ctx, proto_of(j, n), is(n, N_form) ? j->form_class : j->node_class);
+    JSValue v = JS_NewObjectProtoClass(j->ctx, proto_of(j, n), is(n, N_form) ? engine.form_class : engine.node_class);
     if (JS_IsException(v))
         return v;
     JS_SetOpaque(v, n);
     n->js = JS_VALUE_GET_PTR(v);
+    n->js_next = n->page->objects;
+    if (n->js_next)
+        n->js_next->js_prev = n;
+    n->page->objects = n;
     if (n->parent && n->parent->js)
         tie(j, n);
     for (node *c = n->first; c; c = c->next)
@@ -214,6 +266,8 @@ static JSValue wrap(scripts *j, node *n)
         return JS_NULL;
     if (n->js)
         return JS_DupValue(j->ctx, OBJECT(n));
+    if (n->page != j->p && n->page->js)
+        j = n->page->js;
     JSValue v = object_new(j, n);
     for (node *m = n; !JS_IsException(v) && m->parent && !m->parent->js; m = m->parent) {
         JSValue up = object_new(j, m->parent);
@@ -228,11 +282,10 @@ static JSValue wrap(scripts *j, node *n)
 
 static void object_gone(JSRuntime *rt, JSValueConst v)
 {
-    scripts *j = (scripts *)JS_GetRuntimeOpaque(rt);
-    node *n = node_of(j, v);
+    node *n = node_of(v);
     if (!n)
         return;
-    n->js = NULL;
+    object_off(n);
     if (n->parent && n->parent->js)
         JS_FreeValueRT(rt, OBJECT(n->parent));
     for (node *c = n->first; c; c = c->next)
@@ -241,14 +294,14 @@ static void object_gone(JSRuntime *rt, JSValueConst v)
     if (!n->parent && !(n->flags & (F_IN | F_DEAD))) {
         /* Others of its tree may not have been told yet: it is freed later */
         n->flags |= F_DEAD;
-        n->next = j->p->dead;
-        j->p->dead = n;
+        n->next = n->page->dead;
+        n->page->dead = n;
     }
 }
 
 static void object_mark(JSRuntime *rt, JSValueConst v, JS_MarkFunc *mark)
 {
-    const node *n = node_of((scripts *)JS_GetRuntimeOpaque(rt), v);
+    const node *n = node_of(v);
     if (!n)
         return;
     if (n->parent && n->parent->js)
@@ -259,24 +312,21 @@ static void object_mark(JSRuntime *rt, JSValueConst v, JS_MarkFunc *mark)
 }
 
 /* The reference goes when no script runs: until then nothing is freed */
-static void release(scripts *j, JSValue v)
+static void release(JSValue v)
 {
-    if (j->releases == j->release_room) {
-        const uint32_t room = j->release_room * 2 + 32;
-        JSValue *more = (JSValue *)pool_resize(j->p->mem, j->release, room * sizeof(JSValue));
+    if (engine.releases == engine.release_room) {
+        const uint32_t room = engine.release_room * 2 + 32;
+        JSValue *more = (JSValue *)pool_resize(engine.mem, engine.release, room * sizeof(JSValue));
         if (!more)
             return;                     /* it stays, then */
-        j->release = more;
-        j->release_room = room;
+        engine.release = more;
+        engine.release_room = room;
     }
-    j->release[j->releases++] = v;
+    engine.release[engine.releases++] = v;
 }
 
-static void clean(scripts *j)
+static void dead_drop(page *p)
 {
-    page *p = j->p;
-    while (j->releases)
-        JS_FreeValue(j->ctx, j->release[--j->releases]);
     while (p->dead) {
         node *n = p->dead;
         p->dead = n->next;
@@ -286,33 +336,50 @@ static void clean(scripts *j)
     }
 }
 
+static void clean(void)
+{
+    while (engine.releases)
+        JS_FreeValueRT(engine.rt, engine.release[--engine.releases]);
+    for (const scripts *j = engine.all; j; j = j->next)
+        dead_drop(j->p);
+    for (scripts **at = &engine.ghosts, *j; (j = *at) != NULL; )
+        if (j->over) {
+            *at = j->next;
+            pool_put(engine.mem, j);
+        } else {
+            at = &j->next;
+        }
+}
+
 /* ------------------------------------------------------------ into the engine */
 
 static int interrupt(JSContext *ctx, void *opaque)
 {
-    scripts *j = (scripts *)opaque;
     (void)ctx;
+    (void)opaque;
     if (engine.failures > FAILURES) {
-        j->interrupted = true;
+        engine.interrupted = true;
         return 1;
     }
     const uint32_t t = GetTickCount();
-    if (t - j->looked < 40)
+    if (t - engine.looked < 40)
         return 0;
-    j->looked = t;
-    j->interrupted = host_goes_on() != 0;
-    return j->interrupted;
+    engine.looked = t;
+    engine.interrupted = host_goes_on() != 0;
+    return engine.interrupted;
 }
 
 static void settle(scripts *j);
+static void codes_drop(void);
+static void realm_drop(scripts *j);
 
 /* An error that no script has caught */
 static void failed(scripts *j, const char *from)
 {
     JSValue e = JS_GetException(j->ctx);
-    if (!j->interrupted) {
+    if (!engine.interrupted && !j->gone) {
         JSValue f = JS_GetPropertyStr(j->ctx, j->tools, "report");
-        JSValue args[2] = { e, JS_NewString(j->ctx, from ? from : host_url()) };
+        JSValue args[2] = { e, JS_NewString(j->ctx, from ? from : host_url(j->p)) };
         JSValue r = JS_Call(j->ctx, f, JS_UNDEFINED, 2, (JSValueConst *)args);
         if (JS_IsException(r))
             JS_FreeValue(j->ctx, JS_GetException(j->ctx));
@@ -350,52 +417,83 @@ static bool tell(scripts *j, const char *what, int count, JSValue *args)
 /* From outside: false, no script is to run now */
 static bool enter(scripts *j)
 {
-    if (!j || j->stopped || j->depth)
+    if (!j || j->stopped || engine.depth)
         return false;
-    j->depth = 1;
-    j->interrupted = false;
-    j->looked = GetTickCount();
+    engine.depth = 1;
+    engine.interrupted = false;
+    engine.looked = GetTickCount();
     return true;
 }
 
-static void jobs(scripts *j)
+static void settle_all(void)
+{
+    for (scripts *j = engine.all; j; j = j->next)
+        if (j->queue)
+            settle(j);
+}
+
+static void jobs(void)
 {
     JSContext *ctx;
     int r;
-    settle(j);
-    while (!j->interrupted && (r = JS_ExecutePendingJob(j->rt, &ctx)) != 0) {
+    settle_all();
+    while (!engine.interrupted && (r = JS_ExecutePendingJob(engine.rt, &ctx)) != 0) {
         if (r < 0)
-            failed(j, NULL);
-        settle(j);
+            failed(scripts_of(ctx), NULL);
+        settle_all();
     }
 }
 
-static void leave(scripts *j)
+/* Not enough memory: the scripts in the frames go first, then those of the page */
+static void give_up(void)
+{
+    bool any = false;
+    for (scripts *j = engine.all, *next; j; j = next) {
+        next = j->next;
+        if (j->p->frame) {
+            j->p->scripts_on = false;
+            realm_drop(j);
+            any = true;
+        }
+    }
+    if (any)
+        engine.failures = 0;
+    else if (engine.all)
+        engine.all->stopped = true;
+    host_log(any ? "There is no more memory: the scripts in the frames have been stopped." :
+                   "There is no more memory: the scripts of this page have been stopped.");
+}
+
+static void leave(void)
 {
     for (int turn = 0; turn < 10; turn++) {
-        jobs(j);
-        if (!j->refused || j->interrupted)
+        bool again = false;
+        jobs();
+        for (scripts *j = engine.all; j && !engine.interrupted; j = j->next)
+            if (j->refused) {           /* promises that nobody has caught */
+                j->refused = false;
+                again = true;
+                tell(j, "unhandled", 0, NULL);
+            }
+        if (!again || engine.interrupted)
             break;
-        j->refused = false;             /* promises that nobody has caught */
-        tell(j, "unhandled", 0, NULL);
     }
-    clean(j);
+    clean();
     if (!engine.spare) {
-        JS_RunGC(j->rt);
-        engine.spare = pool_get(j->p->mem, SPARE);
+        JS_RunGC(engine.rt);
+        codes_drop();
+        engine.spare = pool_get(engine.mem, SPARE);
     }
-    if (engine.failures > FAILURES) {
-        j->stopped = true;
-        host_log("There is no more memory: the scripts of this page have been stopped.");
-    }
-    j->depth = 0;
+    if (engine.failures > FAILURES)
+        give_up();
+    engine.depth = 0;
 }
 
 /* ------------------------------------------------------------ what page.c tells */
 
 static void wait_for(scripts *j, uint8_t what, node *n, name key, JSValue old, JSValue value)
 {
-    later *l = (later *)pool_clear(j->p->mem, sizeof(later));
+    later *l = (later *)pool_clear(engine.mem, sizeof(later));
     if (!l) {
         JS_FreeValue(j->ctx, old);
         JS_FreeValue(j->ctx, value);
@@ -455,11 +553,11 @@ void js_link(page *p, node *n)
 
 void js_unlink(page *p, node *n)
 {
-    scripts *j = p->js;
+    (void)p;
     if (!n->js || !n->parent->js)
         return;
-    release(j, OBJECT(n));
-    release(j, OBJECT(n->parent));
+    release(OBJECT(n));
+    release(OBJECT(n->parent));
 }
 
 /* It is being freed although it has an object: there was no memory for its
@@ -468,7 +566,20 @@ void js_lost(page *p, node *n)
 {
     (void)p;
     JS_SetOpaque(OBJECT(n), NULL);
-    n->js = NULL;
+    object_off(n);
+}
+
+/* `to` is what `from` has been, in another page */
+void js_hand_over(node *from, node *to)
+{
+    JSValue v = OBJECT(from);
+    object_off(from);
+    JS_SetOpaque(v, to);
+    to->js = JS_VALUE_GET_PTR(v);
+    to->js_next = to->page->objects;
+    if (to->js_next)
+        to->js_next->js_prev = to;
+    to->page->objects = to;
 }
 
 static JSValue text_value(scripts *j, const char *t) { return t ? JS_NewString(j->ctx, t) : JS_NULL; }
@@ -534,12 +645,27 @@ void js_children(page *p, node *parent, node *added, node *removed, node *next)
 #define SETTER(f) static JSValue f(JSContext *ctx, JSValueConst self, JSValueConst v)
 /* Its scripts, the page and the node it is called for */
 #define SELF(from) \
-    scripts *const j = scripts_of(ctx); \
-    page *const p = j->p; \
     node *const n = need_node(ctx, from); \
-    (void)p; \
     if (!n) \
-        return JS_EXCEPTION
+        return JS_EXCEPTION; \
+    page *const p = n->page; \
+    scripts *const j = p->js; \
+    (void)p; \
+    (void)j
+
+/* A node that is to go into a tree of this page: one of another page comes into it */
+static node *own_node(JSContext *ctx, page *p, JSValueConst v)
+{
+    node *n = need_node(ctx, v);
+    if (!n || n->page == p || n->type == DOCUMENT)
+        return n;
+    page *const old = n->page;
+    node_remove(old, n);
+    n = node_bring(p, n);
+    if (!n)
+        JS_ThrowOutOfMemory(ctx);
+    return n;
+}
 
 static JSValue bad(JSContext *ctx, const char *name, const char *text)
 {
@@ -557,10 +683,9 @@ static bool low_name(char *to, uint32_t size, const char *t)
 }
 
 /* The name a script has given, found or made */
-static name name_arg(JSContext *ctx, JSValueConst v, bool make)
+static name name_arg(JSContext *ctx, page *p, JSValueConst v, bool make)
 {
     char own[200];
-    page *p = scripts_of(ctx)->p;
     const char *t = JS_ToCString(ctx, v);
     name what = 0;
     if (t && low_name(own, sizeof(own), t))
@@ -716,7 +841,7 @@ SETTER(node_set_text)
 METHOD(node_append)
 {
     SELF(self);
-    node *m = need_node(ctx, argv[0]);
+    node *m = own_node(ctx, p, argv[0]);
     if (!m || !put_in(ctx, p, n, m, NULL))
         return JS_EXCEPTION;
     settle(j);
@@ -726,7 +851,7 @@ METHOD(node_append)
 METHOD(node_insert_before)
 {
     SELF(self);
-    node *m = need_node(ctx, argv[0]), *before = argc > 1 ? node_of(j, argv[1]) : NULL;
+    node *m = own_node(ctx, p, argv[0]), *before = argc > 1 ? node_of(argv[1]) : NULL;
     if (!m)
         return JS_EXCEPTION;
     if (before && before->parent != n)
@@ -753,7 +878,7 @@ METHOD(node_remove_child)
 METHOD(node_replace_child)
 {
     SELF(self);
-    node *m = need_node(ctx, argv[0]), *old = m ? need_node(ctx, argv[1]) : NULL;
+    node *m = own_node(ctx, p, argv[0]), *old = m ? need_node(ctx, argv[1]) : NULL;
     if (!old)
         return JS_EXCEPTION;
     if (old->parent != n)
@@ -806,7 +931,7 @@ METHOD(node_clone)
 METHOD(node_contains)
 {
     SELF(self);
-    const node *m = node_of(j, argv[0]);
+    const node *m = node_of(argv[0]);
     return JS_NewBool(ctx, m && holds(n, m));
 }
 
@@ -864,8 +989,8 @@ METHOD(node_normalize)
 enum { LIST_NODES, LIST_CHILDREN, LIST_TAG, LIST_CLASS, LIST_OPTIONS, LIST_FIELDS, LIST_FIXED };
 
 typedef struct list {
-    JSValue of;                         /* the object of `top` */
-    node *top;
+    JSValue of;                         /* the object of `top`; a frame's page can go, or `top` into another */
+    node *top;                          /* or NULL then */
     uint8_t kind;
     bool known;
     name what[4];
@@ -895,8 +1020,17 @@ static bool list_has(const list *l, const node *n)
     }
 }
 
-static void list_read(page *p, list *l)
+static void list_read(list *l)
 {
+    node *const now = l->kind == LIST_FIXED ? l->top : node_of(l->of);
+    if (now != l->top) {
+        l->top = now;
+        l->known = false;
+        l->count = 0;
+    }
+    if (!now)
+        return;
+    page *const p = now->page;
     if (l->kind == LIST_FIXED || (l->known && l->changes == p->changes))
         return;
     l->known = true;
@@ -913,7 +1047,7 @@ static void list_read(page *p, list *l)
             continue;
         if (l->count == l->room) {
             const uint32_t room = l->room * 2 + 8;
-            node **more = (node **)pool_resize(p->mem, l->item, room * sizeof(node *));
+            node **more = (node **)pool_resize(engine.mem, l->item, room * sizeof(node *));
             if (!more)
                 return;
             l->item = more;
@@ -926,17 +1060,17 @@ static void list_read(page *p, list *l)
 static JSValue list_new(JSContext *ctx, JSValueConst of, node *top, int kind)
 {
     scripts *j = scripts_of(ctx);
-    list *l = (list *)pool_clear(j->p->mem, sizeof(list));
+    list *l = (list *)pool_clear(engine.mem, sizeof(list));
     if (!l)
         return JS_ThrowOutOfMemory(ctx);
     JSValue v = JS_NewObjectProtoClass(ctx, kind == LIST_NODES || kind == LIST_FIXED ? j->of_nodes : j->of_list,
-                                       j->list_class);
+                                       engine.list_class);
     if (JS_IsException(v)) {
-        pool_put(j->p->mem, l);
+        pool_put(engine.mem, l);
         return v;
     }
     l->of = JS_DupValue(ctx, of);
-    l->top = top;
+    l->top = kind == LIST_FIXED ? NULL : top;
     l->kind = (uint8_t)kind;
     JS_SetOpaque(v, l);
     return v;
@@ -946,10 +1080,10 @@ static JSValue list_new(JSContext *ctx, JSValueConst of, node *top, int kind)
 static bool list_add(JSContext *ctx, JSValueConst v, node *n)
 {
     scripts *j = scripts_of(ctx);
-    list *l = (list *)JS_GetOpaque(v, j->list_class);
+    list *l = (list *)JS_GetOpaque(v, engine.list_class);
     if (l->count == l->room) {
         const uint32_t room = l->room * 2 + 8;
-        JSValue *more = (JSValue *)pool_resize(j->p->mem, l->kept, room * sizeof(JSValue));
+        JSValue *more = (JSValue *)pool_resize(engine.mem, l->kept, room * sizeof(JSValue));
         if (!more) {
             JS_ThrowOutOfMemory(ctx);
             return false;
@@ -966,21 +1100,20 @@ static bool list_add(JSContext *ctx, JSValueConst v, node *n)
 
 static void list_gone(JSRuntime *rt, JSValueConst v)
 {
-    scripts *j = (scripts *)JS_GetRuntimeOpaque(rt);
-    list *l = (list *)JS_GetOpaque(v, j->list_class);
+    list *l = (list *)JS_GetOpaque(v, engine.list_class);
     if (!l)
         return;
     JS_FreeValueRT(rt, l->of);
     for (uint32_t i = 0; l->kept && i < l->count; i++)
         JS_FreeValueRT(rt, l->kept[i]);
-    pool_put(j->p->mem, l->kept);
-    pool_put(j->p->mem, l->item);
-    pool_put(j->p->mem, l);
+    pool_put(engine.mem, l->kept);
+    pool_put(engine.mem, l->item);
+    pool_put(engine.mem, l);
 }
 
 static void list_mark(JSRuntime *rt, JSValueConst v, JS_MarkFunc *mark)
 {
-    const list *l = (const list *)JS_GetOpaque(v, ((scripts *)JS_GetRuntimeOpaque(rt))->list_class);
+    const list *l = (const list *)JS_GetOpaque(v, engine.list_class);
     if (l)
         JS_MarkValue(rt, l->of, mark);
     for (uint32_t i = 0; l && l->kept && i < l->count; i++)
@@ -1030,7 +1163,7 @@ static JSValue same_names(JSContext *ctx, node *form, const char *t)
         return all;
     JS_SetPrototype(ctx, all, j->of_radios);
     for (node *n = step(top, top); n; n = step(top, n))
-        if (n->type == ELEMENT && n->x && n->x->f && n->name != N_option && form_of(j->p, n) == form &&
+        if (n->type == ELEMENT && n->x && n->x->f && n->name != N_option && form_of(form->page, n) == form &&
             has_name(n, t) && !list_add(ctx, all, n)) {
             JS_FreeValue(ctx, all);
             return JS_EXCEPTION;
@@ -1041,13 +1174,13 @@ static JSValue same_names(JSContext *ctx, node *form, const char *t)
 static int list_own(JSContext *ctx, JSPropertyDescriptor *desc, JSValueConst v, JSAtom prop)
 {
     scripts *j = scripts_of(ctx);
-    list *l = (list *)JS_GetOpaque(v, j->list_class);
+    list *l = (list *)JS_GetOpaque(v, engine.list_class);
     uint32_t i;
     JSValue hold;
     if (!l)
         return 0;
     if (atom_number(prop, &i)) {
-        list_read(j->p, l);
+        list_read(l);
         return i >= l->count ? 0 : answer(ctx, desc, l->kept ? JS_DupValue(ctx, l->kept[i]) : wrap(j, l->item[i]));
     }
     if (l->kind == LIST_NODES || l->kind == LIST_FIXED)
@@ -1057,7 +1190,7 @@ static int list_own(JSContext *ctx, JSPropertyDescriptor *desc, JSValueConst v, 
     int more = 0;
     /* forms.search; not length, item ... */
     if (t && *t && strcmp(t, "length") && strcmp(t, "item") && strcmp(t, "namedItem")) {
-        list_read(j->p, l);
+        list_read(l);
         for (i = 0; i < l->count && !(found && l->kind != LIST_FIELDS); i++)
             if (has_name(l->item[i], t)) {
                 more += found != NULL;
@@ -1072,13 +1205,12 @@ static int list_own(JSContext *ctx, JSPropertyDescriptor *desc, JSValueConst v, 
 
 static int list_names(JSContext *ctx, JSPropertyEnum **to, uint32_t *count, JSValueConst v)
 {
-    scripts *j = scripts_of(ctx);
-    list *l = (list *)JS_GetOpaque(v, j->list_class);
+    list *l = (list *)JS_GetOpaque(v, engine.list_class);
     *to = NULL;
     *count = 0;
     if (!l)
         return 0;
-    list_read(j->p, l);
+    list_read(l);
     if (!l->count)
         return 0;
     JSPropertyEnum *all = (JSPropertyEnum *)js_malloc(ctx, l->count * sizeof(JSPropertyEnum));
@@ -1097,19 +1229,17 @@ static JSClassExoticMethods list_exotic = { .get_own_property = list_own, .get_o
 
 GETTER(list_length)
 {
-    scripts *j = scripts_of(ctx);
-    list *l = (list *)JS_GetOpaque(self, j->list_class);
+    list *l = (list *)JS_GetOpaque(self, engine.list_class);
     if (!l)
         return JS_NewInt32(ctx, 0);
-    list_read(j->p, l);
+    list_read(l);
     return JS_NewUint32(ctx, l->count);
 }
 
 /* form.user is the field of that name, or with that id */
 static int form_own(JSContext *ctx, JSPropertyDescriptor *desc, JSValueConst v, JSAtom prop)
 {
-    scripts *j = scripts_of(ctx);
-    node *form = node_of(j, v);
+    node *form = node_of(v);
     uint32_t i;
     JSValue hold;
     if (!form || (atom_number(prop, &i) && i > 0xFFFF))
@@ -1120,7 +1250,7 @@ static int form_own(JSContext *ctx, JSPropertyDescriptor *desc, JSValueConst v, 
     if (number || (t && *t)) {
         node *const top = root_of(form);
         for (node *n = step(top, top); n && !second; n = step(top, n)) {
-            if (n->type != ELEMENT || !n->x || !n->x->f || n->name == N_option || form_of(j->p, n) != form)
+            if (n->type != ELEMENT || !n->x || !n->x->f || n->name == N_option || form_of(form->page, n) != form)
                 continue;
             if (number ? !i-- : has_name(n, t)) {
                 if (found)
@@ -1136,7 +1266,7 @@ static int form_own(JSContext *ctx, JSPropertyDescriptor *desc, JSValueConst v, 
     if (second && t) {                  /* radio buttons: all of them */
         r = answer(ctx, desc, same_names(ctx, form, t));
     } else if (found) {
-        r = answer(ctx, desc, wrap(j, found));
+        r = answer(ctx, desc, wrap(form->page->js, found));
     }
     JS_FreeCString(ctx, t);
     JS_FreeValue(ctx, hold);
@@ -1148,14 +1278,30 @@ static JSClassExoticMethods form_exotic = { .get_own_property = form_own };
 /* window.id, document.name: a script may leave out getElementById() */
 static int names_own(JSContext *ctx, JSPropertyDescriptor *desc, JSValueConst v, JSAtom prop)
 {
-    scripts *j = scripts_of(ctx);
-    const bool of_document = JS_GetOpaque(v, j->names_class) != NULL;
+    JSClassID id = 0;
+    scripts *j = (scripts *)JS_GetAnyOpaque(v, &id);
+    const bool of_document = id == engine.names_class;
     JSValue hold;
     uint32_t i;
     node *found = NULL;
-    if (atom_number(prop, &i))
+    if (!j || j->gone)
+        return 0;
+    const bool number = atom_number(prop, &i);
+    if (number && (of_document || !j->p->frames))
         return 0;
     const char *t = atom_text(ctx, prop, &hold);
+    for (const frame *f = of_document || JS_IsUndefined(j->tools) ? NULL : j->p->frames; f; f = f->next)
+        if (number ? !i-- : t && *t && !strcmp(t, host_name(f))) {      /* its window, not the element */
+            JSValue of = JS_NewInt32(ctx, f->number);
+            JS_FreeCString(ctx, t);
+            JS_FreeValue(ctx, hold);
+            return answer(ctx, desc, call(j, "window_of", 1, &of));
+        }
+    if (number) {
+        JS_FreeCString(ctx, t);
+        JS_FreeValue(ctx, hold);
+        return 0;
+    }
     const name what = t ? name_find(j->p, t, (uint32_t)strlen(t)) : 0;
     if (!of_document && what)
         found = node_by_id(j->p, what);
@@ -1186,9 +1332,9 @@ METHOD(by_tag)
     const bool any = !strcmp(t, "*");
     JS_FreeCString(ctx, t);
     JSValue r = list_new(ctx, self, n, LIST_TAG);
-    list *l = JS_IsException(r) ? NULL : (list *)JS_GetOpaque(r, j->list_class);
+    list *l = JS_IsException(r) ? NULL : (list *)JS_GetOpaque(r, engine.list_class);
     if (l && !any)
-        l->what[0] = name_arg(ctx, argv[0], true);
+        l->what[0] = name_arg(ctx, p, argv[0], true);
     return r;
 }
 
@@ -1199,7 +1345,7 @@ METHOD(by_class)
     if (!t)
         return JS_EXCEPTION;
     JSValue r = list_new(ctx, self, n, LIST_CLASS);
-    list *l = JS_IsException(r) ? NULL : (list *)JS_GetOpaque(r, j->list_class);
+    list *l = JS_IsException(r) ? NULL : (list *)JS_GetOpaque(r, engine.list_class);
     for (int i = 0; l && i < 4; i++) {
         while (blank(*t))
             t++;
@@ -1214,9 +1360,8 @@ METHOD(by_class)
 
 /* ------------------------------------------------------------------- selectors */
 
-static const selector *selector_of(JSContext *ctx, JSValueConst v)
+static const selector *selector_of(JSContext *ctx, scripts *j, JSValueConst v)
 {
-    scripts *j = scripts_of(ctx);
     const char *t = JS_ToCString(ctx, v);
     if (!t)
         return NULL;
@@ -1243,13 +1388,13 @@ static const selector *selector_of(JSContext *ctx, JSValueConst v)
 /* "#id" alone is asked for most */
 static bool only_id(JSContext *ctx, JSValueConst v, node *top, node **found)
 {
-    scripts *j = scripts_of(ctx);
+    page *const p = top->page;
     const char *t = JS_ToCString(ctx, v);
-    bool good = t && *t == '#' && t[1] && top->type == DOCUMENT && top == j->p->root;
+    bool good = t && *t == '#' && t[1] && top->type == DOCUMENT && top == p->root;
     for (const char *c = t ? t + 1 : ""; good && *c; c++)
         good = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_';
     if (good)
-        *found = node_by_id(j->p, name_find(j->p, t + 1, (uint32_t)strlen(t + 1)));
+        *found = node_by_id(p, name_find(p, t + 1, (uint32_t)strlen(t + 1)));
     JS_FreeCString(ctx, t);
     return good;
 }
@@ -1260,7 +1405,7 @@ METHOD(query_one)
     node *found;
     if (only_id(ctx, argv[0], n, &found))
         return wrap(j, found);
-    const selector *s = selector_of(ctx, argv[0]);
+    const selector *s = selector_of(ctx, j, argv[0]);
     if (!s)
         return JS_EXCEPTION;
     for (node *m = step(n, n); m; m = step(n, m))
@@ -1272,7 +1417,7 @@ METHOD(query_one)
 METHOD(query_all)
 {
     SELF(self);
-    const selector *s = selector_of(ctx, argv[0]);
+    const selector *s = selector_of(ctx, j, argv[0]);
     if (!s)
         return JS_EXCEPTION;
     JSValue all = list_new(ctx, JS_UNDEFINED, n, LIST_FIXED);
@@ -1289,14 +1434,14 @@ METHOD(query_all)
 METHOD(element_matches)
 {
     SELF(self);
-    const selector *s = selector_of(ctx, argv[0]);
+    const selector *s = selector_of(ctx, j, argv[0]);
     return s ? JS_NewBool(ctx, selector_fits(p, s, n, n)) : JS_EXCEPTION;
 }
 
 METHOD(element_closest)
 {
     SELF(self);
-    const selector *s = selector_of(ctx, argv[0]);
+    const selector *s = selector_of(ctx, j, argv[0]);
     if (!s)
         return JS_EXCEPTION;
     for (node *m = n; m; m = m->parent)
@@ -1386,7 +1531,7 @@ static JSValue url_get(JSContext *ctx, JSValueConst self, int what)
     const char *t = n->type == ELEMENT ? attribute_get(n, (name)what) : NULL;
     if (!t)
         return JS_NewString(ctx, "");
-    char *full = host_join(t);
+    char *full = host_join(p, t);
     JSValue r = JS_NewString(ctx, full ? full : t);
     free(full);
     return r;
@@ -1395,7 +1540,7 @@ static JSValue url_get(JSContext *ctx, JSValueConst self, int what)
 METHOD(attribute_read)
 {
     SELF(self);
-    const name what = name_arg(ctx, argv[0], false);
+    const name what = name_arg(ctx, p, argv[0], false);
     const char *t = what && n->type == ELEMENT ? attribute_get(n, what) : NULL;
     return t ? JS_NewString(ctx, t) : JS_NULL;
 }
@@ -1406,7 +1551,7 @@ METHOD(attribute_write)
     const char *t = JS_ToCString(ctx, argv[1]);
     if (!t)
         return JS_EXCEPTION;
-    const name what = name_arg(ctx, argv[0], true);
+    const name what = name_arg(ctx, p, argv[0], true);
     if (what && n->type == ELEMENT)
         attribute_set(p, n, what, t);
     JS_FreeCString(ctx, t);
@@ -1419,7 +1564,7 @@ METHOD(attribute_write)
 METHOD(attribute_delete)
 {
     SELF(self);
-    const name what = name_arg(ctx, argv[0], false);
+    const name what = name_arg(ctx, p, argv[0], false);
     if (what && n->type == ELEMENT)
         attribute_remove(p, n, what);
     settle(j);
@@ -1429,7 +1574,7 @@ METHOD(attribute_delete)
 METHOD(attribute_there)
 {
     SELF(self);
-    const name what = name_arg(ctx, argv[0], false);
+    const name what = name_arg(ctx, p, argv[0], false);
     return JS_NewBool(ctx, what && n->type == ELEMENT && attribute_get(n, what));
 }
 
@@ -1520,7 +1665,7 @@ static JSValue html_put(JSContext *ctx, JSValueConst self, JSValueConst v, int o
 static JSValue ansi_string(JSContext *ctx, const char *t)
 {
     const uint32_t size = (uint32_t)strlen(t) * 3 + 8;
-    char *to = (char *)pool_get(scripts_of(ctx)->p->mem, size);
+    char *to = (char *)pool_get(engine.mem, size);
     if (!to)
         return JS_ThrowOutOfMemory(ctx);
     const uint32_t all = to_utf8(to, size, t);
@@ -1529,7 +1674,7 @@ static JSValue ansi_string(JSContext *ctx, const char *t)
         if (to[i] != '\r')
             to[len++] = to[i];
     JSValue r = JS_NewStringLen(ctx, to, len);
-    pool_put(scripts_of(ctx)->p->mem, to);
+    pool_put(engine.mem, to);
     return r;
 }
 
@@ -1538,7 +1683,7 @@ static bool types_text(const field *f) { return f->type == FIELD_TEXT || f->type
 static JSValue option_value(JSContext *ctx, node *n)
 {
     uint32_t len;
-    page *p = scripts_of(ctx)->p;
+    page *p = n->page;
     const char *v = attribute_get(n, N_value);
     if (v)
         return JS_NewString(ctx, v);
@@ -1810,7 +1955,7 @@ static bool same_name(const char *a, uint32_t len, const char *b)
 
 static JSValue style_read(JSContext *ctx, const looks *l, const char *what, bool important)
 {
-    page *p = scripts_of(ctx)->p;
+    page *p = l->n->page;
     if (l->computed) {
         static const char *const fixed[][2] = {
             { "transform", "none" }, { "transition-duration", "0s" }, { "transition-delay", "0s" },
@@ -1821,7 +1966,7 @@ static JSValue style_read(JSContext *ctx, const looks *l, const char *what, bool
         char t[200];
         if (l->n->flags & F_IN && l->n->type == ELEMENT) {
             if (!strcmp(what, "width") || !strcmp(what, "height") || !strcmp(what, "left") || !strcmp(what, "top"))
-                host_layout();
+                host_layout(p);
             if (property_text(p, l->n, what, t, sizeof(t)))
                 return JS_NewString(ctx, t);
         }
@@ -1852,9 +1997,9 @@ static JSValue style_read(JSContext *ctx, const looks *l, const char *what, bool
 }
 
 /* value "": it goes */
-static void style_write(scripts *j, const looks *l, const char *what, const char *value, bool important)
+static void style_write(const looks *l, const char *what, const char *value, bool important)
 {
-    page *p = j->p;
+    page *p = l->n->page;
     if (l->computed)
         return;
     while (blank(*value))
@@ -1900,22 +2045,25 @@ static void style_write(scripts *j, const looks *l, const char *what, const char
 
 static looks *looks_of(JSContext *ctx, JSValueConst v)
 {
-    return (looks *)JS_GetOpaque(v, scripts_of(ctx)->style_class);
+    looks *l = (looks *)JS_GetOpaque(v, engine.style_class);
+    (void)ctx;
+    if (l)                              /* a frame's page can go, or the node into another one */
+        l->n = node_of(l->of);
+    return l && l->n ? l : NULL;
 }
 
 static void looks_gone(JSRuntime *rt, JSValueConst v)
 {
-    scripts *j = (scripts *)JS_GetRuntimeOpaque(rt);
-    looks *l = (looks *)JS_GetOpaque(v, j->style_class);
+    looks *l = (looks *)JS_GetOpaque(v, engine.style_class);
     if (!l)
         return;
     JS_FreeValueRT(rt, l->of);
-    pool_put(j->p->mem, l);
+    pool_put(engine.mem, l);
 }
 
 static void looks_mark(JSRuntime *rt, JSValueConst v, JS_MarkFunc *mark)
 {
-    const looks *l = (const looks *)JS_GetOpaque(v, ((scripts *)JS_GetRuntimeOpaque(rt))->style_class);
+    const looks *l = (const looks *)JS_GetOpaque(v, engine.style_class);
     if (l)
         JS_MarkValue(rt, l->of, mark);
 }
@@ -1924,12 +2072,12 @@ static void looks_mark(JSRuntime *rt, JSValueConst v, JS_MarkFunc *mark)
 METHOD(looks_new_of)
 {
     SELF(argv[0]);
-    looks *l = (looks *)pool_clear(p->mem, sizeof(looks));
+    looks *l = (looks *)pool_clear(engine.mem, sizeof(looks));
     if (!l)
         return JS_ThrowOutOfMemory(ctx);
-    JSValue v = JS_NewObjectProtoClass(ctx, j->of_style, j->style_class);
+    JSValue v = JS_NewObjectProtoClass(ctx, j->of_style, engine.style_class);
     if (JS_IsException(v)) {
-        pool_put(p->mem, l);
+        pool_put(engine.mem, l);
         return v;
     }
     l->of = JS_DupValue(ctx, argv[0]);
@@ -1974,11 +2122,11 @@ static int looks_set(JSContext *ctx, JSValueConst v, JSAtom prop, JSValueConst v
         if (!to && !JS_IsNull(value))
             r = -1;
         else if (!all)
-            style_write(scripts_of(ctx), l, what, to ? to : "", false);
+            style_write(l, what, to ? to : "", false);
         else if (!l->computed)
-            attribute_set(scripts_of(ctx)->p, l->n, N_style, to ? to : "");
+            attribute_set(l->n->page, l->n, N_style, to ? to : "");
         JS_FreeCString(ctx, to);
-        settle(scripts_of(ctx));
+        settle(l->n->page->js);
     } else {
         r = JS_DefinePropertyValue(ctx, v, prop, JS_DupValue(ctx, value), JS_PROP_C_W_E);
     }
@@ -2010,14 +2158,14 @@ static JSValue style_method(JSContext *ctx, JSValueConst self, int argc, JSValue
     } else if (what == 2) {             /* setProperty */
         v = argc > 1 && !JS_IsNull(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
         const char *how = argc > 2 && JS_IsString(argv[2]) ? JS_ToCString(ctx, argv[2]) : NULL;
-        style_write(scripts_of(ctx), l, name_, v ? v : "", how && *how);
+        style_write(l, name_, v ? v : "", how && *how);
         JS_FreeCString(ctx, how);
         JS_FreeCString(ctx, v);
     } else {                            /* removeProperty */
         r = style_read(ctx, l, name_, false);
-        style_write(scripts_of(ctx), l, name_, "", false);
+        style_write(l, name_, "", false);
     }
-    settle(scripts_of(ctx));
+    settle(l->n->page->js);
     return r;
 }
 
@@ -2095,13 +2243,14 @@ static JSValue made(JSContext *ctx, node *n)
 
 METHOD(m_element)
 {
-    const name what = name_arg(ctx, argv[0], true);
-    const char *t = name_text(scripts_of(ctx)->p, what);
+    page *const p = scripts_of(ctx)->p;
+    const name what = name_arg(ctx, p, argv[0], true);
+    const char *t = name_text(p, what);
     if (!what || !((*t >= 'a' && *t <= 'z') || (uint8_t)*t >= 0x80 || *t == '_') || t[until(t, " <>/\"'=")])
         return bad(ctx, "InvalidCharacterError", "not a name for an element");
     if (what == N_svg)
-        scripts_of(ctx)->p->drawings = true;
-    return made(ctx, node_new(scripts_of(ctx)->p, ELEMENT, what));
+        p->drawings = true;
+    return made(ctx, node_new(p, ELEMENT, what));
 }
 
 static JSValue new_text(JSContext *ctx, JSValueConst v, int type)
@@ -2141,7 +2290,7 @@ METHOD(m_parse)
     if (!t)
         return JS_EXCEPTION;
     const bool runs = argc > 2 && JS_ToBool(ctx, argv[2]) > 0;
-    node *f = fragment_of(j->p, t, (uint32_t)len, argc > 1 ? node_of(j, argv[1]) : NULL,
+    node *f = fragment_of(j->p, t, (uint32_t)len, argc > 1 ? node_of(argv[1]) : NULL,
                           !runs ? RAN_DONE : j->phase == RUNNING ? RAN_PAGE : RAN_NOT);
     JS_FreeCString(ctx, t);
     return made(ctx, f);
@@ -2183,8 +2332,8 @@ METHOD(m_by_id)
 METHOD(m_names)
 {
     scripts *j = scripts_of(ctx);
-    JSValue v = JS_NewObjectProtoClass(ctx, argv[1], j->names_class);
-    if (!JS_IsException(v) && !JS_IsNull(argv[0]))
+    JSValue v = JS_NewObjectProtoClass(ctx, argv[1], JS_IsNull(argv[0]) ? engine.window_class : engine.names_class);
+    if (!JS_IsException(v))
         JS_SetOpaque(v, j);
     return v;
 }
@@ -2266,8 +2415,8 @@ METHOD(m_rect)
     SELF(argv[0]);
     int view[6];
     RECT r;
-    host_layout();
-    host_view(view);
+    host_layout(p);
+    host_view(p, view);
     node_rect(p, n, &r);
     const bool there = r.right > r.left || r.bottom > r.top || r.top || r.left;
     const int of[4] = { there ? r.left - view[2] : 0, there ? r.top - view[3] : 0, r.right - r.left, r.bottom - r.top };
@@ -2305,8 +2454,8 @@ METHOD(m_size)
     JS_ToInt32(ctx, &what, argv[1]);
     if (n->type != ELEMENT || !in_document(n))
         return JS_NewInt32(ctx, 0);
-    host_layout();
-    host_view(view);
+    host_layout(p);
+    host_view(p, view);
     node_rect(p, n, &r);
     const box *b = box_of(p, n);
     const bool whole = n == p->html;
@@ -2338,8 +2487,8 @@ METHOD(m_at_point)
     target t;
     JS_ToInt32(ctx, &x, argv[0]);
     JS_ToInt32(ctx, &y, argv[1]);
-    host_layout();
-    host_view(view);
+    host_layout(j->p);
+    host_view(j->p, view);
     if (x < 0 || y < 0 || x >= view[0] || y >= view[1])
         return JS_NULL;
     page_at(j->p, x + view[2], y + view[3], &t);
@@ -2349,7 +2498,7 @@ METHOD(m_at_point)
 METHOD(m_view)
 {
     int view[6];
-    host_view(view);
+    host_view(scripts_of(ctx)->p, view);
     JSValue all = JS_NewArray(ctx);
     for (uint32_t i = 0; i < 6; i++)
         JS_SetPropertyUint32(ctx, all, i, JS_NewInt32(ctx, view[i]));
@@ -2361,8 +2510,8 @@ METHOD(m_scroll)
     double x = 0, y = 0;
     JS_ToFloat64(ctx, &x, argv[0]);
     JS_ToFloat64(ctx, &y, argv[1]);
-    host_layout();
-    host_scroll((int)(x > -1e6 && x < 1e6 ? x : 0), (int)(y > -1e8 && y < 1e8 ? y : 0));
+    host_layout(scripts_of(ctx)->p);
+    host_scroll(scripts_of(ctx)->p, (int)(x > -1e6 && x < 1e6 ? x : 0), (int)(y > -1e8 && y < 1e8 ? y : 0));
     return JS_UNDEFINED;
 }
 
@@ -2370,21 +2519,20 @@ METHOD(m_reveal)
 {
     SELF(argv[0]);
     RECT r;
-    host_layout();
+    host_layout(p);
     node_rect(p, n, &r);
     int view[6];
-    host_view(view);
+    host_view(p, view);
     if (in_document(n) && (r.top < view[3] || r.bottom > view[3] + view[1]))
-        host_scroll(view[2], r.top);
+        host_scroll(p, view[2], r.top);
     return JS_UNDEFINED;
 }
 
 METHOD(m_focus)
 {
-    scripts *j = scripts_of(ctx);
-    node *n = node_of(j, argv[0]);
+    node *n = node_of(argv[0]);
     if (!n || (in_document(n) && n->type == ELEMENT))
-        host_focus(n);
+        host_focus(n ? n->page : scripts_of(ctx)->p, n);
     return JS_UNDEFINED;
 }
 
@@ -2435,7 +2583,7 @@ METHOD(m_submit)
 {
     SELF(argv[0]);
     if (is(n, N_form))
-        host_submit(n, argc > 1 ? node_of(j, argv[1]) : NULL);
+        host_submit(n, argc > 1 ? node_of(argv[1]) : NULL);
     return JS_UNDEFINED;
 }
 
@@ -2450,7 +2598,7 @@ METHOD(m_reset)
 METHOD(m_form_data)
 {
     SELF(argv[0]);
-    node *by = argc > 1 ? node_of(j, argv[1]) : NULL;
+    node *by = argc > 1 ? node_of(argv[1]) : NULL;
     char *t = is(n, N_form) ? form_data(p, n, by ? node_field(by) : NULL, DOS_NET_UTF8) : NULL;
     JSValue r = JS_NewString(ctx, t ? t : "");
     free(t);
@@ -2497,19 +2645,19 @@ METHOD(m_dialog)
 
 METHOD(m_titled)
 {
-    host_titled();
+    host_titled(scripts_of(ctx)->p);
     return JS_UNDEFINED;
 }
 
 METHOD(m_quirks) { return JS_NewBool(ctx, scripts_of(ctx)->p->quirks); }
-METHOD(m_url) { return JS_NewString(ctx, host_url()); }
-METHOD(m_base) { return JS_NewString(ctx, host_base()); }
-METHOD(m_referrer) { return JS_NewString(ctx, host_referrer()); }
+METHOD(m_url) { return JS_NewString(ctx, host_url(scripts_of(ctx)->p)); }
+METHOD(m_base) { return JS_NewString(ctx, host_base(scripts_of(ctx)->p)); }
+METHOD(m_referrer) { return JS_NewString(ctx, host_referrer(scripts_of(ctx)->p)); }
 METHOD(m_agent) { return JS_NewString(ctx, host_agent()); }
 
 METHOD(m_cookies)
 {
-    char *t = host_cookies();
+    char *t = host_cookies(scripts_of(ctx)->p);
     JSValue r = JS_NewString(ctx, t ? t : "");
     free(t);
     return r;
@@ -2519,7 +2667,7 @@ METHOD(m_cookie)
 {
     const char *t = JS_ToCString(ctx, argv[0]);
     if (t)
-        host_cookie(t);
+        host_cookie(scripts_of(ctx)->p, t);
     JS_FreeCString(ctx, t);
     return JS_UNDEFINED;
 }
@@ -2528,14 +2676,14 @@ METHOD(m_go)
 {
     const char *t = JS_ToCString(ctx, argv[0]);
     if (t)
-        host_go(t, argc > 1 && JS_ToBool(ctx, argv[1]) > 0);
+        host_go(scripts_of(ctx)->p, t, argc > 1 && JS_ToBool(ctx, argv[1]) > 0);
     JS_FreeCString(ctx, t);
     return JS_UNDEFINED;
 }
 
 METHOD(m_reload)
 {
-    host_reload();
+    host_reload(scripts_of(ctx)->p);
     return JS_UNDEFINED;
 }
 
@@ -2548,13 +2696,13 @@ METHOD(m_back)
 }
 
 METHOD(m_visits) { return JS_NewInt32(ctx, host_visits()); }
-METHOD(m_state) { return text_value(scripts_of(ctx), host_state()); }
+METHOD(m_state) { return text_value(scripts_of(ctx), host_state(scripts_of(ctx)->p)); }
 
 METHOD(m_put_state)
 {
     const char *url = JS_ToCString(ctx, argv[0]), *state = JS_IsNull(argv[1]) ? NULL : JS_ToCString(ctx, argv[1]);
     if (url)
-        host_put_state(url, state, JS_ToBool(ctx, argv[2]) > 0);
+        host_put_state(scripts_of(ctx)->p, url, state, JS_ToBool(ctx, argv[2]) > 0);
     JS_FreeCString(ctx, state);
     JS_FreeCString(ctx, url);
     return JS_UNDEFINED;
@@ -2669,7 +2817,7 @@ METHOD(m_decode)
     }
     if (charset <= DOS_NET_UTF8)
         return JS_NewStringLen(ctx, (const char *)from, len);
-    pool *mem = scripts_of(ctx)->p->mem;
+    pool *mem = engine.mem;
     char *to = (char *)pool_get(mem, len * 3 + 1), *at = to;
     if (!to)
         return JS_ThrowOutOfMemory(ctx);
@@ -2720,11 +2868,11 @@ METHOD(m_request)
     JSValue v = JS_UNDEFINED;
     if (method && url && head && type) {
         if (id) {
-            host_request(&r);
+            host_request(scripts_of(ctx)->p, &r);
         } else {
             reply a;
             memset(&a, 0, sizeof(a));
-            host_request_now(&r, &a);
+            host_request_now(scripts_of(ctx)->p, &r, &a);
             v = JS_NewArray(ctx);
             JS_SetPropertyUint32(ctx, v, 0, JS_NewUint32(ctx, a.status));
             JS_SetPropertyUint32(ctx, v, 1, JS_NewString(ctx, a.url ? a.url : ""));
@@ -2747,7 +2895,7 @@ METHOD(m_cancel)
 {
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    host_cancel(id);
+    host_cancel(scripts_of(ctx)->p, id);
     return JS_UNDEFINED;
 }
 
@@ -2758,7 +2906,7 @@ METHOD(m_stored)
     uint32_t count = 0;
     JS_ToInt32(ctx, &kind, argv[0]);
     JSValue all = JS_NewArray(ctx);
-    for (const void *at = NULL; (at = host_stored(kind, at, &key, &value)) != NULL; ) {
+    for (const void *at = NULL; (at = host_stored(scripts_of(ctx)->p, kind, at, &key, &value)) != NULL; ) {
         JSValue pair = JS_NewArray(ctx);
         JS_SetPropertyUint32(ctx, pair, 0, JS_NewString(ctx, key));
         JS_SetPropertyUint32(ctx, pair, 1, JS_NewString(ctx, value));
@@ -2772,11 +2920,185 @@ METHOD(m_store)
     int32_t kind = 0;
     JS_ToInt32(ctx, &kind, argv[0]);
     const char *key = JS_ToCString(ctx, argv[1]), *value = JS_IsNull(argv[2]) ? NULL : JS_ToCString(ctx, argv[2]);
-    const bool ok = key && host_store(kind, key, value);
+    const bool ok = key && host_store(scripts_of(ctx)->p, kind, key, value);
     JS_FreeCString(ctx, value);
     JS_FreeCString(ctx, key);
     return JS_NewBool(ctx, ok);
 }
+
+/* ---- windows: each has a number, that of the page itself is 1 ---- */
+
+static int window_number(const page *p) { return p->frame ? p->frame->number : 1; }
+
+static frame *frame_numbered(page *top, int number)
+{
+    for (page *p = top; p; p = page_next(top, p))
+        for (frame *f = p->frames; f; f = f->next)
+            if (f->number == number)
+                return f;
+    return NULL;
+}
+
+/* False: there is no such window (any more). *f: NULL if it is that of the page itself. */
+static bool window_find(JSContext *ctx, JSValueConst v, frame **f)
+{
+    int32_t number = 0;
+    JS_ToInt32(ctx, &number, v);
+    *f = number == 1 ? NULL : frame_numbered(page_top(scripts_of(ctx)->p), number);
+    return number == 1 || *f;
+}
+
+/* $.frame_of(element): the number of its window, 0 none */
+METHOD(m_frame_of)
+{
+    SELF(argv[0]);
+    const frame *f = node_frame(n);
+    return JS_NewInt32(ctx, f ? f->number : 0);
+}
+
+static bool start(page *p);
+
+/* $.window(number): the window itself, or null: a page from elsewhere is in it */
+METHOD(m_window)
+{
+    page *const own = scripts_of(ctx)->p;
+    frame *f;
+    if (!window_find(ctx, argv[0], &f))
+        return JS_UNDEFINED;
+    page *p = f ? f->p ? f->p : host_frame_blank(f) : page_top(own);
+    if (!p || !host_same(own, p))
+        return JS_NULL;
+    if (!p->js) {
+        p->scripts_on = host_scripts(p);        /* its own ones go on then */
+        if (!start(p))
+            return JS_NULL;
+    }
+    if (p->js->stopped)
+        return JS_NULL;
+    return JS_GetGlobalObject(p->js->ctx);
+}
+
+/* $.about(number, what): -4 how many frames are in it, -3 its name, -2 whether it is
+ * there, -1 the number of the window it is in, n that of the frame n in it, 0 none */
+METHOD(m_about)
+{
+    page *const own = scripts_of(ctx)->p;
+    frame *f;
+    int32_t what = 0;
+    JS_ToInt32(ctx, &what, argv[1]);
+    const bool there = window_find(ctx, argv[0], &f);
+    if (what == -2)
+        return JS_NewBool(ctx, there);
+    if (what == -3)
+        return JS_NewString(ctx, there ? host_name(f) : "");
+    if (!there)
+        return JS_NewInt32(ctx, 0);
+    if (what == -1)
+        return JS_NewInt32(ctx, f ? window_number(f->up) : 1);
+    const page *p = f ? f->p : page_top(own);
+    int count = 0;
+    for (const frame *m = p ? p->frames : NULL; m; m = m->next)
+        if (count++ == what)
+            return JS_NewInt32(ctx, m->number);
+    return JS_NewInt32(ctx, what == -4 ? count : 0);
+}
+
+/* $.called(name): the number of the frame of this page with the name, 0 none */
+METHOD(m_called)
+{
+    const page *p = scripts_of(ctx)->p;
+    const char *t = JS_ToCString(ctx, argv[0]);
+    int number = 0;
+    for (const frame *f = t && *t ? p->frames : NULL; f && !number; f = f->next)
+        if (!strcmp(host_name(f), t))
+            number = f->number;
+    JS_FreeCString(ctx, t);
+    return JS_NewInt32(ctx, number);
+}
+
+/* What is to be read by the page of a message, when nothing else runs */
+static JSValue mail_add(JSContext *ctx, int to, int port, JSValueConst data, const char *wanted, JSValueConst ports)
+{
+    page *const own = scripts_of(ctx)->p;
+    mail *m = (mail *)pool_clear(engine.mem, sizeof(mail)), **at = &engine.mails;
+    size_t len = 0;
+    uint8_t *t = m ? JS_WriteObject(ctx, &len, data, JS_WRITE_OBJ_REFERENCE) : NULL;
+    const char *given = t ? JS_ToCString(ctx, ports) : NULL;
+    if (!given) {
+        js_free(ctx, t);
+        pool_put(engine.mem, m);
+        return m ? JS_EXCEPTION : JS_ThrowOutOfMemory(ctx);
+    }
+    m->to = to;
+    m->port = port;
+    m->from = window_number(own);
+    m->data = t;
+    m->len = len;
+    m->origin = own_text(host_origin(own));
+    m->wanted = own_text(wanted);
+    m->ports = own_text(given);
+    JS_FreeCString(ctx, given);
+    while (*at)
+        at = &(*at)->next;
+    *at = m;
+    return JS_UNDEFINED;
+}
+
+static void mail_drop(mail *m)
+{
+    pool_put(engine.mem, m->origin);
+    pool_put(engine.mem, m->wanted);
+    pool_put(engine.mem, m->ports);
+    js_free_rt(engine.rt, m->data);     /* the engine has a memory of its own in ours */
+    pool_put(engine.mem, m);
+}
+
+/* $.post(number, data, the origin it is for or "*", ports: "own,other own,other") */
+METHOD(m_post)
+{
+    int32_t to = 0;
+    JS_ToInt32(ctx, &to, argv[0]);
+    const char *t = JS_ToCString(ctx, argv[2]);
+    JSValue r = t ? mail_add(ctx, to, 0, argv[1], !strcmp(t, "/") ? host_origin(scripts_of(ctx)->p) : t, argv[3]) :
+                JS_EXCEPTION;
+    JS_FreeCString(ctx, t);
+    return r;
+}
+
+/* $.port_post(the number of the port that is to have it, data, ports) */
+METHOD(m_port_post)
+{
+    int32_t port = 0;
+    JS_ToInt32(ctx, &port, argv[0]);
+    return mail_add(ctx, 0, port, argv[1], "*", argv[2]);
+}
+
+METHOD(m_next_number) { return JS_NewInt32(ctx, ++engine.numbers); }
+
+/* $.send(number, address, instead of the page there): another page for a window */
+METHOD(m_send)
+{
+    frame *f;
+    if (!window_find(ctx, argv[0], &f))
+        return JS_UNDEFINED;
+    const char *t = JS_ToCString(ctx, argv[1]);
+    char *full = t ? host_join(scripts_of(ctx)->p, t) : NULL;
+    if (full)
+        host_frame_go(f, full, JS_ToBool(ctx, argv[2]) > 0, scripts_of(ctx)->p);
+    free(full);
+    JS_FreeCString(ctx, t);
+    return JS_UNDEFINED;
+}
+
+/* window.frameElement */
+METHOD(m_holder)
+{
+    page *const own = scripts_of(ctx)->p;
+    const frame *f = own->frame;
+    return f && f->n && host_same(own, f->up) && f->up->js ? wrap(f->up->js, f->n) : JS_NULL;
+}
+
+METHOD(m_origin) { return JS_NewString(ctx, host_origin(scripts_of(ctx)->p)); }
 
 /* $.content(template): what is in it, taken out of it */
 METHOD(m_content)
@@ -2788,32 +3110,45 @@ METHOD(m_content)
     return made(ctx, f);
 }
 
-static const JSCFunctionListEntry tools[] = {
-    JS_CFUNC_DEF("install", 2, m_install), JS_CFUNC_DEF("reflect", 2, m_reflect), JS_CFUNC_DEF("proto", 2, m_proto),
-    JS_CFUNC_DEF("element", 1, m_element), JS_CFUNC_DEF("text", 1, m_text), JS_CFUNC_DEF("comment", 1, m_comment),
-    JS_CFUNC_DEF("fragment", 0, m_fragment), JS_CFUNC_DEF("new_document", 0, m_new_document),
-    JS_CFUNC_DEF("parse", 3, m_parse), JS_CFUNC_DEF("html", 2, m_html), JS_CFUNC_DEF("part", 2, m_part),
-    JS_CFUNC_DEF("by_id", 2, m_by_id), JS_CFUNC_DEF("names", 2, m_names), JS_CFUNC_DEF("has_class", 2, m_has_class),
-    JS_CFUNC_DEF("style", 2, looks_new_of), JS_CFUNC_DEF("inner_text", 1, m_inner_text),
-    JS_CFUNC_DEF("rect", 1, m_rect), JS_CFUNC_DEF("size", 2, m_size), JS_CFUNC_DEF("offset_parent", 1, m_offset_parent),
-    JS_CFUNC_DEF("at_point", 2, m_at_point), JS_CFUNC_DEF("view", 0, m_view), JS_CFUNC_DEF("scroll", 2, m_scroll),
-    JS_CFUNC_DEF("reveal", 1, m_reveal), JS_CFUNC_DEF("focus", 1, m_focus), JS_CFUNC_DEF("focused", 0, m_focused),
-    JS_CFUNC_DEF("picture", 1, m_picture), JS_CFUNC_DEF("active", 1, m_active), JS_CFUNC_DEF("activate", 1, m_activate),
-    JS_CFUNC_DEF("radio", 1, m_radio), JS_CFUNC_DEF("submit", 2, m_submit), JS_CFUNC_DEF("reset", 1, m_reset),
-    JS_CFUNC_DEF("form_data", 2, m_form_data), JS_CFUNC_DEF("log", 1, m_log), JS_CFUNC_DEF("say", 1, m_say),
-    JS_CFUNC_DEF("dialog", 3, m_dialog), JS_CFUNC_DEF("titled", 0, m_titled), JS_CFUNC_DEF("quirks", 0, m_quirks),
-    JS_CFUNC_DEF("url", 0, m_url), JS_CFUNC_DEF("base", 0, m_base), JS_CFUNC_DEF("referrer", 0, m_referrer),
-    JS_CFUNC_DEF("agent", 0, m_agent), JS_CFUNC_DEF("cookies", 0, m_cookies), JS_CFUNC_DEF("cookie", 1, m_cookie),
-    JS_CFUNC_DEF("go", 2, m_go), JS_CFUNC_DEF("reload", 0, m_reload), JS_CFUNC_DEF("back", 1, m_back),
-    JS_CFUNC_DEF("visits", 0, m_visits), JS_CFUNC_DEF("state", 0, m_state), JS_CFUNC_DEF("put_state", 3, m_put_state),
-    JS_CFUNC_DEF("now", 0, m_now), JS_CFUNC_DEF("wake", 1, m_wake), JS_CFUNC_DEF("watch", 1, m_watch),
-    JS_CFUNC_DEF("observe", 1, m_observe), JS_CFUNC_DEF("customs", 1, m_customs),
-    JS_CFUNC_DEF("supports", 1, m_supports), JS_CFUNC_DEF("media", 1, m_media),
-    JS_CFUNC_DEF("sheet_text", 2, m_sheet_text), JS_CFUNC_DEF("sheet_there", 1, m_sheet_there),
-    JS_CFUNC_DEF("encode", 1, m_encode), JS_CFUNC_DEF("decode", 2, m_decode), JS_CFUNC_DEF("data", 1, m_data),
-    JS_CFUNC_DEF("request", 7, m_request), JS_CFUNC_DEF("cancel", 1, m_cancel), JS_CFUNC_DEF("stored", 1, m_stored),
-    JS_CFUNC_DEF("store", 3, m_store), JS_CFUNC_DEF("content", 1, m_content)
-};
+#define TOOLS(T) \
+    T("install", 2, m_install) T("reflect", 2, m_reflect) T("proto", 2, m_proto) T("element", 1, m_element) \
+    T("text", 1, m_text) T("comment", 1, m_comment) T("fragment", 0, m_fragment) \
+    T("new_document", 0, m_new_document) T("parse", 3, m_parse) T("html", 2, m_html) T("part", 2, m_part) \
+    T("by_id", 2, m_by_id) T("names", 2, m_names) T("has_class", 2, m_has_class) T("style", 2, looks_new_of) \
+    T("inner_text", 1, m_inner_text) T("rect", 1, m_rect) T("size", 2, m_size) \
+    T("offset_parent", 1, m_offset_parent) T("at_point", 2, m_at_point) T("view", 0, m_view) \
+    T("scroll", 2, m_scroll) T("reveal", 1, m_reveal) T("focus", 1, m_focus) T("focused", 0, m_focused) \
+    T("picture", 1, m_picture) T("active", 1, m_active) T("activate", 1, m_activate) T("radio", 1, m_radio) \
+    T("submit", 2, m_submit) T("reset", 1, m_reset) T("form_data", 2, m_form_data) T("log", 1, m_log) \
+    T("say", 1, m_say) T("dialog", 3, m_dialog) T("titled", 0, m_titled) T("quirks", 0, m_quirks) \
+    T("url", 0, m_url) T("base", 0, m_base) T("referrer", 0, m_referrer) T("agent", 0, m_agent) \
+    T("cookies", 0, m_cookies) T("cookie", 1, m_cookie) T("go", 2, m_go) T("reload", 0, m_reload) \
+    T("back", 1, m_back) T("visits", 0, m_visits) T("state", 0, m_state) T("put_state", 3, m_put_state) \
+    T("now", 0, m_now) T("wake", 1, m_wake) T("watch", 1, m_watch) T("observe", 1, m_observe) \
+    T("customs", 1, m_customs) T("supports", 1, m_supports) T("media", 1, m_media) \
+    T("sheet_text", 2, m_sheet_text) T("sheet_there", 1, m_sheet_there) T("encode", 1, m_encode) \
+    T("decode", 2, m_decode) T("data", 1, m_data) T("request", 7, m_request) T("cancel", 1, m_cancel) \
+    T("stored", 1, m_stored) T("store", 3, m_store) T("content", 1, m_content) T("frame_of", 1, m_frame_of) \
+    T("window", 1, m_window) T("about", 2, m_about) T("called", 1, m_called) T("post", 4, m_post) \
+    T("port_post", 3, m_port_post) T("next_number", 0, m_next_number) T("send", 3, m_send) \
+    T("holder", 0, m_holder) T("origin", 0, m_origin)
+
+/* They are all called by way of tool(): functions of a frame that has gone may
+ * be left somewhere, and there is nothing any more that they could work on */
+#define TOOL_NUMBER(name, count, f) TOOL_##f,
+#define TOOL_CALL(name, count, f) f,
+#define TOOL_ENTRY(name, count, f) JS_CFUNC_MAGIC_DEF(name, count, tool, TOOL_##f),
+enum { TOOLS(TOOL_NUMBER) TOOL_COUNT };
+static JSCFunction *const tool_calls[] = { TOOLS(TOOL_CALL) };
+
+static JSValue tool(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int which)
+{
+    if (scripts_of(ctx)->gone)
+        return JS_ThrowTypeError(ctx, "the page of this function has gone");
+    return tool_calls[which](ctx, self, argc, argv);
+}
+
+static const JSCFunctionListEntry tools[] = { TOOLS(TOOL_ENTRY) };
 
 /* What of the prototypes is here: $.install(kind, prototype) */
 static const JSCFunctionListEntry of_node[] = {
@@ -3027,9 +3362,12 @@ METHOD(m_reflect)
  * <script type=importmap> says */
 static char *module_name(JSContext *ctx, const char *base, const char *what, void *opaque)
 {
-    scripts *j = (scripts *)opaque;
+    scripts *j = scripts_of(ctx);
     char *full = NULL, *r;
-    if (*what == '.' || *what == '/' || what[until(what, ":")]) {
+    (void)opaque;
+    if (j->gone) {
+        full = NULL;
+    } else if (*what == '.' || *what == '/' || what[until(what, ":")]) {
         full = host_join_to(base, what);
     } else if (!JS_IsUndefined(j->import_map)) {
         /* "lib" by itself, "lib/part" by the longest beginning that ends with '/' */
@@ -3043,7 +3381,7 @@ static char *module_name(JSContext *ctx, const char *base, const char *what, voi
             if (len && len > best && (same || (key[len - 1] == '/' && !strncmp(key, what, len)))) {
                 JSValue v = JS_GetProperty(ctx, j->import_map, all[i].atom);
                 const char *to = JS_ToCString(ctx, v);
-                char *joined = to ? host_join(to) : NULL;
+                char *joined = to ? host_join(j->p, to) : NULL;
                 if (joined) {
                     char *whole = (char *)malloc(strlen(joined) + strlen(what) + 1);
                     if (whole) {
@@ -3084,7 +3422,7 @@ static JSModuleDef *module_load(JSContext *ctx, const char *name, void *opaque)
     uint32_t len;
     const char *from;
     (void)opaque;
-    const char *t = host_text(name, &len, &from);
+    const char *t = host_text(scripts_of(ctx)->p, name, &len, &from);
     if (!t) {
         JS_ThrowTypeError(ctx, "the module %.300s has not come", name);
         return NULL;
@@ -3102,14 +3440,15 @@ static JSModuleDef *module_load(JSContext *ctx, const char *name, void *opaque)
 static void module_import(JSContext *ctx, const char *base, const char *what, JSValue token, JSValueConst with,
                           void *opaque)
 {
-    scripts *j = (scripts *)opaque;
-    import *i = (import *)pool_clear(j->p->mem, sizeof(import)), **at = &j->imports;
+    scripts *j = scripts_of(ctx);
+    import *i = (import *)pool_clear(engine.mem, sizeof(import)), **at = &j->imports;
     (void)with;
+    (void)opaque;
     if (i) {
-        i->base = keep(j->p, base, (uint32_t)strlen(base));
-        i->name = keep(j->p, what, (uint32_t)strlen(what));
+        i->base = own_text(base);
+        i->name = own_text(what);
     }
-    if (!i || !i->base || !i->name) {
+    if (!i || !i->base || !i->name || j->gone) {
         JS_ThrowOutOfMemory(ctx);
         JS_FinishDynamicImport(ctx, token, JS_EXCEPTION, JS_GetException(ctx));
         return;
@@ -3122,7 +3461,10 @@ static void module_import(JSContext *ctx, const char *base, const char *what, JS
 
 static void refused(JSContext *ctx, JSValueConst promise, JSValueConst reason, bool handled, void *opaque)
 {
-    scripts *j = (scripts *)opaque;
+    scripts *j = scripts_of(ctx);
+    (void)opaque;
+    if (JS_IsUndefined(j->tools))
+        return;
     JSValue args[3] = { JS_DupValue(ctx, promise), JS_DupValue(ctx, reason), JS_NewBool(ctx, handled) };
     JSValue r = call(j, "rejected", 3, args);
     if (JS_IsException(r))
@@ -3156,6 +3498,42 @@ static void ran(scripts *j, JSValue r, const char *from)
         JS_FreeValue(j->ctx, r);
 }
 
+/* Scripts from files are kept as compiled while there is memory: a frame often has
+ * the same ones as the page, and they have functions of their own then, but the
+ * code of these is only there once */
+static void codes_drop(void)
+{
+    while (engine.codes) {
+        code *c = engine.codes;
+        engine.codes = c->next;
+        JS_FreeValueRT(engine.rt, c->f);
+        pool_put(engine.mem, c->from);
+        pool_put(engine.mem, c);
+    }
+}
+
+static JSValue run_shared(scripts *j, const char *text, uint32_t len, const char *from)
+{
+    const uint32_t hash = text_hash(text);
+    for (const code *c = engine.codes; c; c = c->next)
+        if (c->hash == hash && c->len == len && !strcmp(c->from, from))
+            return JS_EvalFunction(j->ctx, JS_DupValue(j->ctx, c->f));
+    JSValue f = JS_Eval(j->ctx, text, len, from, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(f))
+        return f;
+    code *c = JS_IsCodeShareable(f) ? (code *)pool_clear(engine.mem, sizeof(code)) : NULL;
+    if (c && (c->from = own_text(from)) != NULL) {
+        c->hash = hash;
+        c->len = len;
+        c->f = JS_DupValue(j->ctx, f);
+        c->next = engine.codes;
+        engine.codes = c;
+    } else {
+        pool_put(engine.mem, c);
+    }
+    return JS_EvalFunction(j->ctx, f);
+}
+
 /* A script with its text; `at`: its object. from: NULL, it stands in the page. */
 static void run(scripts *j, JSValueConst at, int kind, const char *text, uint32_t len, const char *from)
 {
@@ -3167,15 +3545,15 @@ static void run(scripts *j, JSValueConst at, int kind, const char *text, uint32_
         return;
     }
     if (kind == MODULE) {
-        char *name_ = (char *)malloc(strlen(host_url()) + 32);
+        char *name_ = (char *)malloc(strlen(host_url(j->p)) + 32);
         if (!name_)
             return;
-        strcpy(name_, host_url());
+        strcpy(name_, host_url(j->p));
         name_[until(name_, "#")] = 0;
         sprintf(name_ + strlen(name_), "#script-%d", ++j->modules);
         JSValue v = JS_Eval(ctx, text, len, name_, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
         if (!JS_IsException(v)) {
-            module_meta(ctx, (JSModuleDef *)JS_VALUE_GET_PTR(v), host_url());
+            module_meta(ctx, (JSModuleDef *)JS_VALUE_GET_PTR(v), host_url(j->p));
             v = JS_EvalFunction(ctx, v);
         }
         ran(j, v, NULL);
@@ -3183,9 +3561,10 @@ static void run(scripts *j, JSValueConst at, int kind, const char *text, uint32_
     } else {
         JSValue v = JS_DupValue(ctx, at);
         tell(j, "script", 1, &v);
-        ran(j, JS_Eval(ctx, text, len, from ? from : host_url(), JS_EVAL_TYPE_GLOBAL), from);
+        ran(j, from && engine.shares ? run_shared(j, text, len, from) :
+               JS_Eval(ctx, text, len, from ? from : host_url(j->p), JS_EVAL_TYPE_GLOBAL), from);
         v = JS_NULL;
-        if (!j->interrupted)
+        if (!engine.interrupted)
             tell(j, "script", 1, &v);
     }
 }
@@ -3216,7 +3595,7 @@ static void settle(scripts *j)
 {
     while (j->queue) {
         later *l = j->queue;
-        node *n = node_of(j, l->node);
+        node *n = node_of(l->node);
         j->queue = l->next;
         if (!j->queue)
             j->queue_end = &j->queue;
@@ -3235,12 +3614,12 @@ static void settle(scripts *j)
             continue;
         } else if (n && n->x && n->x->ran == RAN_NOT && in_document(n) && n->first) {
             run_here(j, l->node, n);
-            release(j, l->node);
+            release(l->node);
         } else {
-            release(j, l->node);
+            release(l->node);
         }
-        pool_put(j->p->mem, l);
-        if (j->interrupted)
+        pool_put(engine.mem, l);
+        if (engine.interrupted)
             break;
     }
 }
@@ -3267,13 +3646,12 @@ static bool wants_scripts(page *p)
     return wants;
 }
 
-static JSClassID class_new(scripts *j, const char *what, JSClassFinalizer *gone, JSClassGCMark *mark,
-                           JSClassExoticMethods *exotic)
+static JSClassID class_new(const char *what, JSClassFinalizer *gone, JSClassGCMark *mark, JSClassExoticMethods *exotic)
 {
     JSClassID id = 0;
     const JSClassDef def = { what, gone, mark, NULL, exotic };
-    JS_NewClassID(j->rt, &id);
-    JS_NewClass(j->rt, id, &def);
+    JS_NewClassID(engine.rt, &id);
+    JS_NewClass(engine.rt, id, &def);
     return id;
 }
 
@@ -3290,14 +3668,14 @@ bool js_drop(void)
     return was;
 }
 
-static JSValue prelude_run(JSContext *ctx)
+static JSValue prelude_read(JSContext *ctx)
 {
     if (compiled) {
         uint8_t *const t = compiled;
         compiled = NULL;                /* js_drop() may come while it is read */
         JSValue f = JS_ReadObject(ctx, t, compiled_len, JS_READ_OBJ_BYTECODE);
         compiled = t;
-        return JS_IsException(f) ? f : JS_EvalFunction(ctx, f);
+        return f;
     }
     JSValue f = JS_Eval(ctx, prelude, strlen(prelude), "WinWeb", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
     if (JS_IsException(f))
@@ -3311,7 +3689,139 @@ static JSValue prelude_run(JSContext *ctx)
         compiled_len = len;
     }
     js_free(ctx, t);
+    return f;
+}
+
+static JSValue prelude_run(JSContext *ctx)
+{
+    JSValue f = engine.has_prelude ? JS_DupValue(ctx, engine.prelude) : prelude_read(ctx);
+    if (JS_IsException(f))
+        return f;
+    if (engine.shares && !engine.has_prelude && JS_IsCodeShareable(f)) {
+        engine.prelude = JS_DupValue(ctx, f);
+        engine.has_prelude = true;
+    }
     return JS_EvalFunction(ctx, f);
+}
+
+/* A context has an object of this class for itself: it goes with it */
+static void holder_gone(JSRuntime *rt, JSValueConst v)
+{
+    scripts *j = (scripts *)JS_GetOpaque(v, engine.holder_class);
+    (void)rt;
+    if (j)
+        j->over = true;
+}
+
+static bool engine_start(page *top)
+{
+    if (engine.rt)
+        return engine.mem == top->mem;
+    memset(&engine, 0, sizeof(engine));
+    engine.rt = JS_NewRuntime2(&memory, top->mem);
+    if (!engine.rt)
+        return false;
+    engine.top = top;
+    engine.mem = top->mem;
+    engine.shares = dos_js_has(JS_IsCodeShareable);
+    JS_SetMaxStackSize(engine.rt, host_stack());
+    JS_SetGCThreshold(engine.rt, 768 * 1024);
+    engine.node_class = class_new("Node", object_gone, object_mark, NULL);
+    engine.form_class = class_new("Form", object_gone, object_mark, &form_exotic);
+    engine.list_class = class_new("Nodes", list_gone, list_mark, &list_exotic);
+    engine.style_class = class_new("Style", looks_gone, looks_mark, &looks_exotic);
+    engine.names_class = class_new("Names", NULL, NULL, &names_exotic);
+    engine.window_class = class_new("WindowProperties", NULL, NULL, &names_exotic);
+    engine.holder_class = class_new("Holder", holder_gone, NULL, NULL);
+    JS_SetInterruptHandler(engine.rt, interrupt, NULL);
+    JS_SetModuleLoaderFunc(engine.rt, module_name, module_load, NULL);
+    JS_SetDynamicImportFunc(engine.rt, module_import, NULL);
+    JS_SetHostPromiseRejectionTracker(engine.rt, refused, NULL);
+    return true;
+}
+
+static void later_drop(later *l)
+{
+    while (l) {
+        later *const next = l->next;
+        JS_FreeValueRT(engine.rt, l->node);
+        JS_FreeValueRT(engine.rt, l->old);
+        JS_FreeValueRT(engine.rt, l->value);
+        pool_put(engine.mem, l);
+        l = next;
+    }
+}
+
+/* A page in a frame goes, or only its scripts do. Others may still have objects
+ * and functions of it: the nodes are empty from now on, and tool() lets none of
+ * these functions do anything. Nothing runs now. */
+static void realm_drop(scripts *j)
+{
+    page *const p = j->p;
+    for (scripts **at = &engine.all; *at; at = &(*at)->next)
+        if (*at == j) {
+            *at = j->next;
+            break;
+        }
+    j->gone = j->stopped = true;
+    for (node *n = p->objects; n; n = n->js_next)
+        JS_SetOpaque(OBJECT(n), NULL);
+    for (node *n = p->objects; n; n = n->js_next)
+        if (n->parent && n->parent->js) {
+            JS_FreeValueRT(engine.rt, OBJECT(n));
+            JS_FreeValueRT(engine.rt, OBJECT(n->parent));
+        }
+    for (node *n = p->objects, *next; n; n = next) {
+        next = n->js_next;
+        n->js = NULL;
+        n->js_next = n->js_prev = NULL;
+        if (!n->parent && !(n->flags & (F_IN | F_DEAD)) && n != p->root) {
+            n->flags |= F_DEAD;         /* only scripts have had it */
+            n->next = p->dead;
+            p->dead = n;
+        }
+    }
+    p->objects = NULL;
+    dead_drop(p);
+    later_drop(j->queue);
+    later_drop(j->added);
+    j->queue = j->added = NULL;
+    while (j->imports) {
+        import *i = j->imports;
+        j->imports = i->next;
+        JS_FreeValueRT(engine.rt, i->token);
+        pool_put(engine.mem, i->base);
+        pool_put(engine.mem, i->name);
+        pool_put(engine.mem, i);
+    }
+    JSValue *const values[] = {
+        &j->of_text, &j->of_comment, &j->of_fragment, &j->of_document, &j->of_list, &j->of_nodes, &j->of_radios,
+        &j->of_style, &j->of_drawing, &j->tools, &j->document, &j->waiting, &j->import_map
+    };
+    for (uint32_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        JS_FreeValueRT(engine.rt, *values[i]);
+        *values[i] = JS_UNDEFINED;
+    }
+    for (int i = 0; i < N_KNOWN; i++) {
+        JS_FreeValueRT(engine.rt, j->protos[i]);
+        j->protos[i] = JS_UNDEFINED;
+    }
+    p->js = NULL;
+    j->p = engine.top;
+    j->next = engine.ghosts;
+    engine.ghosts = j;
+    JSContext *const ctx = j->ctx;
+    j->ctx = NULL;
+    JS_FreeContext(ctx);
+    JS_RunGC(engine.rt);
+}
+
+void js_page_gone(page *p)
+{
+    if (engine.rt && engine.mem == p->mem)      /* all of it goes with that memory */
+        memset(&engine, 0, sizeof(engine));
+    else if (p->js)
+        realm_drop(p->js);
 }
 
 static bool start(page *p)
@@ -3320,45 +3830,38 @@ static bool start(page *p)
         host_log("This firmware is too old for scripts.");
         return false;
     }
-    scripts *j = (scripts *)pool_clear(p->mem, sizeof(scripts));
+    scripts *j = engine_start(page_top(p)) ? (scripts *)pool_clear(engine.mem, sizeof(scripts)) : NULL;
     if (!j)
         return false;
     j->p = p;
     j->queue_end = &j->queue;
-    j->rt = JS_NewRuntime2(&memory, p->mem);
-    if (!j->rt)
-        return false;
-    engine.rt = j->rt;
-    engine.mem = p->mem;
-    engine.spare = NULL;
-    engine.failures = 0;
-    JS_SetRuntimeOpaque(j->rt, j);
-    JS_SetMaxStackSize(j->rt, host_stack());
-    JS_SetGCThreshold(j->rt, 768 * 1024);
-    j->ctx = JS_NewContext(j->rt);
-    if (!j->ctx)
-        return false;
-    j->node_class = class_new(j, "Node", object_gone, object_mark, NULL);
-    j->form_class = class_new(j, "Form", object_gone, object_mark, &form_exotic);
-    j->list_class = class_new(j, "Nodes", list_gone, list_mark, &list_exotic);
-    j->style_class = class_new(j, "Style", looks_gone, looks_mark, &looks_exotic);
-    j->names_class = class_new(j, "Names", NULL, NULL, &names_exotic);
     for (int i = 0; i < N_KNOWN; i++)
         j->protos[i] = JS_UNDEFINED;
-    j->of_text = j->of_comment = j->of_fragment = j->of_document = j->of_list = j->of_nodes = j->of_radios = j->of_style = j->of_drawing =
-        j->tools = j->document = j->waiting = j->import_map = JS_UNDEFINED;
+    j->of_text = j->of_comment = j->of_fragment = j->of_document = j->of_list = j->of_nodes = j->of_radios =
+        j->of_style = j->of_drawing = j->tools = j->document = j->waiting = j->import_map = JS_UNDEFINED;
+    j->ctx = JS_NewContext(engine.rt);
+    if (!j->ctx) {
+        pool_put(engine.mem, j);
+        return false;
+    }
+    JS_SetContextOpaque(j->ctx, j);
+    JSValue holder = JS_NewObjectClass(j->ctx, engine.holder_class);
+    if (!JS_IsException(holder)) {
+        JS_SetOpaque(holder, j);
+        JS_SetClassProto(j->ctx, engine.holder_class, holder);
+    }
     p->js = j;
     j->phase = RUNNING;
-    JS_SetInterruptHandler(j->rt, interrupt, j);
-    JS_SetModuleLoaderFunc(j->rt, module_name, module_load, j);
-    JS_SetDynamicImportFunc(j->rt, module_import, j);
-    enter(j);
+    j->next = engine.all;               /* that of the window is the last one */
+    engine.all = j;
+    const bool within = !enter(j);      /* a script of another page wants it */
 
     JSContext *ctx = j->ctx;
     JSValue own = JS_NewObject(ctx), window_ = JS_GetGlobalObject(ctx);
     JS_SetPropertyFunctionList(ctx, own, tools, (int)(sizeof(tools) / sizeof(tools[0])));
     j->document = wrap(j, p->root);
     JS_SetPropertyStr(ctx, own, "document", JS_DupValue(ctx, j->document));
+    JS_SetPropertyStr(ctx, own, "number", JS_NewInt32(ctx, window_number(p)));
     JSValue f = prelude_run(ctx);
     if (!JS_IsException(f)) {
         JSValueConst args[2] = { own, window_ };
@@ -3375,25 +3878,27 @@ static bool start(page *p)
         JS_FreeCString(ctx, t);
         JS_FreeValue(ctx, e);
         j->stopped = true;
-        j->depth = 0;
+        if (!within)
+            engine.depth = 0;
         return false;
     }
     j->tools = f;
-    JS_SetHostPromiseRejectionTracker(j->rt, refused, j);
     for (node *n = p->root; n; n = next_node(p->root, n))
         for (int i = 0; n->type == ELEMENT && i < n->attribute_count; i++) {
             const char *t = name_text(p, n->attributes[i].name);
             if (t[0] == 'o' && t[1] == 'n')
                 watch(j, t + 2);
         }
-    leave(j);
+    if (!within)
+        leave();
     return true;
 }
 
 /* ------------------------------------------------------------- what winweb.c calls */
 
 bool js_runs(const page *p) { return p->js && !p->js->stopped; }
-bool js_busy(const page *p) { return p->js && p->js->depth; }
+bool js_busy(void) { return engine.depth != 0; }
+bool js_complete(const page *p) { return !js_runs(p) || p->js->phase == COMPLETE; }
 bool js_watches(const page *p, int what) { return js_runs(p) && p->js->watched & what; }
 void js_stop(page *p) { if (p->js) p->js->stopped = true; }
 
@@ -3423,11 +3928,11 @@ static void begin(scripts *j, JSValue at, node *n, const char **url)
         run_here(j, at, n);
         JS_FreeValue(j->ctx, at);
     } else if (script_kind(n) == MODULE) {
-        char *full = host_join(src);
+        char *full = host_join(j->p, src);
         if (full)
             ran(j, JS_LoadModule(j->ctx, "", full, JS_UNDEFINED), NULL);
         free(full);
-        jobs(j);
+        jobs();
         event(j, at, "load", false);
         JS_FreeValue(j->ctx, at);
     } else {
@@ -3480,19 +3985,21 @@ bool js_next(page *p, const char **url)
     } else if (j->added) {
         later *l = j->added;
         j->added = l->next;
-        n = node_of(j, l->node);
+        n = node_of(l->node);
         if (n)
             begin(j, l->node, n, url);
-        pool_put(p->mem, l);
+        pool_put(engine.mem, l);
     } else if (j->imports) {
         import *i = j->imports;
         j->imports = i->next;
         JSValue r = JS_LoadModule(j->ctx, i->base, i->name, JS_UNDEFINED);
         JSValue e = JS_IsException(r) ? JS_GetException(j->ctx) : JS_UNDEFINED;
         JS_FinishDynamicImport(j->ctx, i->token, r, e);
-        pool_put(p->mem, i->base);
-        pool_put(p->mem, i->name);
-        pool_put(p->mem, i);
+        pool_put(engine.mem, i->base);
+        pool_put(engine.mem, i->name);
+        pool_put(engine.mem, i);
+    } else if (j->phase == ADDED && host_waits(p)) {
+        did = false;
     } else if (j->phase == ADDED) {
         JSValue v = JS_NewString(j->ctx, "complete");
         j->phase = COMPLETE;
@@ -3500,7 +4007,7 @@ bool js_next(page *p, const char **url)
     } else {
         did = false;
     }
-    leave(j);
+    leave();
     return did;
 }
 
@@ -3516,12 +4023,12 @@ void js_loaded(page *p, const char *text, uint32_t len, const char *from)
         return;
     if (text)
         run(j, at, CLASSIC, text, len, from);
-    if (!j->interrupted) {
-        jobs(j);
+    if (!engine.interrupted) {
+        jobs();
         event(j, at, text ? "load" : "error", false);
     }
     JS_FreeValue(j->ctx, at);
-    leave(j);
+    leave();
 }
 
 int js_wait(const page *p)
@@ -3540,8 +4047,9 @@ void js_tick(page *p)
         return;
     j->timed = false;
     tell(j, "tick", 0, NULL);
-    leave(j);
-    j->depth = 1;
+    leave();
+    if (p->js != j || !enter(j))
+        return;
     JSValue v = call(j, "next_timer", 0, NULL);
     double ms = -1;
     if (JS_IsException(v))
@@ -3551,7 +4059,47 @@ void js_tick(page *p)
     JS_FreeValue(j->ctx, v);
     if (ms >= 0)
         wake(j, ms);
-    j->depth = 0;
+    engine.depth = 0;
+}
+
+/* One message of postMessage(). False: there is none. */
+bool js_mail(void)
+{
+    mail *m = engine.mails;
+    if (!m || engine.depth)
+        return false;
+    engine.mails = m->next;
+    page *const top = engine.top;
+    frame *f = top && !m->port && m->to != 1 ? frame_numbered(top, m->to) : NULL;
+    page *const to = f ? f->p : m->to == 1 ? top : NULL;
+    scripts *j = to ? to->js : NULL;
+    if (m->port) {
+        for (j = engine.all; j; j = j->next) {
+            JSValue v = JS_NewInt32(j->ctx, m->port);
+            if (enter(j)) {
+                const bool its = tell(j, "has_port", 1, &v);
+                engine.depth = 0;
+                if (its)
+                    break;
+            }
+        }
+    } else if (j && m->wanted && strcmp(m->wanted, "*") && strcmp(m->wanted, host_origin(to))) {
+        host_log("A message was for another page than the one that is in the frame.");
+        j = NULL;
+    }
+    if (enter(j)) {
+        JSValue v = JS_ReadObject(j->ctx, m->data, m->len, JS_READ_OBJ_REFERENCE);
+        if (JS_IsException(v)) {
+            JS_FreeValue(j->ctx, JS_GetException(j->ctx));
+        } else {
+            JSValue args[5] = { v, JS_NewInt32(j->ctx, m->port), text_value(j, m->origin), JS_NewInt32(j->ctx, m->from),
+                                text_value(j, m->ports) };
+            tell(j, "message", 5, args);
+        }
+        leave();
+    }
+    mail_drop(m);
+    return true;
 }
 
 static void with_keys(scripts *j, JSValue *to, int with)
@@ -3568,13 +4116,13 @@ void js_click(page *p, node *n, int x, int y, int with, int times)
     int view[6];
     if (!enter(j))
         return;
-    host_view(view);
+    host_view(j->p, view);
     JSValue args[9] = { wrap(j, n), JS_NewInt32(j->ctx, x), JS_NewInt32(j->ctx, y), JS_NewInt32(j->ctx, x + view[2]),
                         JS_NewInt32(j->ctx, y + view[3]) };
     with_keys(j, args + 5, with);
     args[8] = JS_NewInt32(j->ctx, times);
     tell(j, "click", 9, args);
-    leave(j);
+    leave();
 }
 
 bool js_mouse(page *p, node *n, const char *type, int x, int y, int button)
@@ -3583,11 +4131,11 @@ bool js_mouse(page *p, node *n, const char *type, int x, int y, int button)
     int view[6];
     if (!enter(j))
         return true;
-    host_view(view);
+    host_view(j->p, view);
     JSValue args[7] = { wrap(j, n), JS_NewString(j->ctx, type), JS_NewInt32(j->ctx, x), JS_NewInt32(j->ctx, y),
                         JS_NewInt32(j->ctx, x + view[2]), JS_NewInt32(j->ctx, y + view[3]), JS_NewInt32(j->ctx, button) };
     const bool good = tell(j, "mouse", 7, args);
-    leave(j);
+    leave();
     return good;
 }
 
@@ -3600,7 +4148,7 @@ bool js_key(page *p, node *n, const char *type, int key, uint32_t c, int with, b
     with_keys(j, args + 4, with);
     args[7] = JS_NewBool(j->ctx, again);
     const bool good = tell(j, "key", 8, args);
-    leave(j);
+    leave();
     return good;
 }
 
@@ -3612,7 +4160,7 @@ void js_tell(page *p, const char *what, node *n, node *by)
         return;
     JSValue args[2] = { wrap(j, n), wrap(j, by) };
     tell(j, what, 2, args);
-    leave(j);
+    leave();
 }
 
 void js_event(page *p, node *n, const char *type)
@@ -3623,7 +4171,7 @@ void js_event(page *p, node *n, const char *type)
     JSValue v = wrap(j, n);
     event(j, v, type, false);
     JS_FreeValue(j->ctx, v);
-    leave(j);
+    leave();
 }
 
 void js_moved(page *p, bool resized)
@@ -3633,7 +4181,7 @@ void js_moved(page *p, bool resized)
         return;
     JSValue v = JS_NewBool(j->ctx, resized);
     tell(j, "moved", 1, &v);
-    leave(j);
+    leave();
 }
 
 /* The user has gone to another place in the page: state, from history.pushState() */
@@ -3649,7 +4197,7 @@ void js_went(page *p, const char *state, const char *from, const char *to)
         JSValue args[2] = { JS_NewString(j->ctx, from), JS_NewString(j->ctx, to) };
         tell(j, "hashchange", 2, args);
     }
-    leave(j);
+    leave();
 }
 
 void js_answer(page *p, int id, const reply *a)
@@ -3661,5 +4209,5 @@ void js_answer(page *p, int id, const reply *a)
                         JS_NewString(j->ctx, a->head ? a->head : ""),
                         JS_NewUint8ArrayCopy(j->ctx, a->data ? a->data : (const uint8_t *)"", a->len) };
     tell(j, "answer", 5, args);
-    leave(j);
+    leave();
 }
