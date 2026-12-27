@@ -2840,6 +2840,16 @@ sheet *page_sheet(page *p)
     return NULL;
 }
 
+void page_sheets(page *p, int *here, int *count)
+{
+    *here = *count = 0;
+    for (const sheet *s = p->sheets; s; s = s->next)
+        if (s->url && (s->state != SHEET_WAITS || !s->media || media_fits(p, s->media))) {
+            ++*count;
+            *here += s->state != SHEET_WAITS;
+        }
+}
+
 node *sheet_tell(page *p, bool *good)
 {
     for (sheet *s = p->sheets; s; s = s->next)
@@ -4472,9 +4482,17 @@ void style_page(page *p)
         p->root->flags |= F_RESTYLE;
     if (p->root->flags & F_RESTYLE)
         looks_reset(p);
+    int count = 0, done = 0;
+    if ((p->root->flags | (p->html ? p->html->flags : 0)) & F_RESTYLE) {
+        p->styled = true;
+        for (const node *n = work_shows ? p->root : NULL; n; n = n->first ? n->first : next_beyond(p->root, n))
+            count++;
+    }
     for (node *n = p->root; n; ) {
         if (n->flags & F_RESTYLE)
             style_node(p, n);
+        if (count && !(++done & 15))
+            work_shows(done * STYLE_PART / count);
         /* What is in a drawing is asked for when its text is made: style_force() */
         const bool below = (n->flags & F_BELOW) && box_of(p, n)->display != D_NONE && !is(n, N_svg);
         if (n->flags & F_BELOW)

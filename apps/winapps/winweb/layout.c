@@ -782,7 +782,33 @@ typedef struct work {           /* one layout */
     entry *queue;
     uint32_t queued, queue_room;
     int depth;
+    int from, size, far;        /* what is laid out now, of all of it, in 1/10000 */
+    int styled;                 /* the percents that were for the styles */
 } work;
+
+/* How far it is: what is in an element has a part of the element's part. Much is
+ * laid out twice, to know its size: `far` does not go back. */
+typedef struct part { int from, size; } part;
+
+static part part_of(const work *k) { return (part){ k->from, k->size }; }
+
+static void part_next(work *k, part all, int i, int count)
+{
+    if (all.size < 50 || !work_shows)
+        return;
+    k->from = all.from + all.size * i / count;
+    k->size = all.size / count;
+    if (k->from > k->far) {
+        k->far = k->from;
+        work_shows(k->styled + k->far * (100 - k->styled) / 10000);
+    }
+}
+
+static void part_end(work *k, part all)
+{
+    k->from = all.from;
+    k->size = all.size;
+}
 
 static place *place_add(page *p, uint8_t kind, node *n, int x, int y, int w, int h)
 {
@@ -1999,8 +2025,18 @@ static void children(flow *f, node *n)
         cells(f, n);
         return;
     }
-    for (node *c = child_first(n); c; c = child_next(n, c))
+    work *const k = f->k;
+    const part all = part_of(k);
+    int count = 0, i = 0;
+    if (all.size >= 50 && work_shows)
+        for (node *c = child_first(n); c; c = child_next(n, c))
+            count += c->type == ELEMENT && box_of(k->p, c)->display != D_NONE;
+    for (node *c = child_first(n); c; c = child_next(n, c)) {
+        if (count && c->type == ELEMENT && box_of(k->p, c)->display != D_NONE)
+            part_next(k, all, i++, count);
         child(f, c);
+    }
+    part_end(k, all);
 }
 
 /* A flow of its own for what is in n: how high it has become */
@@ -2260,7 +2296,9 @@ static int flex_column(work *k, node *n, items *of, int x, int y, int w, int hig
         put_along(b->justify, rest, LARGER(of->count, 1), &before, &between);
     int at = y + before;
     const bool back = (b->flex & FLEX_REVERSE) != 0;
+    const part all = part_of(k);
     for (int j = 0; j < of->count; j++) {
+        part_next(k, all, j, of->count);
         item *o = &of->all[back ? of->count - 1 - j : j];
         const int put = put_across(p, o, b->items), free = w - o->margin[LEFT] - o->margin[RIGHT] - o->cross;
         int left = x + o->margin[LEFT], own;
@@ -2273,6 +2311,7 @@ static int flex_column(work *k, node *n, items *of, int x, int y, int w, int hig
             *base = at + own - y;
         at += LARGER(h, o->main) + o->margin[BOTTOM] + (o->autos & 1 << BOTTOM ? each : 0) + gap + between;
     }
+    part_end(k, all);
     return of->count ? at - gap - between - y : 0;
 }
 
@@ -2292,9 +2331,11 @@ static int row_place(work *k, item *all, int count, int y, int put, int high, in
         }
         tall = LARGER(tall, least);
     }
+    const part own = part_of(k);
     for (int i = 0; i < count; i++) {
         item *o = &all[i];
         const bool full = stretches(p, o, put) && (two || high >= 0);
+        part_next(k, own, i, count);
         o->first = p->count;
         o->cross = box_place(k, o->n, o->at, y + o->margin[TOP], o->main,
                              full ? LARGER(tall - o->margin[TOP] - o->margin[BOTTOM], 0) : -1, high, &o->base);
@@ -2302,6 +2343,7 @@ static int row_place(work *k, item *all, int count, int y, int put, int high, in
         if (high < 0)
             tall = LARGER(tall, o->cross + o->margin[TOP] + o->margin[BOTTOM]);
     }
+    part_end(k, own);
     tall = high < 0 ? LARGER(tall, least) : tall;
     for (int i = 0; i < count; i++) {
         item *o = &all[i];
@@ -2610,8 +2652,10 @@ static int grid_place(work *k, node *n, int x, int y, int w, int high, int least
 
     int *tops = (int *)pool_clear(p->mem, (size_t)(last + 1) * sizeof(int));
     int at = y;
+    const part all = part_of(k);
     for (int r = 0; tops && r < last; r++) {    /* row by row */
         int count = 0, tall = 0;
+        part_next(k, all, r, last);
         tops[r] = at;
         for (int i = 0; i < of.count; i++) {
             item *o = &of.all[i];
@@ -2651,8 +2695,10 @@ static int grid_place(work *k, node *n, int x, int y, int w, int high, int least
                 of.all[single++] = one;
             }
         tall = row_place(k, of.all, single, at, b->items, last == 1 ? high : -1, last == 1 ? least : 0, base);
+        const part row = part_of(k);
         for (int i = single; i < count; i++) {
             item *o = &of.all[i];
+            part_next(k, row, i - single, count - single);
             o->first = p->count;
             o->cross = box_place(k, o->n, o->at, at + o->margin[TOP], o->main, -1, -1, &o->base) +
                        o->margin[TOP] + o->margin[BOTTOM];
@@ -2676,6 +2722,7 @@ static int grid_place(work *k, node *n, int x, int y, int w, int high, int least
         if (r + 1 < last)
             at += gap_y;
     }
+    part_end(k, all);
     pool_put(p->mem, tops);
     pool_put(p->mem, of.all);
     pool_put(p->mem, t);
@@ -2990,19 +3037,14 @@ static int table_place(work *k, node *t, int x, int y, int w, int least, int *ba
     table_widths(c, count, w - 2 * outside - (count - 1) * spacing);
     y += outside;
     /* A height that it asks for is shared by the rows that ask for none */
-    int extra_h = 0, rows = 0;
-    if (least > 0) {
-        const uint32_t before = p->count, queued = k->queued, clips = p->clip_count;
-        for (node *row = NULL; (row = next_row(p, t, row)) != NULL; )
-            rows++;
-        if (rows == 1)
-            extra_h = least - 2 * outside;
-        p->count = before;
-        k->queued = queued;
-        p->clip_count = clips;
-    }
+    int rows = 0, done = 0;
+    for (node *row = NULL; (row = next_row(p, t, row)) != NULL; )
+        rows++;
+    const int extra_h = least > 0 && rows == 1 ? least - 2 * outside : 0;
+    const part all = part_of(k);
     for (node *row = NULL; (row = next_row(p, t, row)) != NULL; ) {
         const int top = y;
+        part_next(k, all, done++, rows);
         int bottom = top + LARGER(row == t ? 0 : asked_height(p, row), extra_h);
         const uint32_t row_place_at = p->count;
         const node *section = row != t && row->parent != t ? row->parent : NULL;
@@ -3073,6 +3115,7 @@ static int table_place(work *k, node *t, int x, int y, int w, int least, int *ba
         }
         y = bottom + (more ? spacing : outside);
     }
+    part_end(k, all);
     pool_put(p->mem, c);
     return y - top_of_all;
 }
@@ -3242,6 +3285,9 @@ void page_layout(page *p, HDC dc, int width, int height)
     style_page(p);
     memset(&k, 0, sizeof(k));
     k.p = p;
+    k.size = 10000;
+    k.styled = p->styled ? STYLE_PART : 0;
+    p->styled = false;
     p->layouts++;
     p->count = 0;
     p->clip_count = 0;

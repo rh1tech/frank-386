@@ -341,8 +341,11 @@ static void rows_put(rows *r, const uint8_t *rgb, const uint8_t *opaque)
     r->out++;
 }
 
-static bool give_up(int row)
+/* After a row. rows: 0, how many there will be is not known. */
+static bool give_up(int row, int rows)
 {
+    if (rows && work_shows)
+        work_shows((int)((int64_t)row * 100 / rows));
     return (row & 15) == 15 && work_goes_on && work_goes_on();
 }
 
@@ -516,7 +519,7 @@ static bool gif_read(picture *p, const uint8_t *data, uint32_t len)
             line[w * 3 + x] = from[x] == clear ? 0 : 255;
         }
         rows_put(&r, line, clear >= 0 ? line + w * 3 : NULL);
-        good = !give_up(y);
+        good = !give_up(y, h);
     }
     rows_close(&r);
     free(line);
@@ -669,7 +672,7 @@ static int png_data(void *context, const uint8_t *data, uint32_t len)
                 g->done = true;
             }
         }
-        if (give_up(g->y)) {
+        if (give_up(g->y, g->interlaced ? 0 : g->h)) {
             g->failed = true;
             return 0;
         }
@@ -1168,7 +1171,7 @@ static bool jpeg_scan(jpeg *j, const uint8_t *in_scan, int n)
         }
         if (!store)
             jpeg_rows(j, y);
-        if (give_up(y))
+        if (give_up(y, store ? 0 : j->mcu_h))
             return false;
         if (j->stop && !j->restart && j->p + 2 >= j->end)
             break;                      /* cut off: the rest stays as it is */
@@ -1384,7 +1387,7 @@ static bool jpeg_read(picture *p, const uint8_t *data, uint32_t len)
                                     c->samples + by * j->n * c->stride + bx * j->n);
             }
             jpeg_rows(j, y);
-            good = !give_up(y);
+            good = !give_up(y, j->mcu_h);
         }
     for (int i = 0; i < 4; i++) {
         free(j->c[i].coefs);

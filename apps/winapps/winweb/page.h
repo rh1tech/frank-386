@@ -283,6 +283,7 @@ struct page {
 
     /* As laid out */
     bool changed;
+    bool styled;                /* all of it, since the last layout */
     uint32_t measures;                  /* one more: all that has been measured is wrong */
     uint32_t layouts;
     uint32_t fonts;
@@ -361,6 +362,7 @@ void touch(page *p, node *n);
 /* ---- style.c ---- */
 
 bool looks_new(page *p);
+#define STYLE_PART  60          /* the percents for it, if all of the page is styled before a layout */
 void style_page(page *p);               /* where it is wrong */
 void restyle(page *p, node *n);
 void restyle_around(page *p, node *n);  /* its brothers may depend on it */

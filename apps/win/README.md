@@ -1209,9 +1209,20 @@ shown. Scripts and pictures of some 25 servers that only count visitors or
 bring advertisements are not fetched (`only_watches()` in `winweb.c`). What a
 page needs must fit into the memory: a simple page with scripts takes
 1.4 MB, a large one made with React may want 15. If there is no more memory, the scripts
-stop and the page stays. ESC stops a script that takes too long. Script
-Messages in the View menu shows errors, what `console.log()` has said and how
-much memory the last page took.
+stop and the page stays. ESC stops a script that takes too long. Page
+Messages in the View menu shows errors, what `console.log()` has said, which
+files have not been loaded and why, and how much memory the last page took.
+
+The status line tells what goes on: `Asking for <file>: <server> [waiting 5s]`
+until the answer comes, then `Loading <file>: 45% of 120 KB, 17.8 KB/s - style
+sheet 2 of 5` (without the percent if the server does not tell the length),
+and `DOM rendering 15%...` or `Drawing the picture 40%...` if that takes longer
+than 0.4 s. A file of the page is given up if its server does not answer in 30
+seconds, or sends nothing more for 20; the page goes on without it. After two
+such files in a row the server is not asked for 5 minutes, or until F5. A page,
+a file to save and the data of a script have 60 seconds. A file that is larger
+than its limit (a picture: 4 MB, a style sheet or script: 2 MB) or than the
+free memory is refused as soon as the server has told its length.
 
 `WINWEB.INI` in the Windows directory has `[Settings]` (`Home`, `Search`: the
 address that the words are appended to, `TextSize` 0..2, `Pictures`, `Styles`
