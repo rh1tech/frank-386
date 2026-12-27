@@ -2,6 +2,7 @@
 #include "platform.h"
 #include "click_profile.h"
 #include "../guest_video.h"
+#include "lent_code.h"
 #if XLAT
 #include "../config_save.h"
 #if XLAT_PM32
@@ -277,6 +278,32 @@ static __time_critical_func() inline void mem_write32(uint32_t address, uint32_t
     if (in_fast_memory_wide(address, 4)) { __builtin_memcpy(fast_memory + address, &value, 4); XLAT_NOTE_WRITE(address, 4u); }
     else mem_write32_far(address, value);
 }
+/* The same for what is lent (lent_code.h) */
+#define LENT_MEMORY(bits, type) \
+static inline __attribute__((always_inline)) type lent_read##bits(uint32_t address) { \
+    if (!in_fast_memory_wide(address, sizeof(type))) return AWAY(mem_read##bits##_far)(address); \
+    type value; \
+    __builtin_memcpy(&value, fast_memory + address, sizeof(type)); \
+    return value; \
+} \
+static inline __attribute__((always_inline)) void lent_write##bits(uint32_t address, type value) { \
+    if (!in_fast_memory_wide(address, sizeof(type))) { AWAY(mem_write##bits##_far)(address, value); return; } \
+    __builtin_memcpy(fast_memory + address, &value, sizeof(type)); \
+    LENT_NOTE_WRITE(address, (uint32_t)sizeof(type)); \
+}
+#if XLAT
+#define LENT_NOTE_WRITE(address, width) \
+    do { \
+        if ((address) < XLAT_CODE_LIMIT && \
+            xlat_code_map[(address) >> (XLAT_CODE_BLOCK_SHIFT + 3)] >> ((address) >> XLAT_CODE_BLOCK_SHIFT & 7u) & 1u) \
+            AWAY(xlat_note_host_write)(address, width); \
+    } while (0)
+#else
+#define LENT_NOTE_WRITE(address, width) ((void)0)
+#endif
+LENT_MEMORY(8, uint8_t)
+LENT_MEMORY(16, uint16_t)
+LENT_MEMORY(32, uint32_t)
 
 #define CR0_PE 0x00000001u
 #define CR0_ET 0x00000010u // a 387 is present

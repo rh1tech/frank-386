@@ -442,6 +442,7 @@ static uint32_t fast16_stats_live(unsigned idx, unsigned *code)
             return f16_ms(native);
         case 71: return s->stacks;
         case 72: return s->synth_us / 1000u;
+        case 73: return s->codes;
         case 77: return s->service_us / 1000u;
         case 78: return s->services;
         case 79: return s->poll_us / 1000u;

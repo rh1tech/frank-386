@@ -122,6 +122,7 @@
 #define X_FRAME   -112          /* sp, for K_RET */
 #define X_MEMORY  -120          /* where address 0 is */
 #define X_EDGES   -184          /* f32p_edges */
+#define X_LENT    -188          /* lent_code */
 /* both */
 #define X_FPT     -116          /* struct FPU for traces, or something with another word at FPU_WIDE */
 /* the frame: what a trace has there */
@@ -175,6 +176,17 @@
 #ifdef F32_PAGED
     .ltorg
     COLD
+#endif
+.endm
+.macro LENT to                  /* a call of C (lent_code.h); r12 is lost */
+#ifdef F32_PAGED
+    movw    r12, #:lower16:\to
+    movt    r12, #:upper16:\to
+    ldr     lr, [r7, #X_LENT]
+    add     lr, lr, r12
+    blx     lr
+#else
+    bl      \to
 #endif
 .endm
 .macro GO to, op=b              /* a branch or call to .L\to, from both */
@@ -638,7 +650,7 @@ fast32_run:
     EIP     r0
 .Lgo_far:                       /* EIP r0 is not in this piece of code */
     push    {r0, lr}
-    bl      f32p_code
+    LENT    f32p_code
     mov     r4, r0
     pop     {r0, lr}
     cbz     r4, .Lleave
@@ -1550,7 +1562,7 @@ fast32p_sync:
     .endif
     push    {r0-r3, r12, lr}
     CAN_FAULT
-    bl      f32p_read\name
+    LENT    f32p_read\name
     str     r0, [sp, #16]
     b       .L\where\()pop_call
 .endm
@@ -1569,7 +1581,7 @@ fast32p_sync:
     push    {r0-r3, r12, lr}
     CAN_FAULT
     \ext    r1, r2
-    bl      f32p_write\name
+    LENT    f32p_write\name
     b       .L\where\()pop_call
 .endm
 #else
@@ -2235,7 +2247,7 @@ fast32p_sync:
     mov     r0, r3
     mov     r3, #512
     CAN_FAULT
-    bl      f32_string_near
+    LENT    f32_string_near
     cbnz    r0, .Lstring_flags
 #ifdef F32_PAGED                /* the rest after a look at the IRQs */
     mov     r4, r6
@@ -2261,7 +2273,7 @@ fast32p_sync:
     mov     r2, r3
     movs    r3, #1
     CAN_FAULT
-    bl      f32_string_near
+    LENT    f32_string_near
 .Lstring_flags:                 /* CMPS and SCAS left lazy flags */
     ldr     r3, [r7, #X_STATE]
     ldrb    r0, [r3, #S_FLAGSOP]
@@ -3547,7 +3559,7 @@ fast32p_sync:
     mov     r0, r3
     vmov    r3, s0
     vstr    s1, [sp]
-    bl      fpu_arith_odd
+    LENT    fpu_arith_odd
     add     sp, sp, #8
     pop     {r0-r3, r12, pc}
 /* (opcode - D8, ModR/M, address) */
@@ -4094,6 +4106,7 @@ fast32p_sync:
     .section HOT_DATA, "aw", %progbits
     .balign 8
 #ifdef F32_PAGED
+    .space  8                   /* X_LENT */
     .global fast32p_edges
     .type fast32p_edges, %object
     .size fast32p_edges, 64

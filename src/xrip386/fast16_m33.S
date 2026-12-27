@@ -1994,6 +1994,13 @@ fast16_run:
 #else
     .section fast32_both, "ax", %progbits
 #endif
+.macro LENT_PROTECTED           /* calls f16_protected (lent_code.h); r12 is lost */
+    ldr     r12, =lent_code
+    ldr     lr, =f16_protected
+    ldr     r12, [r12]
+    add     lr, lr, r12
+    blx     lr
+.endm
     .balign 4
     .thumb_func
     .global f16_protected_ff
@@ -2009,7 +2016,7 @@ f16_protected_op:               /* the operand's address in r0, IP after it */
     push    {r1, r2}
     ldr     r3, [r6, #S_CBASE]
     subs    r3, r4, r3
-    bl      f16_protected
+    LENT_PROTECTED
     pop     {r1, r2}
     add     lr, r7, #T_EA
     cbz     r0, 1f
@@ -2461,7 +2468,7 @@ f16_protected_0f:
     ldr     r3, [r6, #S_CBASE]
     adds    r4, r4, #1
     subs    r3, r4, r3
-    bl      f16_protected
+    LENT_PROTECTED
     add     lr, r7, #T_EA
     subs    r4, r4, #1
     cmp     r0, #0

@@ -99,6 +99,15 @@ SECTIONS
         *fast32_jit.c.obj(.text* .rodata*)
         *fast32_jit.c.o(.text* .rodata*)
 
+        /* What fast32p calls, in one piece: src/xrip386/lent_code.h */
+        . = ALIGN(8);
+        __start_lent_text = .;
+        *(lent_text)
+        *fpu.c.obj(.text*)
+        *fpu.c.o(.text*)
+        . = ALIGN(8);
+        __stop_lent_text = .;
+
         /* The network: packet driver, WIFI, PING, WGET, WEB. The shell's part of
          * it is marked with __hfa_func in fcom.c. */
         *netdrv.c.obj(.text* .rodata*)

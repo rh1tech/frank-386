@@ -45,6 +45,7 @@
 #include "../fdos/xlat/xlat_internal.h"
 #include "../fdos/xlat/pm32_decode.h"
 #include "../vga.h"
+#include "lent_code.h"
 #include <string.h>
 
 #define JIT32_CODE  4096u       /* bytes of one trace, at most */
@@ -414,7 +415,7 @@ static inline __attribute__((always_inline)) bool has_code(uint32_t physical, ui
     }
     return false;
 }
-bool jit32_has_code(uint32_t physical, uint32_t size) { return has_code(physical, size); }
+LENT_CODE bool jit32_has_code(uint32_t physical, uint32_t size) { return has_code(physical, size); }
 bool JIT32_PAGED(jit32_near_code)(uint32_t physical, uint32_t size) { return has_code(physical, size); }     /* the same, for fast32p */
 /* A bound that fits an immediate: 8 significant bits */
 static uint32_t rounded(uint32_t v, bool up)
@@ -620,7 +621,7 @@ static const uint8_t saved_at[16] = { 0, 1, 2, 3, 4, 5, 0, 6, 0, 7, 8, 0, 9, 0, 
 uint32_t __attribute__((used)) jit32_look(const uint32_t *r, uint32_t ret)
 {
     const uint16_t *const code = (const uint16_t *)(uintptr_t)(ret & ~1u);
-    const uint32_t word = f32p_look(r[saved_at[code[code[-3] == MOV_R0_LR ? -9 : -8] & 15u]]);
+    const uint32_t word = LENT(f32p_look)(r[saved_at[code[code[-3] == MOV_R0_LR ? -9 : -8] & 15u]]);
     if (f32p_watched(r[saved_at[code[code[-3] == MOV_R0_LR ? -9 : -8] & 15u]])) return 0;
     if (word > 1u) return word;
     const unsigned k = index_at(((ret & ~1u) - (uint32_t)(uintptr_t)arena) >> 2);
@@ -646,20 +647,20 @@ static bool access_page(uint32_t *r, uint32_t ret, uint32_t address, uint32_t *v
         return false;
     }
     uint32_t value = *v;
-    if (f32p_sampled(address, &value, size, !load)) {
+    if (LENT(f32p_sampled)(address, &value, size, !load)) {
         if (load) *v = load > 0 ? value : size == 1u ? (uint32_t)(int8_t)value : (uint32_t)(int16_t)value;
         return false;
     }
-    if (!f32p_there(address, size, !load)) return true;
+    if (!LENT(f32p_there)(address, size, !load)) return true;
     if (load) {
         value = jit32_read(address, size);
         *v = load > 0 ? value : size == 1u ? (uint32_t)(int8_t)value : (uint32_t)(int16_t)value;
-        (void)f32p_look(address);
+        (void)LENT(f32p_look)(address);
         return false;
     }
     jit32_killed = 0;           /* (no old one: a device must not see this twice) */
     jit32_write(address, *v, size);
-    (void)f32p_look(address);
+    (void)LENT(f32p_look)(address);
     if (size == 4u && address - J->code_lo < J->code_hi - J->code_lo && outdated(soft_number(address), ret)) jit32_killed = 1;
     if (!jit32_killed) return false;
     jit32_killed = 0;
@@ -737,8 +738,8 @@ bool jit32_record_insn(uint32_t eip, const uint32_t gpr[8], const void *fpu)
     rec.slow[rec.n] = false;
     if (paged) {
         if (eip >> 12 >= PAGES - 1u) return false;
-        rec.slow[rec.n] = memory_operand(in) && in->op != PM32_LEA && f32p_look(ea) <= 1u;
-        rec.slow_stack[rec.n] = f32p_look(rec.sp[rec.n] - (in->op == PM32_PUSH || in->op == PM32_CALL || in->op == PM32_CALL_IND ? 4u : 0u)) <= 1u;
+        rec.slow[rec.n] = memory_operand(in) && in->op != PM32_LEA && LENT(f32p_look)(ea) <= 1u;
+        rec.slow_stack[rec.n] = LENT(f32p_look)(rec.sp[rec.n] - (in->op == PM32_PUSH || in->op == PM32_CALL || in->op == PM32_CALL_IND ? 4u : 0u)) <= 1u;
     }
     cover(eip, eip + in->len);
     rec.on = true;

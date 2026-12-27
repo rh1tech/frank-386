@@ -3,6 +3,7 @@
 #include "fpu.h"
 #include "fpu_state.h"
 #include "i386.h"
+#include "xrip386/lent_code.h"
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
@@ -26,6 +27,9 @@ union union32 {
 
 #ifndef USE_FLOAT80
 #include <math.h>
+#if defined(__arm__)
+#pragma no_long_calls		/* what follows is near (else -mlong-calls: CMakeLists.txt) */
+#endif
 #define BIAS80 16383
 #define BIAS64 1023
 static F80 tof80(double val)
@@ -130,6 +134,82 @@ static long double fromf80(F80 f80)
 #define sincos sincosl
 #endif
 
+/* What games do with doubles, without the SDK's functions: those are in flash,
+ * and this is copied to where it takes no line from the guest's memory
+ * (xrip386/lent_code.h). It is thread code, so the coprocessor is free (an
+ * interrupt that uses it leaves it as it was). */
+#if defined(PICO_RP2350) && PICO_RP2350 && defined(__ARM_ARCH_8M_MAIN__) && !defined(__ARM_PCS_VFP) && !defined(USE_FLOAT80)
+#define DCP_XY "mcrr p4, #1, %Q[a], %R[a], c0\n\tmcrr p4, #1, %Q[b], %R[b], c1\n\t"	/* WXUP, WYUP */
+static inline double dadd(double a, double b)
+{
+	double c;
+	__asm__ volatile(DCP_XY "cdp p4, #0, c0, c0, c1, #0\n\t"	/* ADD0 */
+			 "cdp p4, #1, c0, c0, c1, #0\n\t"		/* ADD1 */
+			 "cdp p4, #8, c0, c0, c0, #1\n\t"		/* NRDD */
+			 "mrrc p4, #1, %Q0, %R0, c0" : "=r"(c) : [a] "r"(a), [b] "r"(b));	/* RDDA */
+	return c;
+}
+static inline double dsub(double a, double b)
+{
+	double c;
+	__asm__ volatile(DCP_XY "cdp p4, #0, c0, c0, c1, #0\n\t"
+			 "cdp p4, #1, c0, c0, c1, #1\n\t"		/* SUB1 */
+			 "cdp p4, #8, c0, c0, c0, #1\n\t"
+			 "mrrc p4, #3, %Q0, %R0, c0" : "=r"(c) : [a] "r"(a), [b] "r"(b));	/* RDDS */
+	return c;
+}
+static inline double dmul(double a, double b)
+{
+	double c;
+	uint32_t xl, xh, yl, yh, t, u, v;
+	__asm__ volatile(DCP_XY "mrrc p4, #0, %[xl], %[xh], c4\n\t"	/* RXMS */
+			 "mrrc p4, #0, %[yl], %[yh], c5\n\t"		/* RYMS */
+			 "umull %[t], %[u], %[xl], %[yl]\n\t"
+			 "movs %[v], #0\n\t"
+			 "umlal %[u], %[v], %[xl], %[yh]\n\t"
+			 "umlal %[u], %[v], %[xh], %[yl]\n\t"
+			 "mcrr p4, #2, %[t], %[u], c0\n\t"		/* WXMS */
+			 "movs %[t], #0\n\t"
+			 "umlal %[v], %[t], %[xh], %[yh]\n\t"
+			 "mcrr p4, #3, %[v], %[t], c0\n\t"		/* WXMO */
+			 "cdp p4, #8, c0, c0, c0, #1\n\t"
+			 "mrrc p4, #5, %Q0, %R0, c0"			/* RDDM */
+			 : "=r"(c), [xl] "=&r"(xl), [xh] "=&r"(xh), [yl] "=&r"(yl), [yh] "=&r"(yh),
+			   [t] "=&r"(t), [u] "=&r"(u), [v] "=&r"(v) : [a] "r"(a), [b] "r"(b) : "cc");
+	return c;
+}
+static inline double dfloat(float a)
+{
+	double c;
+	union { float f; uint32_t i; } u = { .f = a };
+	__asm__ volatile("mcrr p4, #1, %1, %1, c2\n\t"			/* WXYU */
+			 "cdp p4, #8, c0, c0, c0, #1\n\t"
+			 "mrrc p4, #11, %Q0, %R0, c0" : "=r"(c) : "r"(u.i));	/* RDDG */
+	return c;
+}
+static inline double dint(int32_t a)
+{
+	double c;
+	__asm__ volatile("mcrr p4, #7, %1, %1, c0\n\t"			/* WXIC */
+			 "cdp p4, #0, c0, c0, c1, #0\n\t"
+			 "cdp p4, #1, c0, c0, c1, #1\n\t"
+			 "cdp p4, #8, c0, c0, c0, #1\n\t"
+			 "mrrc p4, #3, %Q0, %R0, c0" : "=r"(c) : "r"(a));
+	return c;
+}
+/* src/xrip386/dcp_double.S */
+double fpu_ddiv(double a, double b);
+double fpu_dsqrt(double a);
+#else
+static inline double dadd(double a, double b) { return a + b; }
+static inline double dsub(double a, double b) { return a - b; }
+static inline double dmul(double a, double b) { return a * b; }
+static inline double dfloat(float a) { return a; }
+static inline double dint(int32_t a) { return a; }
+#define fpu_ddiv(a, b) ((a) / (b))
+#define fpu_dsqrt(a) sqrt(a)
+#endif
+
 /* A register is in f[] when a float has its value, and then only there: with a
  * precision of 24 bits (CW), as games have it, that is nearly always so, and
  * the host's FPU does the arithmetic. Else (wide) it is in st[] or rawst[].
@@ -218,8 +298,8 @@ static double fpget(FPU *fpu, int i)
 	unsigned int idx = (fpu->top + i) & 7;
 	unsigned int mask = 1 << idx;
 	if (!(fpu->wide & mask))
-		return fpu->f[idx];
-	if (!(fpu->rawtagr & mask) && !(fpu->rawtagw & mask)) {
+		return dfloat(fpu->f[idx]);
+	if (!((fpu->rawtagr | fpu->rawtagw) & mask)) {
 		fpu->st[idx] = fromf80(fpu->rawst[idx]);
 		fpu->rawtagr |= mask;
 	}
@@ -271,37 +351,50 @@ static void setraw(FPU *fpu, unsigned int idx, F80 raw)
 }
 
 /* ST(to) = ST(from), and FXCH: with all bits */
+struct x87_reg { double st; F80 raw; float f; uint8_t tags; };	/* tags: wide, rawtagr, rawtagw */
+static inline void take(const FPU *fpu, unsigned int k, struct x87_reg *r)
+{
+	r->f = fpu->f[k];
+	r->tags = 0;
+	if (!(fpu->wide >> k & 1u))
+		return;
+	r->tags = 1u | (fpu->rawtagr >> k & 1u) << 1 | (fpu->rawtagw >> k & 1u) << 2;
+	if (r->tags != 1u)
+		r->st = fpu->st[k];
+	if (!(r->tags & 4u))
+		r->raw = fpu->rawst[k];
+}
+static inline void put(FPU *fpu, unsigned int k, const struct x87_reg *r)
+{
+	const uint8_t bit = 1u << k;
+	fpu->f[k] = r->f;
+	if (!r->tags) {
+		fpu->wide &= ~bit;
+		return;
+	}
+	fpu->wide |= bit;
+	fpu->rawtagr = r->tags & 2u ? fpu->rawtagr | bit : fpu->rawtagr & ~bit;
+	fpu->rawtagw = r->tags & 4u ? fpu->rawtagw | bit : fpu->rawtagw & ~bit;
+	if (r->tags != 1u)
+		fpu->st[k] = r->st;
+	if (!(r->tags & 4u))
+		fpu->rawst[k] = r->raw;
+}
 static void fpcopy(FPU *fpu, unsigned int to, unsigned int from)
 {
-	from = (fpu->top + from) & 7;
-	to = (fpu->top + to) & 7;
-	const uint32_t bits = (fpu->wide >> from & 1u) | (fpu->rawtagr >> from & 1u) << 1 | (fpu->rawtagw >> from & 1u) << 2;
-	fpu->f[to] = fpu->f[from];
-	fpu->wide = (fpu->wide & ~(1u << to)) | (bits & 1u) << to;
-	if (!(bits & 1u))
-		return;
-	fpu->st[to] = fpu->st[from];
-	fpu->rawst[to] = fpu->rawst[from];
-	fpu->rawtagr = (fpu->rawtagr & ~(1u << to)) | (bits >> 1 & 1u) << to;
-	fpu->rawtagw = (fpu->rawtagw & ~(1u << to)) | (bits >> 2) << to;
+	struct x87_reg a;
+	take(fpu, (fpu->top + from) & 7, &a);
+	put(fpu, (fpu->top + to) & 7, &a);
 }
 
 static void fpxchg(FPU *fpu, unsigned int i)
 {
 	const unsigned int a = fpu->top & 7, b = (fpu->top + i) & 7;
-	const float f = fpu->f[a];
-	const double st = fpu->st[a];
-	const F80 raw = fpu->rawst[a];
-	const uint32_t bits = (fpu->wide >> a & 1u) | (fpu->rawtagr >> a & 1u) << 1 | (fpu->rawtagw >> a & 1u) << 2;
-	fpcopy(fpu, 0, i);
-	fpu->f[b] = f;
-	fpu->wide = (fpu->wide & ~(1u << b)) | (bits & 1u) << b;
-	if (!(bits & 1u))
-		return;
-	fpu->st[b] = st;
-	fpu->rawst[b] = raw;
-	fpu->rawtagr = (fpu->rawtagr & ~(1u << b)) | (bits >> 1 & 1u) << b;
-	fpu->rawtagw = (fpu->rawtagw & ~(1u << b)) | (bits >> 2) << b;
+	struct x87_reg x, y;
+	take(fpu, a, &x);
+	take(fpu, b, &y);
+	put(fpu, b, &x);
+	put(fpu, a, &y);
 }
 
 static void fppush(FPU *fpu, double val)
@@ -404,15 +497,6 @@ bool cpu_store16(void *cpu, int seg, uword addr, u16 val);
 bool cpu_load32(void *cpu, int seg, uword addr, u32 *res);
 bool cpu_store32(void *cpu, int seg, uword addr, u32 val);
 
-static bool fploadf32(void *cpu, int seg, uword addr, double *res)
-{
-	union union32 u;
-	if(!cpu_load32(cpu, seg, addr, &u.i))
-		return false;
-	*res = u.f;
-	return true;
-}
-
 static bool fploadf64(void *cpu, int seg, uword addr, double *res)
 {
 	u32 v1, v2;
@@ -443,7 +527,7 @@ static bool fploadi16(void *cpu, int seg, uword addr, double *res)
 	u16 v;
 	if(!cpu_load16(cpu, seg, addr, &v))
 		return false;
-	*res = (s16) v;
+	*res = dint((s16) v);
 	return true;
 }
 
@@ -452,7 +536,7 @@ static bool fploadi32(void *cpu, int seg, uword addr, double *res)
 	u32 v;
 	if(!cpu_load32(cpu, seg, addr, &v))
 		return false;
-	*res = (s32) v;
+	*res = dint((s32) v);
 	return true;
 }
 
@@ -507,10 +591,13 @@ static bool fploadbcd(void *cpu, int seg, uword addr, double *res)
 static bool fpstoref32(FPU *fpu, void *cpu, int seg, uword addr)
 {
 	union union32 u;
-	if (fpu->wide >> fpu->top & 1)
-		u.f = round24(fpget(fpu, 0), rounding(fpu));
-	else
+	if (fpu->wide >> fpu->top & 1) {
+		const double val = round24(fpget(fpu, 0), rounding(fpu));
+		if (!as_float(val, &u.f))
+			u.f = val;		/* too large or too small */
+	} else {
 		u.f = fpu->f[fpu->top];
+	}
 	return cpu_store32(cpu, seg, addr, u.i);
 }
 
@@ -536,41 +623,55 @@ static bool fpstoref80(void *cpu, int seg, uword addr, F80 f80)
 	return true;
 }
 
+/* To an integer: to the nearest, down, up, or towards 0 */
 static double fpround(double x, int rc)
 {
-	switch (rc) {
-	case 0:
-		return nearbyint(x);
-	case 1:
-		return floor(x);
-	case 2:
-		return ceil(x);
-	case 3:
-		return trunc(x);
+	union union64 u = { .f = x };
+	const int e = (int)(u.i >> 52 & 0x7ff) - 1023;
+	const uint64_t sign = u.i & (uint64_t)1 << 63;
+	const bool away = rc == (sign ? 1 : 2);
+	if (e >= 52 || !(u.i << 1))
+		return x;
+	if (e < 0) {
+		const bool one = rc ? away : u.i << 1 > (uint64_t)0x3fe << 53;
+		u.i = sign | (one ? (uint64_t)0x3ff << 52 : 0);
+		return u.f;
 	}
-	return x;
+	const uint64_t part = (((uint64_t)1 << 52) - 1) >> e, rest = u.i & part, half = (part >> 1) + 1;
+	if (!rest)
+		return x;
+	u.i -= rest;
+	if (rc ? away : rest > half || (rest == half && (u.i & (part + 1))))
+		u.i += part + 1;		/* (a carry goes to the exponent) */
+	return u.f;
+}
+/* What is behind the point goes; too large for so many bits: the smallest */
+static int64_t fptoint(double x, int bits)
+{
+	const union union64 u = { .f = x };
+	const int e = (int)(u.i >> 52 & 0x7ff) - 1023;
+	if (e < 0)
+		return 0;
+	if (e >= bits - 1)
+		return INT64_MIN >> (64 - bits);
+	uint64_t v = (u.i & (((uint64_t)1 << 52) - 1)) | (uint64_t)1 << 52;
+	v = e <= 52 ? v >> (52 - e) : v << (e - 52);
+	return u.i >> 63 ? -(int64_t)v : (int64_t)v;
 }
 
 static bool fpstorei16(void *cpu, int seg, uword addr, double val)
 {
-	s16 v = val < 32768.0 && val >= -32768.0 ? (s16) val : 0x8000;
-	if (!cpu_store16(cpu, seg, addr, v))
-		return false;
-	return true;
+	return cpu_store16(cpu, seg, addr, (u16)fptoint(val, 16));
 }
 
 static bool fpstorei32(void *cpu, int seg, uword addr, double val)
 {
-	s32 v = val < 2147483648.0 && val >= -2147483648.0 ? (s32) val : INT32_MIN;
-	if (!cpu_store32(cpu, seg, addr, v))
-		return false;
-	return true;
+	return cpu_store32(cpu, seg, addr, (u32)fptoint(val, 32));
 }
 
 static bool fpstorei64(void *cpu, int seg, uword addr, double val)
 {
-	int64_t v = val < 9223372036854775808.0 && val >= -9223372036854775808.0 ?
-		(int64_t) val : INT64_MIN;
+	const int64_t v = fptoint(val, 64);
 	if (!cpu_store32(cpu, seg, addr, v))
 		return false;
 	if (!cpu_store32(cpu, seg, addr + 4, v >> 32))
@@ -580,8 +681,7 @@ static bool fpstorei64(void *cpu, int seg, uword addr, double val)
 
 static bool fpstorebcd(void *cpu, int seg, uword addr, double val)
 {
-	int64_t v = val < 9223372036854775808.0 && val >= -9223372036854775808.0 ?
-		(int64_t) val : INT64_MIN;
+	int64_t v = fptoint(val, 64);
 	int sign = 0;
 	if (v < 0) {
 		sign = 1;
@@ -610,65 +710,117 @@ enum {
 	C3 = 0x4000,
 };
 
-static void fparith(FPU *fpu, int group, unsigned int d, double a, double b)
+/* a with b for the status word */
+static inline uint32_t compared(double a, double b)
+{
+	const union union64 x = { .f = a }, y = { .f = b };
+	if (x.i << 1 > 0xffe0000000000000u || y.i << 1 > 0xffe0000000000000u)
+		return C0 | C2 | C3;			/* a NaN */
+	if (x.i == y.i || !((x.i | y.i) << 1))
+		return C3;
+	return ((int64_t)x.i < 0 ? (int64_t)y.i >= 0 || x.i > y.i : (int64_t)y.i >= 0 && x.i < y.i) ? C0 : 0;
+}
+static inline uint32_t compared_floats(float a, float b)
+{
+	return isunordered(a, b) ? C0 | C2 | C3 : a == b ? C3 : a < b ? C0 : 0;
+}
+static inline void compares(FPU *fpu, int group, uint32_t bits)
+{
+	fpu->sw = (fpu->sw & ~(C0 | C2 | C3)) | bits;
+	if (group == 3)
+		fppop(fpu);
+}
+
+/* +0 = a + b by rounding to the nearest, and CW rounds down: that is -0, but for +0 and +0 */
+static inline bool x_minus_x(const FPU *fpu, double c, double a, double b)
+{
+	const union union64 u = { .f = c }, x = { .f = a }, y = { .f = b };
+	return !u.i && rounding(fpu) == 1 && (x.i | y.i);
+}
+
+/* ST(d) = a op b, FCOM and FCOMP: at least one is no float */
+static __attribute__((noinline)) void fparith(FPU *fpu, int group, unsigned int d, double a, double b)
 {
 	double c;
-	float x, y, z;
-	if ((group < 2 || group > 3) && as_float(a, &x) && as_float(b, &y) &&
-	    host_arith(fpu, group, x, y, &z)) {
-		const unsigned int idx = (fpu->top + d) & 7;
-		fpu->f[idx] = z;
-		fpu->wide &= ~(1u << idx);
-		return;
-	}
 	switch (group) {
 	case 0: // FADD
-		c = a + b;
+		c = dadd(a, b);
+		if (x_minus_x(fpu, c, a, b))
+			c = -0.0;
 		break;
 	case 1: // FMUL
-		c = a * b;
+		c = dmul(a, b);
 		break;
 	case 2: // FCOM
 	case 3: // FCOMP
-		if (isunordered(a, b)) {
-			fpu->sw |= C0 | C2 | C3;
-		} else if (a == b) {
-			fpu->sw |= C3;
-			fpu->sw &= ~(C0 | C2);
-		} else if (a < b) {
-			fpu->sw |= C0;
-			fpu->sw &= ~(C2 | C3);
-		} else {
-			fpu->sw &= ~(C0 | C2 | C3);
-		}
-		break;
+		compares(fpu, group, compared(a, b));
+		return;
 	case 4: // FSUB
-		c = a - b;
+		c = dsub(a, b);
+		if (x_minus_x(fpu, c, a, -b))
+			c = -0.0;
 		break;
 	case 5: // FSUBR
-		c = b - a;
+		c = dsub(b, a);
+		if (x_minus_x(fpu, c, b, -a))
+			c = -0.0;
 		break;
 	case 6: // FDIV
-		c = a / b;
+		c = fpu_ddiv(a, b);
 		break;
-	case 7: // FDIVR
-		c = b / a;
+	default: // FDIVR
+		c = fpu_ddiv(b, a);
 		break;
-	default:
-		assert(false);
 	}
-	if (group == 3) {
-		fppop(fpu);
-	} else if (group != 2) {
-		fpset(fpu, d, fpu->precise ? c : round24(c, rounding(fpu)));
+	fpset(fpu, d, fpu->precise ? c : round24(c, rounding(fpu)));
+}
+/* The same for floats: the host does it, mostly */
+static __attribute__((noinline)) void fparith_floats(FPU *fpu, int group, unsigned int d, float a, float b)
+{
+	float c;
+	if (group == 2 || group == 3) {
+		compares(fpu, group, compared_floats(a, b));
+	} else if (host_arith(fpu, group, a, b, &c)) {
+		const unsigned int idx = (fpu->top + d) & 7;
+		fpu->f[idx] = c;
+		fpu->wide &= ~(1u << idx);
+	} else {
+		fparith(fpu, group, d, dfloat(a), dfloat(b));
 	}
+}
+static inline bool is_float(const FPU *fpu, unsigned int i) { return !(fpu->wide >> ((fpu->top + i) & 7) & 1); }
+static inline float float_at(const FPU *fpu, unsigned int i) { return fpu->f[(fpu->top + i) & 7]; }
+/* ST(d) = ST0 op ST(i) */
+static __attribute__((noinline)) void fparith_registers(FPU *fpu, int group, unsigned int d, unsigned int i)
+{
+	if (is_float(fpu, 0) && is_float(fpu, i))
+		fparith_floats(fpu, group, d, float_at(fpu, 0), float_at(fpu, i));
+	else
+		fparith(fpu, group, d, fpget(fpu, 0), fpget(fpu, i));
+}
+/* ST0 = ST0 op b, a float */
+static inline __attribute__((always_inline)) void fparith_float(FPU *fpu, int group, float b)
+{
+	if (is_float(fpu, 0))
+		fparith_floats(fpu, group, 0, float_at(fpu, 0), b);
+	else
+		fparith(fpu, group, 0, fpget(fpu, 0), dfloat(b));
+}
+/* or a double */
+static __attribute__((noinline)) void fparith_double(FPU *fpu, int group, double b)
+{
+	float f;
+	if (is_float(fpu, 0) && as_float(b, &f))
+		fparith_floats(fpu, group, 0, float_at(fpu, 0), f);
+	else
+		fparith(fpu, group, 0, fpget(fpu, 0), b);
 }
 
 /* fast32_m33.S: group for a and b to register d, where the host's float is not enough */
 void fpu_arith_odd(FPU *fpu, int group, unsigned int d, uint32_t a, uint32_t b)
 {
 	const union union32 x = { .i = a }, y = { .i = b };
-	fparith(fpu, group, d - fpu->top, x.f, y.f);
+	fparith_floats(fpu, group, d - fpu->top, x.f, y.f);
 }
 
 bool fpu_exec2(FPU *fpu, void *cpu, bool opsz16, int op, int group, int seg, uint32_t addr)
@@ -676,12 +828,11 @@ bool fpu_exec2(FPU *fpu, void *cpu, bool opsz16, int op, int group, int seg, uin
 	double a;
 	switch (op) {
 	case 0: {
-		a = fpget(fpu, 0);
-		double b;
-		if (!fploadf32(cpu, seg, addr, &b)) {
+		union union32 b;
+		if (!cpu_load32(cpu, seg, addr, &b.i)) {
 			return false;
 		}
-		fparith(fpu, group, 0, a, b);
+		fparith_float(fpu, group, b.f);
 		break;
 	}
 	case 1: {
@@ -765,12 +916,9 @@ bool fpu_exec2(FPU *fpu, void *cpu, bool opsz16, int op, int group, int seg, uin
 		break;
 	}
 	case 2: {
-		a = fpget(fpu, 0);
-		double b;
-		bool r = fploadi32(cpu, seg, addr, &b);
-		if (!r)
+		if (!fploadi32(cpu, seg, addr, &a))
 			return false;
-		fparith(fpu, group, 0, a, b);
+		fparith_double(fpu, group, a);
 		break;
 	}
 	case 3:
@@ -824,12 +972,9 @@ bool fpu_exec2(FPU *fpu, void *cpu, bool opsz16, int op, int group, int seg, uin
 		}
 		break;
 	case 4: {
-		a = fpget(fpu, 0);
-		double b;
-		bool r = fploadf64(cpu, seg, addr, &b);
-		if (!r)
+		if (!fploadf64(cpu, seg, addr, &a))
 			return false;
-		fparith(fpu, group, 0, a, b);
+		fparith_double(fpu, group, a);
 		break;
 	}
 	case 5:
@@ -937,12 +1082,9 @@ bool fpu_exec2(FPU *fpu, void *cpu, bool opsz16, int op, int group, int seg, uin
 		}
 		break;
 	case 6: {
-		a = fpget(fpu, 0);
-		double b;
-		bool r = fploadi16(cpu, seg, addr, &b);
-		if (!r)
+		if (!fploadi16(cpu, seg, addr, &a))
 			return false;
-		fparith(fpu, group, 0, a, b);
+		fparith_double(fpu, group, a);
 		break;
 	}
 	case 7:
@@ -1031,26 +1173,16 @@ static bool cmov_cond(FPU *fpu, void *cpu, int i)
 
 static void ucomi(FPU *fpu, void *cpu, int i)
 {
-	double a = fpget(fpu, 0);
-	double b = fpget(fpu, i);
-	if (isunordered(a, b)) {
-		cpu_setflags(cpu, ZF | PF | CF, 0);
-	} else if (a == b) {
-		cpu_setflags(cpu, ZF, PF | CF);
-	} else if (a < b) {
-		cpu_setflags(cpu, CF, ZF | PF);
-	} else {
-		cpu_setflags(cpu, 0, ZF | PF | CF);
-	}
+	const uint32_t bits = compared(fpget(fpu, 0), fpget(fpu, i));	/* C3, C2 and C0 are ZF, PF and CF */
+	const uword set = (bits & C3 ? ZF : 0) | (bits & C2 ? PF : 0) | (bits & C0 ? CF : 0);
+	cpu_setflags(cpu, set, (ZF | PF | CF) & ~set);
 }
 
 bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 {
 	switch (op) {
 	case 0: {
-		double a = fpget(fpu, 0);
-		double b = fpget(fpu, i);
-		fparith(fpu, group, 0, a, b);
+		fparith_registers(fpu, group, 0, i);
 		break;
 	}
 	case 1: {
@@ -1089,7 +1221,7 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 				cpu_setexc(cpu, 6, 0);
 				return false;
 			case 4: // FTST
-				fparith(fpu, 2, 0, temp, 0.0);
+				fparith_float(fpu, 2, 0.0f);
 				break;
 			case 5: // FXAM
 				if (signbit(temp)) {
@@ -1208,12 +1340,12 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 				fppop(fpu);
 				break;
 			case 2: { // FSQRT
-				float x, z;
-				if (!fpu->precise && as_float(temp, &x) && host_sqrt(fpu, x, &z)) {
-					fpset(fpu, 0, z);
+				float z;
+				if (!fpu->precise && is_float(fpu, 0) && host_sqrt(fpu, float_at(fpu, 0), &z)) {
+					fpu->f[fpu->top] = z;
 					break;
 				}
-				temp = sqrt(temp);
+				temp = fpu_dsqrt(temp);
 				fpset(fpu, 0, fpu->precise ? temp : round24(temp, rounding(fpu)));
 				break;
 			}
@@ -1256,20 +1388,7 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 		switch (group) {
 		case 5:
 			if (i == 1) { // FUCOMPP
-				double a = fpget(fpu, 0);
-				double b = fpget(fpu, 1);
-				if (isunordered(a, b)) {
-					fpu->sw |= C0 | C2 | C3;
-				} else if (a == b) {
-					fpu->sw |= C3;
-					fpu->sw &= ~(C0 | C2);
-				} else if (a < b) {
-					fpu->sw |= C0;
-					fpu->sw &= ~(C2 | C3);
-				} else {
-					fpu->sw &= ~(C0 | C2 | C3);
-				}
-				fppop(fpu);
+				fparith_registers(fpu, 3, 0, 1);
 				fppop(fpu);
 				break;
 			}
@@ -1322,9 +1441,7 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 		}
 		break;
 	case 4: {
-		double a = fpget(fpu, 0);
-		double b = fpget(fpu, i);
-		fparith(fpu, group, i, a, b);
+		fparith_registers(fpu, group, i, i);
 		break;
 	}
 	case 5: {
@@ -1345,21 +1462,7 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 		case 4: // FUCOM
 		case 5: // FUCOMP
 		{
-			double a = fpget(fpu, 0);
-			double b = fpget(fpu, i);
-			if (isunordered(a, b)) {
-				fpu->sw |= C0 | C2 | C3;
-			} else if (a == b) {
-				fpu->sw |= C3;
-				fpu->sw &= ~(C0 | C2);
-			} else if (a < b) {
-				fpu->sw |= C0;
-				fpu->sw &= ~(C2 | C3);
-			} else {
-				fpu->sw &= ~(C0 | C2 | C3);
-			}
-			if (group == 5)
-				fppop(fpu);
+			fparith_registers(fpu, group - 2, 0, i);
 			break;
 		}
 		case 6:
@@ -1370,9 +1473,7 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 		break;
 	}
 	case 6: {
-		double a = fpget(fpu, 0);
-		double b = fpget(fpu, i);
-		fparith(fpu, group, i, a, b);
+		fparith_registers(fpu, group, i, i);
 		fppop(fpu);
 		break;
 	}

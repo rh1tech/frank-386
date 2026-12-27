@@ -1939,13 +1939,13 @@ void cpu_set_a20(CPU *cpu, int enabled)
 int cpu_get_a20(CPU *cpu) { (void)cpu; return 1; }
 
 #define FPU_MEMORY(bits, type)                                                  \
-bool cpu_load##bits(void *cpu, int segment, uword address, type *value)          \
+LENT_CODE bool cpu_load##bits(void *cpu, int segment, uword address, type *value)          \
 {                                                                              \
-    (void)cpu; (void)segment; *value = mem_read##bits(address); return true;      \
+    (void)cpu; (void)segment; *value = lent_read##bits(address); return true;      \
 }                                                                              \
-bool cpu_store##bits(void *cpu, int segment, uword address, type value)          \
+LENT_CODE bool cpu_store##bits(void *cpu, int segment, uword address, type value)          \
 {                                                                              \
-    (void)cpu; (void)segment; mem_write##bits(address, value); return true;       \
+    (void)cpu; (void)segment; lent_write##bits(address, value); return true;       \
 }
 FPU_MEMORY(8, uint8_t)
 FPU_MEMORY(16, uint16_t)

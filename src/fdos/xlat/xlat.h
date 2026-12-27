@@ -456,6 +456,7 @@ typedef struct {
     volatile uint32_t synth_us;         /* the OPL, in a timer IRQ on core 0: within all others */
     uint32_t service_us, services, poll_us;     /* pc_service_impl(); of it the platform's poll */
     uint32_t room_us, rooms;            /* display memory was lent to the traces (vga_lend()) */
+    uint32_t codes;                     /* so many times with a copy of the code of lent_code.h */
     uint64_t cached, hits;              /* accesses to PSRAM and flash, of both cores; found in the XIP cache */
     uint32_t card_sectors, card_commands, card_us;      /* read from the SD card (sdcard.c), past its caches */
 } fast16_stats_t;

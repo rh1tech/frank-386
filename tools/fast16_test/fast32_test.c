@@ -1098,7 +1098,8 @@ int main(int argc, char **argv)
            jit32_stats.attempts, jit32_stats.insns, jit32_stats.links, jit32_stats.killed, jit32_stats.evicted,
            jit32_stats.compactions, jit32_stats.flushes);
 #if VGA_LENDS
-    printf("display memory: lent %u times\n", vga_lends);
+    extern unsigned lent_codes;
+    printf("display memory: lent %u times, %u of them with a copy of the code\n", vga_lends, lent_codes);
 #endif
 #endif
     return failed != 0;

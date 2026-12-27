@@ -164,10 +164,10 @@ static bool F32_PAGED(f32p_sample)(struct past_watch *w, uint32_t offset, uint32
     if (++w->n >= PAST_ACCESSES && (w->saved <= 0 || w->n >= (past_count ? PAST_MOST_LOOK : PAST_MOST))) f32p_watch_ends(w);
     return true;
 }
-bool f32p_sampled(uint32_t offset, uint32_t *value, uint32_t size, bool store)
+bool F32_LENT(f32p_sampled)(uint32_t offset, uint32_t *value, uint32_t size, bool store)
 {
     struct past_watch *const w = f32p_watch(offset);
-    return w && (offset & 0xFFFu) + size <= 0x1000u && f32p_sample(w, offset, value, size, store);
+    return w && (offset & 0xFFFu) + size <= 0x1000u && AWAY(f32p_sample)(w, offset, value, size, store);
 }
 
 /* The runs of pages with the best sums, in past_range[]. How many. */

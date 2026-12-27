@@ -7,6 +7,7 @@
 
 /* What fast32_m33.S calls stays in flash: its SRAM is for the traces. */
 #define F32_CODE(name) __attribute__((noinline, used)) name
+#define F32_LENT(name) LENT_CODE name     /* (lent_code.h) */
 /* But for this: often enough to be worth more there than traces are. (Behind
  * fast32 in its arena: only while F32_ON.) */
 #if defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
@@ -96,7 +97,7 @@ static inline __attribute__((always_inline)) uint32_t f32_fpu_body(uint32_t opco
     const uint32_t group = modrm >> 3 & 7u, st = modrm & 7u;
     if (modrm < 0xC0u)
         return (opcode == 1u && group == 1u) || (opcode == 3u && (group == 4u || group == 6u)) || (opcode == 5u && group == 5u)
-                   ? false : fpu_exec2(c->fpu, c, false, (int)opcode, (int)group, 0, address);
+                   ? false : LENT(fpu_exec2)(c->fpu, c, false, (int)opcode, (int)group, 0, address);
     switch (opcode) {
     case 1: if (modrm == 0xEFu || (group == 4u && (st & 2u))) return false; break;
     case 2: if (modrm != 0xE9u) return false; break;
@@ -105,7 +106,7 @@ static inline __attribute__((always_inline)) uint32_t f32_fpu_body(uint32_t opco
     case 7: if (group > 3u && modrm != 0xE0u) return false; break;
     default: break;
     }
-    return fpu_exec1(c->fpu, c, (int)opcode, (int)group, st);
+    return LENT(fpu_exec1)(c->fpu, c, (int)opcode, (int)group, st);
 }
 uint32_t F32_CODE(f32_fpu)(uint32_t opcode, uint32_t modrm, uint32_t address) { return f32_fpu_body(opcode, modrm, address); }
 
@@ -149,15 +150,16 @@ static __attribute__((noinline)) void f16_tables(uint8_t what)
 /* With paging fast16 has conventional memory only (f32p_low_there()): nothing
  * it does may fault. 0: a segment here is all in it; more can be ORed. */
 static inline __attribute__((always_inline)) uint32_t f16_beyond(uint32_t base) { return (base | (base + 0x70000u)) >> 20; }
+static __attribute__((noinline)) void f16_accessed(uint16_t selector, descriptor_t d) { mark_accessed(selector, &d); }
 /* A code segment for a direct transfer at the same level, 16-bit */
 static __attribute__((always_inline)) inline bool f16_code(uint16_t selector, uint16_t offset, bool from_stack)
 {
     descriptor_t d;
-    if (!read_descriptor(selector, &d) || !is_code(d) || !is_present(d) || is_conforming(d) || is_big(d) ||
+    if (!AWAY(read_descriptor)(selector, &d) || !is_code(d) || !is_present(d) || is_conforming(d) || is_big(d) ||
         descriptor_dpl(d) != cpl || (from_stack ? (selector & 3u) != cpl : (selector & 3u) > cpl) ||
         (cr0 & CR0_PG && f16_beyond(descriptor_base(d))))
         return false;
-    set_code_segment(selector, d, cpl, offset);
+    AWAY(set_code_segment)(selector, d, cpl, offset);
     return true;
 }
 
@@ -167,7 +169,7 @@ static inline uint32_t f16_stack(void) { return SS_BASE + (stack32 ? dwordregs[r
 /* An instruction that loads a segment register; ip: after its ModR/M and
  * displacement. 0: nothing is done, XRIP runs it; 2: SP is not enough any
  * more. */
-uint32_t F32_CODE(f16_protected)(uint32_t address, uint32_t modrm, uint32_t opcode, uint32_t ip)
+uint32_t F32_LENT(f16_protected)(uint32_t address, uint32_t modrm, uint32_t opcode, uint32_t ip)
 {
     uint8_t segment = opcode == 0x07 || opcode == 0xC4 ? reges : regds;
     uint32_t offset = 0, target;
@@ -178,31 +180,31 @@ uint32_t F32_CODE(f16_protected)(uint32_t address, uint32_t modrm, uint32_t opco
         case 0xA1: segment = regfs; goto pop;           /* 0F A1, 0F A9 */
         case 0xA9: segment = reggs; goto pop;
         case 0x07: case 0x1F: pop:
-            selector = mem_read16(stack + XRIP_SP);
+            selector = lent_read16(stack + XRIP_SP);
             break;
         case 0x8E:
             if (field > 5u || field == regcs) return false;
             segment = (uint8_t)field;
-            selector = modrm >= 0xC0u ? (uint16_t)dwordregs[modrm & 7u] : mem_read16(address);
+            selector = modrm >= 0xC0u ? (uint16_t)dwordregs[modrm & 7u] : lent_read16(address);
             break;
         case 0xC4: case 0xC5:
-            offset = mem_read16(address);
-            selector = mem_read16(address + 2u);
+            offset = lent_read16(address);
+            selector = lent_read16(address + 2u);
             break;
         case 0xCA: case 0xCB: {
             const uint16_t sp = XRIP_SP;
-            const uint32_t release = opcode == 0xCA ? mem_read16(CS_BASE + ip) : 0u;
-            offset = mem_read16(stack + sp);
-            if ((stack32 && release > 64u) || !f16_code(mem_read16(stack + (uint16_t)(sp + 2u)), (uint16_t)offset, true))
+            const uint32_t release = opcode == 0xCA ? lent_read16(CS_BASE + ip) : 0u;
+            offset = lent_read16(stack + sp);
+            if ((stack32 && release > 64u) || !f16_code(lent_read16(stack + (uint16_t)(sp + 2u)), (uint16_t)offset, true))
                 return false;
             XRIP_SP = (uint16_t)(sp + 4u + release);
             return true;
         }
         default:
             if (opcode == 0xFF) {
-                target = mem_read32(address);
+                target = lent_read32(address);
             } else {
-                target = mem_read32(CS_BASE + ip);
+                target = lent_read32(CS_BASE + ip);
                 ip += 4u;
             }
             {
@@ -210,19 +212,22 @@ uint32_t F32_CODE(f16_protected)(uint32_t address, uint32_t modrm, uint32_t opco
                 if (!f16_code((uint16_t)(target >> 16), (uint16_t)target, false)) return false;
                 if (opcode == 0x9A || (opcode == 0xFF && field == 3u)) {
                     const uint16_t sp = (uint16_t)(XRIP_SP - 2u);
-                    mem_write16(stack + sp, cs);
+                    lent_write16(stack + sp, cs);
                     XRIP_SP = (uint16_t)(sp - 2u);
-                    mem_write16(stack + XRIP_SP, (uint16_t)ip);
+                    lent_write16(stack + XRIP_SP, (uint16_t)ip);
                 }
             }
             return true;
     }
     if (selector & ~3u) {
         descriptor_t d;
-        if (!read_descriptor(selector, &d) || !segment_load_allowed(segment, selector, d) || !is_present(d) ||
+        if (!AWAY(read_descriptor)(selector, &d) || !segment_load_allowed(segment, selector, d) || !is_present(d) ||
             (cr0 & CR0_PG && f16_beyond(descriptor_base(d))))
             return false;
-        install_segment(segment, selector, d);
+        if (!(d.high & 0x100u)) AWAY(f16_accessed)(selector, d);
+        segregs[segment] = selector;
+        segment_base[segment] = descriptor_base(d);
+        if (segment == regss) stack32 = is_big(d);
     } else {
         if (segment == regss) return false;
         segregs[segment] = selector;

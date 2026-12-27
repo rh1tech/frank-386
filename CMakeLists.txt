@@ -466,6 +466,9 @@ set_source_files_properties(src/xrip386/cpu.c PROPERTIES COMPILE_OPTIONS "-O2;-f
 set_source_files_properties(src/xrip386/fast32_jit.c PROPERTIES COMPILE_OPTIONS "-Os")
 # The same, and the JavaScript engine is large
 set_source_files_properties(src/js_api.c PROPERTIES COMPILE_OPTIONS "-Os")
+# It is copied to where the display lends memory (src/xrip386/lent_code.h): no
+# relative calls out of there, and no tables with addresses in it
+set_source_files_properties(src/fpu.c PROPERTIES COMPILE_OPTIONS "-mlong-calls;-fno-jump-tables")
 set(EMU_CORE_SOURCES
     # CPU and core
     ${CPU_SOURCES}
@@ -575,6 +578,7 @@ set(EMU_CORE_SOURCES
 
     # Optional devices (can be disabled for size)
     src/fpu.c      # FPU emulation - disabled for initial port
+    src/xrip386/dcp_double.S
     # src/ne2000.c   # Network - disabled for initial port
 
     # Configuration

@@ -36,6 +36,12 @@ if [[ "${1:-}" == --jit || "${1:-}" == --jit32 ]]; then
     flags+=(-DFAST16_JIT=1 -DJIT16_EXACT=1 -DJIT16_HOT=1u -DJIT32_HOT=1u -DXLAT=1 -DXLAT_HOST_TEST -DXLAT_ARENA_SIZE=524288u
         -DXLAT_SLICE_US=400u -DXLAT_TRACES=1 -DXLAT_HLE=1 -I../../src/fdos/xlat)
     sources+=(../../src/fdos/xlat/*.c ../../src/xrip386/fast16_jit.c ../../src/xrip386/fast32_jit.c)
+    [[ "$out" != *-jit32 ]] || {        # with the copy of src/xrip386/lent_code.h, as memmap.ld.in has it
+        flags+=(-DLENT_CODE_TEST)
+        arm-linux-gnueabihf-gcc "${flags[@]}" -mlong-calls -fno-jump-tables -c ../../src/fpu.c -o "$out-fpu.o"
+        arm-linux-gnueabihf-objcopy --rename-section .text=lent_text "$out-fpu.o"
+        sources=("${sources[@]/..\/..\/src\/fpu.c/$out-fpu.o}")
+    }
     # a small arena: every trace makes room for itself; a large one: they stay
     arm-linux-gnueabihf-gcc "${flags[@]}" -DJIT32_PATIENCE=1u -DXLAT_SRAM_ARENA_SIZE=1536u -DJIT32_TEST_ARENA=2560u -DJIT16_PAYS=0u -DJIT16_MARGIN=0u \
         -DJIT16_BATCH=64u -DJIT32_BIG=0x3C00u -DJIT32_TRACES=40u -DJIT32_ENOUGH=0u -DROOM_WAIT=4096u -DROOM_WAIT_MAX=8192u "${sources[@]}" -lm -Wl,-z,noexecstack -o "$out-small"

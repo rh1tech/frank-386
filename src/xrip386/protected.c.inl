@@ -86,7 +86,7 @@ static __attribute__((noreturn)) void page_fault(uint32_t linear, uint8_t error_
 #define table_write32(physical, v) past_write(physical, v, 4u)
 
 // The host's address of a whole page of plain guest memory, or NULL
-static uint8_t *direct_frame(uint32_t frame) {
+static LENT_CODE uint8_t *direct_frame(uint32_t frame) {
     if (frame < fast_size) return fast_memory + frame + past_by(frame);
     if (frame - HMA_START < extended_size && extended_size - (frame - HMA_START) >= 0x1000u)
         return extended_memory + (frame - HMA_START) + past_by(frame);
@@ -97,13 +97,14 @@ static uint8_t *direct_frame(uint32_t frame) {
  * tells of those. */
 #if FAST16_JIT && FAST32
 #define HAS_CODE(frame) jit32_has_code(frame, 0x1000u)
-static __attribute__((noinline)) bool unchanged_code(uint32_t physical, uint32_t v, uint32_t width)
+static LENT_CODE bool unchanged_code(uint32_t physical, uint32_t v, uint32_t width)
 {
     if (!HAS_CODE(physical & PAGE_MASK)) return false;
-    uint32_t was = v;
-    __builtin_memcpy(&was, fast_memory + physical, width);
+    uint32_t was;
+    const uint8_t *const at = fast_memory + physical + past_by(physical);
+    was = width == 1u ? *at : width == 2u ? *(const uint16_t *)(const void *)at : *(const uint32_t *)(const void *)at;
     if (was == v) return true;
-    jit32_note_write(physical, width);
+    if (AWAY(jit32_written)(physical, width)) jit32_killed = 1;
     return false;
 }
 #define SAME_CODE(physical, v, width) (jit32_code_size && unchanged_code(physical, v, width))
@@ -111,17 +112,18 @@ static __attribute__((noinline)) bool unchanged_code(uint32_t physical, uint32_t
 #define HAS_CODE(frame) false
 #define SAME_CODE(physical, v, width) false
 #endif
-static __attribute__((noinline)) uint32_t page_walk(uint32_t linear, bool write) {
+#define PAGE_FAULT(linear, error_code) do { AWAY(page_fault)(linear, error_code); __builtin_unreachable(); } while (0)
+static LENT_CODE uint32_t page_walk(uint32_t linear, bool write) {
     const bool user = USER_ACCESS;
     const uint8_t error_code = (write ? 2 : 0) | (user ? 4 : 0);
     const uint32_t directory_address = (cr3 & PAGE_MASK) + (linear >> 22) * 4;
     const uint32_t directory = table_read32(directory_address);
-    if (!(directory & 1)) page_fault(linear, error_code);
+    if (!(directory & 1)) PAGE_FAULT(linear, error_code);
     const uint32_t table_address = (directory & PAGE_MASK) + ((linear >> 12) & 0x3FF) * 4;
     const uint32_t table = table_read32(table_address);
-    if (!(table & 1)) page_fault(linear, error_code);
+    if (!(table & 1)) PAGE_FAULT(linear, error_code);
     const bool user_page = directory & table & 4, writable = directory & table & 2;
-    if (user && (!user_page || (write && !writable))) page_fault(linear, error_code | 1);
+    if (user && (!user_page || (write && !writable))) PAGE_FAULT(linear, error_code | 1);
     // the 386 sets the accessed bits, and the dirty bit on a write
     if (!(directory & 0x20)) table_write32(directory_address, directory | 0x20);
     const uint32_t new_table = table | 0x20 | (write ? 0x40 : 0);
@@ -143,7 +145,7 @@ static __attribute__((noinline)) uint32_t page_walk(uint32_t linear, bool write)
     return frame | (linear & 0xFFF);
 }
 
-static __attribute__((noinline)) uint32_t translate(uint32_t linear, bool write) {
+static LENT_CODE uint32_t translate(uint32_t linear, bool write) {
     const device_tlb_entry_t *entry = &device_tlb[(linear >> 12) & (DEVICE_TLB_SIZE - 1)];
     if (entry->page == linear >> 12 && (!write || entry->dirty) &&
         (!USER_ACCESS || (entry->user && (!write || entry->writable)))) {
@@ -154,7 +156,7 @@ static __attribute__((noinline)) uint32_t translate(uint32_t linear, bool write)
 
 // What tlb[] does not have. A word or dword that crosses a page goes in parts; both pages are
 // looked up before the first part is written.
-static __attribute__((noinline)) uint32_t paged_read_slow(uint32_t a, uint32_t width) {
+static LENT_CODE uint32_t paged_read_slow(uint32_t a, uint32_t width) {
     if ((a & 0xFFF) + width > 0x1000u) {
         uint32_t value = 0;
         for (uint32_t i = 0; i < width; i++) value |= (uint32_t) past_read(translate(a + i, false), 1u) << i * 8;
@@ -163,7 +165,7 @@ static __attribute__((noinline)) uint32_t paged_read_slow(uint32_t a, uint32_t w
     const uint32_t physical = translate(a, false);
     return past_read(physical, width);
 }
-static __attribute__((noinline)) void paged_write_slow(uint32_t a, uint32_t v, uint32_t width) {
+static LENT_CODE void paged_write_slow(uint32_t a, uint32_t v, uint32_t width) {
     if ((a & 0xFFF) + width > 0x1000u) {
         (void) translate(a, true);
         (void) translate(a + width - 1, true);
@@ -187,18 +189,18 @@ static __attribute__((noinline)) void paged_write_slow(uint32_t a, uint32_t v, u
 
 static __time_critical_func() uint8_t paged_read8(uint32_t a) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
-    return TLB_HIT(entry, read, a, 1) ? *(uint8_t *) TLB_HOST(entry, a) : (uint8_t) paged_read_slow(a, 1);
+    return TLB_HIT(entry, read, a, 1) ? *(uint8_t *) TLB_HOST(entry, a) : (uint8_t) LENT(paged_read_slow)(a, 1);
 }
 static __time_critical_func() uint16_t paged_read16(uint32_t a) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
-    if (!TLB_HIT(entry, read, a, 2)) return (uint16_t) paged_read_slow(a, 2);
+    if (!TLB_HIT(entry, read, a, 2)) return (uint16_t) LENT(paged_read_slow)(a, 2);
     uint16_t value;
     __builtin_memcpy(&value, TLB_HOST(entry, a), 2);
     return value;
 }
 static __time_critical_func() uint32_t paged_read32(uint32_t a) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
-    if (!TLB_HIT(entry, read, a, 4)) return paged_read_slow(a, 4);
+    if (!TLB_HIT(entry, read, a, 4)) return LENT(paged_read_slow)(a, 4);
     uint32_t value;
     __builtin_memcpy(&value, TLB_HOST(entry, a), 4);
     return value;
@@ -206,17 +208,17 @@ static __time_critical_func() uint32_t paged_read32(uint32_t a) {
 static __time_critical_func() void paged_write8(uint32_t a, uint8_t v) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
     if (TLB_HIT(entry, write, a, 1)) *(uint8_t *) TLB_HOST(entry, a) = v;
-    else paged_write_slow(a, v, 1);
+    else LENT(paged_write_slow)(a, v, 1);
 }
 static __time_critical_func() void paged_write16(uint32_t a, uint16_t v) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
     if (TLB_HIT(entry, write, a, 2)) __builtin_memcpy(TLB_HOST(entry, a), &v, 2);
-    else paged_write_slow(a, v, 2);
+    else LENT(paged_write_slow)(a, v, 2);
 }
 static __time_critical_func() void paged_write32(uint32_t a, uint32_t v) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
     if (TLB_HIT(entry, write, a, 4)) __builtin_memcpy(TLB_HOST(entry, a), &v, 4);
-    else paged_write_slow(a, v, 4);
+    else LENT(paged_write_slow)(a, v, 4);
 }
 
 /* Mode transitions and system instructions are cold relative to the
@@ -428,14 +430,30 @@ static __time_critical_func() void check_gate(uint16_t selector, descriptor_t ga
     if (!is_present(gate)) raise_fault(11, selector & ~3u);
 }
 
+// system_read32() and so on for what is lent (lent_code.h)
+#define LENT_SYSTEM(bits) \
+static inline __attribute__((always_inline)) uint##bits##_t lent_system_read##bits(uint32_t linear) { \
+    supervisor_access = 1; \
+    const uint##bits##_t value = lent_read##bits(linear); \
+    supervisor_access = 0; \
+    return value; \
+} \
+static inline __attribute__((always_inline)) void lent_system_write##bits(uint32_t linear, uint##bits##_t value) { \
+    supervisor_access = 1; \
+    lent_write##bits(linear, value); \
+    supervisor_access = 0; \
+}
+LENT_SYSTEM(16)
+LENT_SYSTEM(32)
+
 // LLDT and task switches: a null selector leaves no LDT.
-static void load_ldtr(uint16_t selector) {
+static LENT_CODE void load_ldtr(uint16_t selector) {
     descriptor_t d;
     ldtr_selector = selector;
     ldtr = (table_register_t) {0, 0};
     if (!(selector & ~3u)) return;
-    if (!read_descriptor(selector, &d) || is_segment(d) || system_type(d) != 2) raise_fault(13, selector & ~3u);
-    if (!is_present(d)) raise_fault(11, selector & ~3u);
+    if (!AWAY(read_descriptor)(selector, &d) || is_segment(d) || system_type(d) != 2) AWAY(raise_fault)(13, selector & ~3u);
+    if (!is_present(d)) AWAY(raise_fault)(11, selector & ~3u);
     ldtr = (table_register_t) {descriptor_base(d), descriptor_limit(d)};
 }
 
@@ -452,51 +470,55 @@ static void set_tss_busy(uint16_t selector, bool busy) {
 
 enum { TASK_JMP, TASK_CALL, TASK_IRET };
 
+static __attribute__((noinline)) void task_v86_segments(const uint8_t *order, const uint16_t *segments) {
+    for (int i = 0; i < 6; i++) load_segment(order[i], segments[i]);
+}
+
 // The 386 TSS: EIP at 20h, EFLAGS 24h, EAX..EDI 28h-44h, ES CS SS DS FS GS 48h-5Ch, LDT 60h, CR3 1Ch
-static __attribute__((noinline)) void task_switch(uint16_t selector, uint8_t reason, int32_t error_code) {
+static LENT_CODE void task_switch(uint16_t selector, uint8_t reason, int32_t error_code) {
     descriptor_t d;
-    if (!read_descriptor(selector, &d) || is_segment(d)) raise_fault(13, selector & ~3u);
+    if (!AWAY(read_descriptor)(selector, &d) || is_segment(d)) AWAY(raise_fault)(13, selector & ~3u);
     if (system_type(d) == 5) { // a task gate in the GDT or LDT
-        if (!is_present(d)) raise_fault(11, selector & ~3u);
+        if (!is_present(d)) AWAY(raise_fault)(11, selector & ~3u);
         selector = d.low >> 16;
-        if ((selector & 4) || !read_descriptor(selector, &d) || is_segment(d)) raise_fault(13, selector & ~3u);
+        if ((selector & 4) || !AWAY(read_descriptor)(selector, &d) || is_segment(d)) AWAY(raise_fault)(13, selector & ~3u);
     }
     if (system_type(d) != (reason == TASK_IRET ? 0xB : 9)) { // a busy, or an available, 386 TSS
-        if ((system_type(d) & 7) == 1 || (system_type(d) & 7) == 3) printf("[CPU] 286 TSS is not emulated\r\n");
-        raise_fault(13, selector & ~3u);
+        if ((system_type(d) & 7) == 1 || (system_type(d) & 7) == 3) AWAY(printf)("[CPU] 286 TSS is not emulated\r\n");
+        AWAY(raise_fault)(13, selector & ~3u);
     }
-    if (!is_present(d)) raise_fault(11, selector & ~3u);
-    if (descriptor_limit(d) < 0x67 || !tss32) raise_fault(10, selector & ~3u);
+    if (!is_present(d)) AWAY(raise_fault)(11, selector & ~3u);
+    if (descriptor_limit(d) < 0x67 || !tss32) AWAY(raise_fault)(10, selector & ~3u);
 
-    uint32_t flags = makeflagsword() | (x86_flags.value & 0x30000);
+    uint32_t flags = AWAY(makeflagsword)() | (x86_flags.value & 0x30000);
     if (reason == TASK_IRET) flags &= ~0x4000u; // the old task leaves its nested state
-    system_write32(tr.base + 0x20, xrip_ip);
-    system_write32(tr.base + 0x24, flags);
-    for (int r = 0; r < 8; r++) system_write32(tr.base + 0x28 + r * 4, dwordregs[r]);
+    lent_system_write32(tr.base + 0x20, xrip_ip);
+    lent_system_write32(tr.base + 0x24, flags);
+    for (int r = 0; r < 8; r++) lent_system_write32(tr.base + 0x28 + r * 4, dwordregs[r]);
     static const uint8_t order[6] = {reges, regcs, regss, regds, regfs, reggs};
-    for (int i = 0; i < 6; i++) system_write16(tr.base + 0x48 + i * 4, segregs[order[i]]);
-    if (reason != TASK_CALL) set_tss_busy(tr_selector, false);
-    if (reason != TASK_IRET) set_tss_busy(selector, true);
+    for (int i = 0; i < 6; i++) lent_system_write16(tr.base + 0x48 + i * 4, segregs[order[i]]);
+    if (reason != TASK_CALL) AWAY(set_tss_busy)(tr_selector, false);
+    if (reason != TASK_IRET) AWAY(set_tss_busy)(selector, true);
 
     const uint32_t base = descriptor_base(d);
-    if (reason == TASK_CALL) system_write16(base, tr_selector); // back link
+    if (reason == TASK_CALL) lent_system_write16(base, tr_selector); // back link
     // read the whole new state before CR3 changes the address space
-    const uint32_t new_cr3 = system_read32(base + 0x1C), new_eip = system_read32(base + 0x20);
-    uint32_t new_flags = system_read32(base + 0x24), registers[8];
+    const uint32_t new_cr3 = lent_system_read32(base + 0x1C), new_eip = lent_system_read32(base + 0x20);
+    uint32_t new_flags = lent_system_read32(base + 0x24), registers[8];
     uint16_t segments[6];
-    for (int r = 0; r < 8; r++) registers[r] = system_read32(base + 0x28 + r * 4);
-    for (int i = 0; i < 6; i++) segments[i] = system_read16(base + 0x48 + i * 4);
-    const uint16_t ldt = system_read16(base + 0x60);
+    for (int r = 0; r < 8; r++) registers[r] = lent_system_read32(base + 0x28 + r * 4);
+    for (int i = 0; i < 6; i++) segments[i] = lent_system_read16(base + 0x48 + i * 4);
+    const uint16_t ldt = lent_system_read16(base + 0x60);
 
     tr_selector = selector;
     tr = (table_register_t) {base, descriptor_limit(d)};
     cr0 |= 8; // TS
     if (cr0 & CR0_PG) {
         cr3 = new_cr3;
-        flush_tlb();
+        AWAY(flush_tlb)();
     }
     if (reason == TASK_CALL) new_flags |= 0x4000; // NT
-    flags_now()->value = (new_flags & 0x37FD5) | 2;
+    x86_flags.value = (new_flags & 0x37FD5) | 2; // (makeflagsword() left no lazy ones)
     memcpy(dwordregs, registers, sizeof registers);
     load_ldtr(ldt);
     protected_mode = !v86;
@@ -504,16 +526,16 @@ static __attribute__((noinline)) void task_switch(uint16_t selector, uint8_t rea
         cpl = 3;
         stack32 = 0;
         set_code32(0);
-        for (int i = 0; i < 6; i++) load_segment(order[i], segments[i]);
+        AWAY(task_v86_segments)(order, segments);
         xrip_ip = new_eip & 0xFFFF;
     } else {
         const uint16_t cs = segments[1];
-        set_code_segment(cs, code_descriptor(cs), cs & 3, new_eip);
+        AWAY(set_code_segment)(cs, AWAY(code_descriptor)(cs), cs & 3, new_eip);
         for (int i = 0; i < 6; i++) {
-            if (order[i] != regcs) load_segment_protected(order[i], segments[i]);
+            if (order[i] != regcs) AWAY(load_segment_protected)(order[i], segments[i]);
         }
     }
-    if (error_code != NO_ERROR_CODE) push32(error_code);
+    if (error_code != NO_ERROR_CODE) AWAY(push32)(error_code);
 }
 
 static __time_critical_func() void far_jump(uint16_t selector, uint32_t offset) {
@@ -528,7 +550,7 @@ static __time_critical_func() void far_jump(uint16_t selector, uint32_t offset) 
     if (!is_segment(d)) { // a call gate, to the same privilege level
         const uint8_t type = system_type(d);
         if (type != 4 && type != 0xC) {
-            task_switch(selector, TASK_JMP, NO_ERROR_CODE);
+            LENT(task_switch)(selector, TASK_JMP, NO_ERROR_CODE);
             return;
         }
         check_gate(selector, d);
@@ -564,7 +586,7 @@ static __time_critical_func() void far_call(uint16_t selector, uint32_t offset, 
     }
     const uint8_t type = system_type(d);
     if (type != 4 && type != 0xC) {
-        task_switch(selector, TASK_CALL, NO_ERROR_CODE);
+        LENT(task_switch)(selector, TASK_CALL, NO_ERROR_CODE);
         return;
     }
     check_gate(selector, d);
@@ -649,7 +671,7 @@ static __time_critical_func() void protected_interrupt(uint8_t vector, int32_t e
     if (type == 5) { // a task gate: the TSS selector is in it
         if (software && descriptor_dpl(gate) < cpl) raise_fault(13, idt_error);
         if (!is_present(gate)) raise_fault(11, idt_error);
-        task_switch(gate.low >> 16, TASK_CALL, error_code);
+        LENT(task_switch)(gate.low >> 16, TASK_CALL, error_code);
         return;
     }
     if (is_segment(gate) || (type & 7) < 6) raise_fault(13, idt_error); // 286/386 interrupt and trap gates
@@ -722,7 +744,7 @@ static __time_critical_func() void interrupt_return(bool size32) {
         return;
     }
     if (nt) { // return to the task in the back link
-        task_switch(system_read16(tr.base), TASK_IRET, NO_ERROR_CODE);
+        LENT(task_switch)(system_read16(tr.base), TASK_IRET, NO_ERROR_CODE);
         return;
     }
     const uint32_t offset = pop_sized(size32);

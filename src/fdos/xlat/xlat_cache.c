@@ -26,6 +26,7 @@
 #if FAST16_JIT
 #include "../../xrip386/fast16_jit.h"
 #include "../../vga.h"
+#include "../../xrip386/lent_code.h"
 #if VGA_LENDS
 #if defined(XLAT_HOST_TEST)
 #include "hardware/structs/timer.h"
@@ -560,9 +561,42 @@ static uint8_t *room_copy(void) { return traces_block + JIT32_MEMORY; }
 static uint32_t room_begins;            /* in the display memory */
 static uint8_t *room_l1;                /* what the traces have otherwise */
 static uint32_t room_l1_size;
+#if LENDS_CODE
+#define LENT_LEAST 0x20000u             /* what the traces must have beside it */
+#if defined(LENT_CODE_TEST)
+unsigned lent_codes;
+#endif
+/* The functions of lent_code.h to there. A BL or B.W out of them would go
+ * wrong: none, then. (What is between the functions reads as instructions, too,
+ * but not as such ones) */
+static bool lend_code(uint8_t *place, uint32_t size)
+{
+    const uint32_t by = (uint32_t)(uintptr_t)place - (uint32_t)(uintptr_t)__start_lent_text;
+    const uint16_t *const code = (const uint16_t *)(const void *)place;
+    xlat_memcpy(place, __start_lent_text, size);
+    for (uint32_t k = 0; k + 1u < size / 2u; ++k) {
+        const uint32_t a = code[k];
+        if (a < 0xE800u) continue;                                      /* 16 bits */
+        const uint32_t b = code[++k];
+        if (a >> 11 != 0x1Eu || (b & 0x9000u) != 0x9000u || ((k & 1u) && b == 0xFFFFu)) continue;       /* (0xFFFFFnnn) */
+        const uint32_t s = a >> 10 & 1u, i1 = ~(b >> 13 ^ s) & 1u, i2 = ~(b >> 11 ^ s) & 1u;
+        const int32_t to = (int32_t)((s << 24 | i1 << 23 | i2 << 22 | (a & 0x3FFu) << 12 | (b & 0x7FFu) << 1) << 7) >> 7;
+        if (2u * k + 2u + (uint32_t)to >= size) return false;
+    }
+    xlat_sync_code(place, size);
+    fast32p_lent(by);
+#if defined(LENT_CODE_TEST)
+    lent_codes++;
+#endif
+    return true;
+}
+#endif
 static void fast32_room_back(void)
 {
     if (!room_lent) return;
+#if LENDS_CODE
+    if (lent_code) fast32p_lent(0);
+#endif
     jit32_move(room_l1, room_l1_size);
     vga_take_back();
     room_lent = false;
@@ -580,6 +614,15 @@ static void lend_room(uint32_t now)
 #if FAST16_STATS
     room_at = now;
     fast16_stats.rooms++;
+#endif
+#if LENDS_CODE
+    const uint32_t code = (uint32_t)(__stop_lent_text - __start_lent_text);
+    if (fast32_paged && size >= LENT_LEAST + code && lend_code(place + size - code, code)) {
+        size -= code;
+#if FAST16_STATS
+        fast16_stats.codes++;
+#endif
+    }
 #endif
     jit32_move(place, size);
 }
@@ -661,14 +704,14 @@ bool fast32_other(bool paged)
     /* Each time costs a copy of the code: not for a few instructions */
     if (jit16_busy || ++fast32_asked < 16u) return false;
     fast32_asked = 0;
+#if VGA_LENDS
+    fast32_room_back();
+#endif
     fast32_paged = paged;
     if (!paged) {
         fast32_flat();
         return true;
     }
-#if VGA_LENDS
-    fast32_room_back();
-#endif
     jit32_stop();
 #if defined(XLAT_HOST_TEST)
 #ifndef JIT32_TEST_PAGED

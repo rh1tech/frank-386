@@ -56,21 +56,31 @@ static inline uint32_t past_by(uint32_t physical)
         if (physical - past_range[k].lo < past_range[k].hi - past_range[k].lo) return PAST_ALIAS;
     return 0;
 }
-/* An access that does not leave its page */
-static uint32_t past_read(uint32_t physical, uint32_t width)
+/* An access that does not leave its page. (Mostly the page tables are read.
+ * What writes to memory tells of translated code, too) */
+static LENT_CODE uint32_t past_read(uint32_t physical, uint32_t width)
 {
-    const uint32_t by = past_by(physical);
-    if (!by) return width == 1 ? physical_read8(physical) : width == 2 ? physical_read16(physical) : physical_read32(physical);
+    const uint8_t *at;
+    if (physical < fast_size) at = fast_memory + physical;
+    else if (physical - HMA_START < extended_size && extended_size - (physical - HMA_START) >= 4u) at = extended_memory + (physical - HMA_START);
+    else return width == 1u ? physical_read8(physical) : width == 2u ? physical_read16(physical) : physical_read32(physical);
+    at += past_by(physical);
     uint32_t value = 0;
-    memcpy(&value, fast_memory + physical + by, width);
+    if (width == 4u) __builtin_memcpy(&value, at, 4u);
+    else if (width == 2u) __builtin_memcpy(&value, at, 2u);
+    else value = *at;
     return value;
 }
-static void past_write(uint32_t physical, uint32_t value, uint32_t width)
+static LENT_CODE void past_write(uint32_t physical, uint32_t value, uint32_t width)
 {
     const uint32_t by = past_by(physical);
-    if (by) memcpy(fast_memory + physical + by, &value, width);
-    else if (width == 1) physical_write8(physical, (uint8_t)value);
-    else if (width == 2) physical_write16(physical, (uint16_t)value);
+    if (by) {
+        uint8_t *const at = fast_memory + physical + by;
+        if (width == 4u) __builtin_memcpy(at, &value, 4u);
+        else if (width == 2u) __builtin_memcpy(at, &value, 2u);
+        else *at = (uint8_t)value;
+    } else if (width == 1u) physical_write8(physical, (uint8_t)value);
+    else if (width == 2u) physical_write16(physical, (uint16_t)value);
     else physical_write32(physical, value);
 }
 

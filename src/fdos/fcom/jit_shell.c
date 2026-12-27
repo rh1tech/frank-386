@@ -224,6 +224,8 @@ static void say_stats(const struct jit_shell *shell)
     say(shell, "traces: %lu made, %lu now, %lu made room, %lu overwritten; VRAM %lu s, %lu times\n", (unsigned long)counted(14),
         (unsigned long)counted(15), (unsigned long)counted(48), (unsigned long)counted(49), (unsigned long)(counted(53) / 1000u),
         (unsigned long)counted(54));
+    if (counted(73))
+        say(shell, "helpers of fast32 copied to VRAM: %lu times\n", (unsigned long)counted(73));
 #endif
     if (counted(59)) {                     /* memory that is mostly written: Quake's screen */
         say(shell, "past the cache: %lu KB, %lu s; chosen %lu times, spoilt %lu, touched %lu;", (unsigned long)counted(57) * 4ul,
