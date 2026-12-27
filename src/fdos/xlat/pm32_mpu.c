@@ -139,6 +139,7 @@ static uint32_t hole_lo[PM32_MPU_HOLES],hole_hi[PM32_MPU_HOLES];
 static volatile uint8_t holes;
 static uint8_t holes_took;
 __attribute__((weak)) void past_fault(uint32_t host,unsigned hole) { (void)host; (void)hole; }
+const uint32_t *pm32_mpu_frame;     /* for past_fault(): the registers of who was there */
 
 static void region(unsigned hw,uint32_t lo,uint32_t hi,uint32_t xn)
 {
@@ -249,6 +250,7 @@ __attribute__((used,noinline)) static uint32_t mpu_fault_dispatch(unsigned by,ui
     const uint32_t address=MMFAR;
     for(unsigned i=0;i<holes;i++) {
         if(address<hole_lo[i] || address>=hole_hi[i]) continue;
+        pm32_mpu_frame=frame;
         past_fault(address,i);
         CFSR=MEM_FAULT;
         if(hard) HFSR=HF_FORCED;

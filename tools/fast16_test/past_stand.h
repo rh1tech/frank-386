@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #define PAST_ALIAS 0x0E000000u
+#define PAST_FRAME(n) 0u
 #ifndef PAST_LINES              /* (the cycle model has the cache there) */
 #define PAST_CLEAN(host) ((void)(host))
 #define PAST_DROP(host) ((void)(host))

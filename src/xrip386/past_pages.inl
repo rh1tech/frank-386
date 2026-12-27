@@ -27,6 +27,10 @@ bool pm32_mpu_shut(const uint32_t (*range)[2], unsigned n);
 void pm32_mpu_open(void);
 void pm32_mpu_move(unsigned hole, uint32_t lo, uint32_t hi);
 
+#ifndef PAST_FRAME      /* what the exception saved on the stack: r0 to r3, r12, lr, pc */
+extern const uint32_t *pm32_mpu_frame;
+#define PAST_FRAME(n) pm32_mpu_frame[n]
+#endif
 #ifndef PAST_ALIAS      /* (a test has its own) */
 #define PAST_ALIAS 0x04000000u          /* XIP_NOCACHE_NOALLOC_BASE - XIP_BASE */
 /* The cache writes a line back, and loses it (XIP_MAINTENANCE_BASE) */
@@ -44,8 +48,12 @@ static volatile uint8_t past_count;     /* so many of them are past the cache */
 static uint8_t past_made;               /* that were, when past_touched came */
 static volatile bool past_touched;      /* somebody used the usual addresses: they are open */
 static bool past_held;                  /* fast32p runs, and may have such an address in a register */
-static uint32_t past_where;             /* what was touched */
-static struct { uint32_t begun, touched, spoilt, moved, timed, pages, since, us; } past_stats;
+static uint32_t past_where, past_when;  /* what was touched */
+#define PAST_NOTES 4u
+static struct {
+    uint32_t begun, touched, spoilt, moved, timed, pages, since, us;
+    struct { uint32_t us, host, pc, lr; } note[PAST_NOTES];     /* the last touches: who was that */
+} past_stats;
 
 /* The physical address of a host's address */
 #define PHYSICAL(host) (((uint32_t)(uintptr_t)(host) - (uint32_t)(uintptr_t)fast_memory) & 0xFFFFFFu)
@@ -111,9 +119,14 @@ void past_fault(uint32_t host, unsigned hole)
     }
     pm32_mpu_open();
     past_where = PHYSICAL(host);
+    past_when = timer_hw->timerawl;
     past_made = past_count;
     past_touched = true;
-    past_stats.touched++;
+    const unsigned note = past_stats.touched++ % PAST_NOTES;
+    past_stats.note[note].us = past_when;
+    past_stats.note[note].host = host;
+    past_stats.note[note].pc = PAST_FRAME(6);
+    past_stats.note[note].lr = PAST_FRAME(5);
     if (!past_held) past_forget();
 }
 
