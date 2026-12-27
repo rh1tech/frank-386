@@ -27,9 +27,12 @@ BOOL WINAPI SetForegroundWindow(HWND h)
     return TRUE;
 }
 
-/* the shell's window: the first one of the program SYSTEM.INI names */
+/* the shell's window: SetShellWindow's, else the first one of the program
+ * SYSTEM.INI names */
 HWND WINAPI GetShellWindow(void)
 {
+    if (IsWindow(U.shell_wnd))
+        return U.shell_wnd;
     HTASK shell = task_shell();
     for (wwnd *w = U.desktop->child; shell && w; w = w->next)
         if (w->task == shell && !w->owner && user_is_visible(w))
@@ -67,6 +70,7 @@ UINT WINAPI TileWindowsN(HWND parent, UINT how, const RECT *rc, UINT count,
     } else {
         for (wwnd *w = p->child; w && n < 64; w = w->next)
             if (user_is_visible(w) && !(w->style & WS_MINIMIZE) && !w->owner &&
+                w->h != U.shell_wnd && !(w->exstyle & WS_EX_TOOLWINDOW) &&
                 (!(how & MDITILE_SKIPDISABLED) || !(w->style & WS_DISABLED)) &&
                 (p != U.desktop || (w->style & WS_CAPTION) == WS_CAPTION))
                 list[n++] = w->h;
@@ -77,7 +81,7 @@ UINT WINAPI TileWindowsN(HWND parent, UINT how, const RECT *rc, UINT count,
     if (rc)
         area = *rc;
     else if (p == U.desktop)
-        SetRect(&area, 0, 0, win_sys.screen.width, win_sys.screen.height);
+        user_work_area(&area);
     else
         GetClientRect(p->h, &area);
     int aw = area.right - area.left, ah = area.bottom - area.top;

@@ -32,8 +32,11 @@ int user_buttons_swapped(void) { return swap_buttons; }
 static MSG queue[QSIZE];
 static int16_t qchar[QSIZE];     /* key-down: character at post time, -1 none */
 static HTASK qtask[QSIZE];      /* task the message is for (0: any) */
-static uint8_t qinput[QSIZE];   /* INPUT: the keyboard's, the mouse's, not posted */
-enum { INPUT = 1, INPUT_USER };     /* INPUT_USER: for USER's own loop (press.all) */
+/* INPUT: the keyboard's, the mouse's, not posted; INPUT_USER: that for
+ * USER's own loop (press.all). COMMAND: another task's (the taskbar's) to
+ * minimize, restore or maximize the window, or for its system menu */
+enum { POSTED, INPUT, INPUT_USER, COMMAND };
+static uint8_t qinput[QSIZE];
 static int putting_input;
 static int last_char = -1;       /* of the last key message retrieved */
 static MSG last_key;
@@ -97,6 +100,21 @@ void user_post(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     MSG msg = { h, m, wp, lp, now_ms(), { U.mouse_x, U.mouse_y } };
     q_put(&msg);
+    const UINT sc = (UINT)wp & 0xFFF0;
+    if ((m == WM_POPUPSYSMENU ||
+         (m == WM_SYSCOMMAND && (sc == SC_MINIMIZE || sc == SC_RESTORE || sc == SC_MAXIMIZE))) &&
+        wnd_task(h) != task_current()->h)
+        qinput[(q_head + q_count - 1) % QSIZE] = COMMAND;
+}
+
+int user_posted(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    for (int i = 0; i < q_count; i++) {
+        const MSG *q = q_at(i);
+        if (q->hwnd == h && q->message == m && q->wParam == wp && q->lParam == lp)
+            return 1;
+    }
+    return 0;
 }
 
 void user_purge_window(HWND h)
@@ -246,7 +264,10 @@ int user_keyboard_layout(void) { return GetKeyboardLayoutN(); }
 
 void WINAPI SetKeyboardLayoutN(int russian)
 {
-    U.layout = russian != 0;
+    if (U.layout != (russian != 0)) {
+        U.layout = russian != 0;
+        user_shell_notify(HSHELL_LANGUAGE, NULL);
+    }
 }
 void user_set_keyboard_layout(int russian) { SetKeyboardLayoutN(russian); }
 
@@ -348,10 +369,17 @@ void win_ddi_key_event(int vk, int sc, int down)
     /* a system-modal window has the keys: it active */
     if (down && GetSysModalWindow() && user_sysmodal_blocks(U.active))
         SetActiveWindow(GetSysModalWindow());
-    /* Ctrl+Esc (also Ctrl+Shift+Esc) opens the Task List. */
+    /* Ctrl+Esc (also Ctrl+Shift+Esc) opens the Task List; the taskbar's
+     * Start menu, if there is one, as the Windows keys do. */
     if (vk == VK_ESCAPE && ctrl && !alt) {
-        if (down && !was && U.desktop && !GetSysModalWindow())
+        if (down && !was && U.desktop && !GetSysModalWindow() &&
+            (key_down(VK_SHIFT) || !user_shell_taskman()))
             user_post(U.desktop->h, WM_SYSCOMMAND, SC_TASKLIST, 0);
+        return;
+    }
+    if ((vk == VK_LWIN || vk == VK_RWIN) && GetTaskmanWindow()) {
+        if (down && !was && !GetSysModalWindow())
+            user_shell_taskman();
         return;
     }
     wwnd *target = menu ? user_wnd(press.h) : U.focus;
@@ -429,7 +457,7 @@ BOOL WINAPI TranslateMessage(const MSG *msg)
     queue[q_head] = c;
     qchar[q_head] = -1;
     qtask[q_head] = wnd_task(c.hwnd);
-    qinput[q_head] = 0;
+    qinput[q_head] = POSTED;
     q_count++;
     return TRUE;
 }
@@ -818,10 +846,12 @@ static void pump_input(void)
  * program has not looked there for a while. Its window's procedure has the
  * messages of it, but WM_SIZE and WM_MOVE (user_tell): these come through
  * its queue, not into the middle of its work. The frame is drawn at once,
- * the client area empty: the rest is the program's WM_PAINT.
+ * the client area empty: the rest is the program's WM_PAINT. The same for the
+ * taskbar's button of the window: what it posts waits there too.
  *
- * So is one on the system menu's box, or Alt+Space (menu.c): what USER does
- * itself is done, the other commands (Close, the program's own) are posted.
+ * So is one on the system menu's box, or Alt+Space, or the right button on a
+ * caption of Windows 95's (menu.c): what USER does itself is done, the other
+ * commands (Close, the program's own) are posted.
  */
 /* a double click there to come: that closes the window, for the program */
 static int box_clicked_twice(int i, HWND h)
@@ -834,19 +864,34 @@ static int box_clicked_twice(int i, HWND h)
     return 0;
 }
 
+/* what USER does for the program: the message i of the queue, w's */
+static int press_does(int i, const wwnd *w)
+{
+    const MSG *m = q_at(i);
+    const int hit = (int)m->wParam;
+    switch (qinput[(q_head + i) % QSIZE] == POSTED ? WM_NULL : m->message) {
+    case WM_SYSCOMMAND:
+    case WM_POPUPSYSMENU:
+        return 1;
+    case WM_NCRBUTTONUP:
+        return U.look95 && (hit == HTCAPTION || hit == HTSYSMENU);
+    case WM_NCLBUTTONDOWN:
+        if (hit == HTSYSMENU)
+            return !box_clicked_twice(i, w->h);
+        /* fall through */
+    case WM_NCLBUTTONDBLCLK:
+        return hit == HTCAPTION || hit == HTMINBUTTON || hit == HTMAXBUTTON ||
+               (hit >= HTLEFT && hit <= HTBOTTOMRIGHT);
+    default:
+        return 0;
+    }
+}
+
 static int press_find(HTASK task)
 {
     for (int i = 0; i < q_count; i++) {
-        const MSG *m = q_at(i);
-        if (qtask[(q_head + i) % QSIZE] != task || !qinput[(q_head + i) % QSIZE] ||
-            (m->message != WM_NCLBUTTONDOWN && m->message != WM_NCLBUTTONDBLCLK))
-            continue;
-        const wwnd *w = user_wnd(m->hwnd);
-        const int hit = (int)m->wParam;
-        if (w && w->parent == U.desktop && !(w->style & WS_DISABLED) &&
-            (hit == HTCAPTION || hit == HTMINBUTTON || hit == HTMAXBUTTON ||
-             (hit >= HTLEFT && hit <= HTBOTTOMRIGHT) ||
-             (hit == HTSYSMENU && m->message == WM_NCLBUTTONDOWN && !box_clicked_twice(i, w->h))))
+        const wwnd *w = qtask[(q_head + i) % QSIZE] == task ? user_wnd(q_at(i)->hwnd) : NULL;
+        if (w && w->parent == U.desktop && !(w->style & WS_DISABLED) && press_does(i, w))
             return i;
     }
     return -1;
@@ -903,11 +948,14 @@ static void press_for_busy(void)
     if (i < 0)
         return;
     const MSG m = *q_at(i);
+    const int left = m.message == WM_NCLBUTTONDOWN || m.message == WM_NCLBUTTONDBLCLK;
+    const int box = left && m.wParam == HTSYSMENU;
+    const int menu = box || m.message == WM_NCRBUTTONUP || m.message == WM_POPUPSYSMENU;
     q_remove(i);
     press.up = press.esc = 0;
     press.at = (POINT){ (int16_t)LOWORD(m.lParam), (int16_t)HIWORD(m.lParam) };
     /* let go meanwhile: that message is not the program's either */
-    for (; i < q_count; i++) {
+    for (; left && i < q_count; i++) {
         const MSG *u = q_at(i);
         if (qtask[(q_head + i) % QSIZE] == me->h && qinput[(q_head + i) % QSIZE] &&
             (u->message == WM_NCLBUTTONUP || u->message == WM_LBUTTONUP)) {
@@ -922,19 +970,20 @@ static void press_for_busy(void)
         press.up_at = press.at;
     }
     /* the box clicked again as nothing came: once is enough */
-    for (int k = q_count - 1; k >= i && m.wParam == HTSYSMENU; k--)
+    for (int k = q_count - 1; k >= i && box; k--)
         if (q_at(k)->hwnd == m.hwnd && q_at(k)->wParam == HTSYSMENU &&
             (q_at(k)->message == WM_NCLBUTTONDOWN || q_at(k)->message == WM_NCLBUTTONUP))
             q_remove(k);
     /* what was there when it was pressed: a press before may have moved it */
-    if ((int)SendMessage(m.hwnd, WM_NCHITTEST, 0, m.lParam) != (int)m.wParam)
+    if ((left || m.message == WM_NCRBUTTONUP) &&
+        (int)SendMessage(m.hwnd, WM_NCHITTEST, 0, m.lParam) != (int)m.wParam)
         return;
     /* keys pressed after the click are the menu's */
-    for (int k = i; k < q_count && m.wParam == HTSYSMENU; k++)
+    for (int k = i; k < q_count && menu; k++)
         if (qtask[(q_head + k) % QSIZE] == me->h && qinput[(q_head + k) % QSIZE] == INPUT &&
             q_at(k)->message >= WM_KEYFIRST && q_at(k)->message <= WM_KEYLAST)
             qinput[(q_head + k) % QSIZE] = INPUT_USER;
-    press_send(me, &m, m.wParam == HTSYSMENU);
+    press_send(me, &m, menu);
 }
 
 /* nc.c's loops while a button is held, for press_for_busy: the mouse as it
@@ -1161,7 +1210,7 @@ static int get_one(MSG *out, HWND h, UINT first, UINT last, int remove)
         int ch = qchar[(q_head + i) % QSIZE], input = qinput[(q_head + i) % QSIZE];
         if (remove)
             q_remove(i);
-        if (input && input_hooked_away(&got, remove)) {   /* the queue may have changed */
+        if ((input == INPUT || input == INPUT_USER) && input_hooked_away(&got, remove)) {   /* the queue may have changed */
             if (!remove)
                 q_drop(&got);
             i = -1;
@@ -1454,6 +1503,7 @@ void user_task_ended(HTASK task)
     for (int i = 0; i < NTIMERS; i++)
         if (timers[i].used && timers[i].task == task)
             timers[i].used = 0;
+    user_shell_task_ended(task);
     user_unregister_task_classes(task);
     for (int i = q_count - 1; i >= 0; i--)
         if (qtask[(q_head + i) % QSIZE] == task)
@@ -1497,7 +1547,7 @@ int user_pump_one(void)
 BOOL WINAPI IsUserIdle(void)
 {
     for (int i = 0; i < q_count; i++)
-        if (qinput[(q_head + i) % QSIZE])
+        if (qinput[(q_head + i) % QSIZE] == INPUT || qinput[(q_head + i) % QSIZE] == INPUT_USER)
             return FALSE;
     return TRUE;
 }

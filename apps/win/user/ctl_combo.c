@@ -77,14 +77,19 @@ static void button_rect(HWND h, wcombo *c, RECT *r)
 {
     GetClientRect(h, r);
     r->bottom = c->fh;
-    r->left = r->right - UM_SCROLL;
+    if (U.look95)                       /* in the field's edge */
+        InflateRect(r, -2, -2);
+    r->left = r->right - (U.look95 ? UM_SCROLL - 1 : UM_SCROLL);
 }
 
 static void field_rect(HWND h, wcombo *c, RECT *r)
 {
     GetClientRect(h, r);
     r->bottom = c->fh;
-    if (ctype(h) != CBS_SIMPLE)
+    if (U.look95 && ctype(h) != CBS_SIMPLE) {
+        InflateRect(r, -2, -2);
+        r->right -= UM_SCROLL - 1;
+    } else if (ctype(h) != CBS_SIMPLE)
         r->right -= UM_SCROLL + (ctype(h) == CBS_DROPDOWNLIST ? 0 : 2);
 }
 
@@ -93,12 +98,21 @@ static void paint(HWND h, HDC dc, wcombo *c)
     RECT rc;
     GetClientRect(h, &rc);
     HBRUSH bg = user_ctl_color(h, dc, CTLCOLOR_EDIT);
+    if (U.look95 && ctype(h) != CBS_SIMPLE) {
+        RECT f = { 0, 0, rc.right, c->fh };
+        user_edge95(dc, &f, EDGE95_FIELD);
+    }
     if (ctype(h) == CBS_DROPDOWNLIST) {
         RECT f;
         field_rect(h, c, &f);
-        f.right += 1;
-        FillRect(dc, &f, bg);
-        FrameRect(dc, &f, user_sys_brush(COLOR_WINDOWFRAME));
+        if (U.look95) {
+            FillRect(dc, &f, bg);
+            InflateRect(&f, 1, 1);      /* the line that is not there */
+        } else {
+            f.right += 1;
+            FillRect(dc, &f, bg);
+            FrameRect(dc, &f, user_sys_brush(COLOR_WINDOWFRAME));
+        }
         int sel = (int)SendMessage(c->list, LB_GETCURSEL, 0, 0);
         const char *text = user_list_text(c->list, sel);
         RECT t = f;
@@ -137,7 +151,7 @@ static void paint(HWND h, HDC dc, wcombo *c)
             InflateRect(&fr, -2, -2);
             DrawFocusRect(dc, &fr);
         }
-    } else if (ctype(h) == CBS_DROPDOWN) {
+    } else if (ctype(h) == CBS_DROPDOWN && !U.look95) {
         /* gap between the edit and the button */
         RECT g = { rc.right - UM_SCROLL - 2, 0, rc.right - UM_SCROLL, c->fh };
         FillRect(dc, &g, user_ctl_color(h, dc, CTLCOLOR_DLG));
@@ -146,6 +160,13 @@ button:
     if (ctype(h) != CBS_SIMPLE) {
         RECT b;
         button_rect(h, c, &b);
+        if (U.look95) {
+            user_button95(dc, &b, c->pressed);
+            if (c->pressed)
+                OffsetRect(&b, 1, 1);
+            user_arrow95(dc, &b, 1, !IsWindowEnabled(h));
+            return;
+        }
         FrameRect(dc, &b, user_sys_brush(COLOR_WINDOWFRAME));
         RECT in = b;
         InflateRect(&in, -1, -1);
@@ -389,7 +410,8 @@ static void layout(HWND h, wcombo *c, int tall)
     field_rect(h, c, &f);
     GetClientRect(h, &rc);
     if (c->edit)
-        SetWindowPos(c->edit, 0, 0, 0, f.right, c->fh, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(c->edit, 0, f.left, f.top, f.right - f.left, f.bottom - f.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     if (c->list && t == CBS_SIMPLE)
         SetWindowPos(c->list, 0, 0, c->fh + 2, rc.right, rc.bottom - c->fh - 2,
                      SWP_NOZORDER | SWP_NOACTIVATE);
@@ -443,9 +465,11 @@ LRESULT CALLBACK user_combo_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (t != CBS_DROPDOWNLIST) {
             RECT f;
             field_rect(h, c, &f);
-            c->edit = CreateWindow("EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER |
+            c->edit = CreateWindow("EDIT", "", WS_CHILD | WS_VISIBLE |
+                                   (U.look95 && t != CBS_SIMPLE ? 0 : WS_BORDER) |
                                    ((st & CBS_AUTOHSCROLL) ? ES_AUTOHSCROLL : 0),
-                                   0, 0, f.right, c->fh, h, (HMENU)ID_EDIT, w->inst, NULL);
+                                   f.left, f.top, f.right - f.left, f.bottom - f.top, h,
+                                   (HMENU)ID_EDIT, w->inst, NULL);
             if (!edit_orig)
                 edit_orig = (WNDPROC)(intptr_t)GetWindowLong(c->edit, GWL_WNDPROC);
             SetWindowLong(c->edit, GWL_WNDPROC, (LONG)(intptr_t)combo_edit_proc);

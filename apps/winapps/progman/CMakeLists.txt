@@ -25,4 +25,4 @@ pico_sdk_init()
 set(CMAKE_C_STANDARD 11)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../win/sdk/winapp.cmake)
-win_app(PROGMAN progman.c DESCRIPTION "Program Manager" ICON progman.icon)
+win_app(PROGMAN progman.c pmgroup.c DESCRIPTION "Program Manager" ICON progman.icon)

@@ -167,8 +167,8 @@ ADVAPI32: AbortSystemShutdownA AdjustTokenPrivileges AllocateAndInitializeSid Cl
   RegLoadKeyA! RegNotifyChangeKeyValue! RegReplaceKeyA! RegRestoreKeyA! RegSaveKeyA! RegUnLoadKeyA!
   SetFileSecurityA SetSecurityDescriptorDacl SetServiceStatus StartServiceA
   StartServiceCtrlDispatcherA
-SHELL32: DuplicateIcon ExtractAssociatedIconA ExtractIconExA SHAppBarMessage SHBrowseForFolderA
-  SHFileOperationA! SHGetFileInfoA SHGetPathFromIDListA Shell_NotifyIconA ShellExecuteExA
+SHELL32: DuplicateIcon ExtractAssociatedIconA ExtractIconExA SHBrowseForFolderA
+  SHFileOperationA! SHGetFileInfoA SHGetPathFromIDListA ShellExecuteExA
 WINSPOOL: AddJobA AddPrinterA AbortPrinter DeletePrinter EndDocPrinter EndPagePrinter EnumJobsA
   EnumMonitorsA EnumPortsA EnumPrinterDriversA GetJobA GetPrinterDataA GetPrinterDriverA
   PrinterProperties ResetPrinterA ScheduleJob SetJobA SetPrinterA StartDocPrinterA StartPagePrinter

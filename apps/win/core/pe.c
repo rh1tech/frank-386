@@ -37,6 +37,7 @@ typedef struct {
     uint32_t entry, image_base, size_image, size_headers;
     uint32_t stack_reserve, stack_commit;
     uint16_t machine, nsections, characteristics, subsystem;
+    uint16_t version;           /* the Windows it is for: 3 (Win32s), 4 */
     uint32_t sections;              /* the section table's offset */
     uint32_t ndirs;
     uint32_t dir[16][2];            /* rva, size */
@@ -71,6 +72,7 @@ static int header(FILE *f, pe_header *h)
     h->size_image = pe_rd32(o + 56);
     h->size_headers = pe_rd32(o + 60);
     h->subsystem = pe_rd16(o + 68);
+    h->version = pe_rd16(o + 48);
     h->stack_reserve = pe_rd32(o + 72);
     h->stack_commit = pe_rd32(o + 76);
     h->ndirs = pe_rd32(o + 92);
@@ -87,6 +89,7 @@ static int header(FILE *f, pe_header *h)
            h->nsections <= 96 && h->size_headers <= h->size_image;
 }
 
+/* a Win32 program: the Windows it is for (3: Win32s, 4: Windows 95); 0 not */
 int win_pe_is(const char *path)
 {
     FILE *f = path ? fopen(path, "rb") : NULL;
@@ -95,7 +98,7 @@ int win_pe_is(const char *path)
     pe_header h;
     int ok = header(f, &h) && (h.subsystem == 2 || h.subsystem == 3);
     fclose(f);
-    return ok;
+    return !ok ? 0 : h.version ? h.version : 1;
 }
 
 /* an RVA's place in the file (0: in no section's data) */

@@ -11,7 +11,9 @@
  *             the program's (CDHOSTN), the registered messages' structure
  *             its own
  *   SHELL32   ShellExecute, FindExecutable (WIN.INI's [Extensions]),
- *             ShellAbout, ExtractIcon; the dropped files' (none come)
+ *             ShellAbout, ExtractIcon; the dropped files' (none come);
+ *             Windows 95's Shell_NotifyIcon (A and W) and SHAppBarMessage
+ *             (user/shell95.c)
  *   LZ32      LZEXPAND.DLL's functions (the native DLL)
  *   VERSION   a file's VERSIONINFO: Win16's (VER.DLL's), and Win32's
  *             (Unicode: VerQueryValueA's strings ANSI, after the block)
@@ -48,6 +50,7 @@ enum {
     /* SHELL32 */
     D_ShellExecuteA, D_FindExecutableA, D_ShellAboutA, D_ExtractIconA, D_DragAcceptFiles,
     D_DragQueryFileA, D_DragQueryPoint, D_DragFinish,
+    D_Shell_NotifyIconA, D_Shell_NotifyIconW, D_SHAppBarMessage,
     /* LZ32 */
     D_LZOpenFileA, D_LZInit, D_LZRead, D_LZSeek, D_LZClose, D_LZCopy, D_CopyLZFile,
     D_GetExpandedNameA, D_LZStart, D_LZDone,
@@ -84,6 +87,8 @@ static const struct { uint8_t module; uint8_t args; const char *name; } fns[D_CO
     { PE_SHELL32, 16, "ShellAboutA" }, { PE_SHELL32, 12, "ExtractIconA" },
     { PE_SHELL32, 8, "DragAcceptFiles" }, { PE_SHELL32, 16, "DragQueryFileA" },
     { PE_SHELL32, 8, "DragQueryPoint" }, { PE_SHELL32, 4, "DragFinish" },
+    { PE_SHELL32, 8, "Shell_NotifyIconA" }, { PE_SHELL32, 8, "Shell_NotifyIconW" },
+    { PE_SHELL32, 8, "SHAppBarMessage" },
     { PE_LZ32, 12, "LZOpenFileA" }, { PE_LZ32, 4, "LZInit" }, { PE_LZ32, 12, "LZRead" },
     { PE_LZ32, 12, "LZSeek" }, { PE_LZ32, 4, "LZClose" }, { PE_LZ32, 8, "LZCopy" },
     { PE_LZ32, 8, "CopyLZFile" }, { PE_LZ32, 8, "GetExpandedNameA" }, { PE_LZ32, 0, "LZStart" },
@@ -829,6 +834,61 @@ static __attribute__((noinline)) uint32_t comdlg(pe_args *a, unsigned fn)
 
 /* ---------------------------------------------------------------- SHELL32 */
 
+/* NOTIFYICONDATA: Win32's is 24 bytes and the tip (64 characters, the
+ * later ones' longer), which need not be there unless its flag is */
+static __attribute__((noinline)) uint32_t notify_icon(pe_args *a, int wide)
+{
+    uint32_t at = ARG(1);
+    const uint8_t *g = pe_rw(a, at, 24);
+    NOTIFYICONDATA n = { 0 };
+    if (!g)
+        return 0;
+    n.cbSize = sizeof(n);
+    n.hWnd = (HWND)pe_rd32(g + 4);
+    n.uID = pe_rd32(g + 8);
+    n.uFlags = pe_rd32(g + 12);
+    n.uCallbackMessage = pe_rd32(g + 16);
+    n.hIcon = (HICON)(uintptr_t)pe_rd32(g + 20);
+    if ((n.uFlags & NIF_TIP) && ARG(0) != NIM_DELETE) {
+        uint32_t size = wide ? 2 : 1;
+        const uint8_t *tip = pe_rw(a, at + 24, sizeof(n.szTip) * size);
+        if (!tip)
+            return 0;
+        for (unsigned i = 0; i < sizeof(n.szTip) - 1; i++) {
+            char c = wide ? (pe_rd16(tip + 2 * i) ? pe_narrow(pe_rd16(tip + 2 * i)) : 0) :
+                            (char)tip[i];
+            if (!c)
+                break;
+            n.szTip[i] = c;
+        }
+    }
+    return (uint32_t)Shell_NotifyIcon(ARG(0), &n);
+}
+
+/* APPBARDATA: 36 bytes, its fields WINN's */
+static __attribute__((noinline)) uint32_t app_bar(pe_args *a)
+{
+    uint8_t *g = pe_rw(a, ARG(1), 36);
+    APPBARDATA d = { 0 };
+    if (!g)
+        return 0;
+    d.cbSize = sizeof(d);
+    d.hWnd = (HWND)pe_rd32(g + 4);
+    d.uCallbackMessage = pe_rd32(g + 8);
+    d.uEdge = pe_rd32(g + 12);
+    SetRect(&d.rc, (int32_t)pe_rd32(g + 16), (int32_t)pe_rd32(g + 20), (int32_t)pe_rd32(g + 24),
+            (int32_t)pe_rd32(g + 28));
+    d.lParam = (LPARAM)pe_rd32(g + 32);
+    uint32_t r = SHAppBarMessage(ARG(0), &d);
+    pe_wr32(g + 4, (uint32_t)d.hWnd);
+    pe_wr32(g + 12, d.uEdge);
+    pe_wr32(g + 16, (uint32_t)d.rc.left);
+    pe_wr32(g + 20, (uint32_t)d.rc.top);
+    pe_wr32(g + 24, (uint32_t)d.rc.right);
+    pe_wr32(g + 28, (uint32_t)d.rc.bottom);
+    return r;
+}
+
 static __attribute__((noinline)) uint32_t shell(pe_args *a, unsigned fn)
 {
     char cmd[300];
@@ -883,6 +943,9 @@ static __attribute__((noinline)) uint32_t shell(pe_args *a, unsigned fn)
     case D_DragQueryFileA:
     case D_DragQueryPoint:
         return 0;
+    case D_Shell_NotifyIconA: return notify_icon(a, 0);
+    case D_Shell_NotifyIconW: return notify_icon(a, 1);
+    case D_SHAppBarMessage: return app_bar(a);
     }
     return 0;
 }

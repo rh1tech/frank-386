@@ -3,8 +3,8 @@
 gen_exports.py - export tables of the Windows core and the API stubs for
 applications.
 
-Every function defined as "<type> WINAPI Name(" in core/ and user/ gets a
-slot: the Win16 ordinal of its module (win16.ord) or, for native
+Every function defined as "<type> WINAPI Name(" in core/ and user/ (not a
+static one) gets a slot: the Win16 ordinal of its module (win16.ord) or, for native
 extensions, a WINN ordinal (winn.ord). Writes:
 
   ../core/exports.c     win_export_tables[module][ordinal] = function
@@ -29,7 +29,7 @@ def implemented():
             if not f.endswith('.c') or f == 'exports.c':
                 continue
             text = open(os.path.join(ROOT, d, f)).read()
-            for m in re.finditer(r'^[A-Za-z_][\w \*]*\bWINAPI\s+(\w+)\s*\(', text, re.M):
+            for m in re.finditer(r'^(?!static\b)[A-Za-z_][\w \*]*\bWINAPI\s+(\w+)\s*\(', text, re.M):
                 names.add(m.group(1))
     return names
 

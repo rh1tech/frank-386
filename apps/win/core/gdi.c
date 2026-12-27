@@ -2872,7 +2872,7 @@ static int meta_rect(wdc *dc, const RECT *rc, HBRUSH br, int frame)
 int WINAPI FillRect(HDC h, const RECT *rc, HBRUSH br)
 {
     DC_OR_RET(h, 0);
-    if (br && (uintptr_t)br <= COLOR_MAX && gdi_sys_color_brush &&
+    if (br && (uintptr_t)br <= COLOR_INFOBK + 1 && gdi_sys_color_brush &&
         !win_handle_get(br, WOBJ_BRUSH))
         br = gdi_sys_color_brush((int)(uintptr_t)br - 1);
     if (dc->meta)

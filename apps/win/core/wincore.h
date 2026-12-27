@@ -487,6 +487,7 @@ typedef struct wtask {
     int       priority;         /* SetPriority's: noted */
     HANDLE    queue;            /* SetTaskQueue's (0: the task) */
     int       events;           /* PostEvent's, not yet taken by WaitEvent */
+    int       edges;            /* its caption windows have Windows 95's frame in that look */
 } wtask;
 
 void   task_init(void);

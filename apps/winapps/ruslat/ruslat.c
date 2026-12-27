@@ -1,4 +1,5 @@
-/* Native RUSLAT.EXE: a minimized layout indicator and switch. */
+/* Native RUSLAT.EXE: a minimized layout indicator and switch; a taskbar
+ * (PROG98) shows the layout itself. */
 #include "windows.h"
 
 #define TIMER_LAYOUT 1
@@ -68,6 +69,8 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
     (void)cmd;
     (void)show;
+    if (GetTaskmanWindow())
+        return 0;
     if (!prev) {
         WNDCLASS wc = { 0 };
         wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;

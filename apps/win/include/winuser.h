@@ -366,6 +366,7 @@ typedef struct {
 #define HTBOTTOMLEFT        16
 #define HTBOTTOMRIGHT       17
 #define HTBORDER            18
+#define HTCLOSE             20              /* Windows 95's look */
 
 /* WM_SYSCOMMAND */
 #define SC_SIZE             0xF000
@@ -664,6 +665,9 @@ typedef struct {
 #define VK_LEFT         0x25
 #define VK_UP           0x26
 #define VK_RIGHT        0x27
+#define VK_LWIN         0x5B            /* Windows 95's keyboards' */
+#define VK_RWIN         0x5C
+#define VK_APPS         0x5D
 #define VK_DOWN         0x28
 #define VK_SELECT       0x29
 #define VK_PRINT        0x2A
@@ -1620,6 +1624,126 @@ int     WINAPI MessageBoxEx(HWND h, LPCSTR text, LPCSTR caption, UINT type, WORD
 BOOL    WINAPI OldExitWindows(void);
 void    WINAPI OldSetDeskPattern(void);
 BOOL    WINAPI DestroyIcon32(HICON icon, UINT flags);
+
+/* ---------------------------------------------------------------- Windows 95's shell (shell95.c) */
+
+#define WS_EX_TOOLWINDOW    0x00000080UL    /* no taskbar button, no Alt+Tab, no icon */
+#define WS_EX_WINDOWEDGE    0x00000100UL    /* a caption window's 3-pixel frame */
+#define WS_EX_CLIENTEDGE    0x00000200UL
+#define WS_EX_STATICEDGE    0x00020000UL
+#define WS_EX_APPWINDOW     0x00040000UL    /* a taskbar button though it is owned */
+#define WS_EX_NOACTIVATE    0x08000000UL
+#define DT_END_ELLIPSIS     0x8000
+#define TPM_VCENTERALIGN    0x0010
+#define TPM_BOTTOMALIGN     0x0020
+#define TPM_NONOTIFY        0x0080
+#define TPM_RETURNCMD       0x0100          /* the item chosen is what it returns */
+#define SPI_SETWORKAREA     47
+#define SPI_GETWORKAREA     48
+#define WM_CONTEXTMENU      0x007B
+#define WM_GETICON          0x007F
+#define WM_SETICON          0x0080
+#define ICON_SMALL          0
+#define ICON_BIG            1
+/* a window's system menu at a point of the screen (lParam), as a click of
+ * the other button on its taskbar button wants it */
+#define WM_POPUPSYSMENU     0x0313
+
+/* The look of the frames, controls and menus: 95 or 31 (3.1's); the one
+ * before. With 95 minimized windows are not shown: they are in the task
+ * bar. The colours are Windows 95's then, but those WIN.INI [colors] has.
+ * It is 31 again when the task that asked for it ends */
+int     WINAPI SetLookN(int look);
+int     WINAPI GetLookN(void);
+/* the desktop's window of the shell: under all the others for good */
+BOOL    WINAPI SetShellWindow(HWND h);
+/* the taskbar: it has Ctrl+Esc (the Windows key) as WM_SYSCOMMAND,
+ * SC_TASKLIST */
+BOOL    WINAPI SetTaskmanWindow(HWND h);
+HWND    WINAPI GetTaskmanWindow(void);
+/* the icon a window has in its caption (WM_SETICON's, its class's; 0 none),
+ * without a message to its program */
+HICON   WINAPI GetWindowIconN(HWND h, BOOL big);
+/* the desktop's colour, pattern and wallpaper in the DC's clipping area */
+BOOL    WINAPI PaintDesktop(HDC dc);
+/* the registered message "SHELLHOOK" posted to the window: wParam HSHELL_
+ * and lParam a top-level window (made, destroyed, activated, its text or
+ * icon another, flashing) */
+#define HSHELL_WINDOWACTIVATED      4
+#define HSHELL_TASKMAN              7
+#define HSHELL_REDRAW               6
+#define HSHELL_LANGUAGE             8
+#define HSHELL_FLASH                0x8006
+BOOL    WINAPI RegisterShellHookWindow(HWND h);
+BOOL    WINAPI DeregisterShellHookWindow(HWND h);
+#define FLASHW_STOP         0
+#define FLASHW_CAPTION      1
+#define FLASHW_TRAY         2
+#define FLASHW_ALL          3
+#define FLASHW_TIMER        4
+#define FLASHW_TIMERNOFG    12
+typedef struct tagFLASHWINFO {
+    UINT  cbSize;
+    HWND  hwnd;
+    DWORD dwFlags;
+    UINT  uCount;
+    DWORD dwTimeout;
+} FLASHWINFO;
+BOOL    WINAPI FlashWindowEx(const FLASHWINFO *f);
+
+/* The icons beside the taskbar's clock. A program adds one with
+ * Shell_NotifyIcon and has uCallbackMessage posted (wParam uID, lParam
+ * the mouse's message) as the mouse does something over it */
+#define NIM_ADD             0
+#define NIM_MODIFY          1
+#define NIM_DELETE          2
+#define NIF_MESSAGE         1
+#define NIF_ICON            2
+#define NIF_TIP             4
+typedef struct tagNOTIFYICONDATA {
+    DWORD cbSize;
+    HWND  hWnd;
+    UINT  uID;
+    UINT  uFlags;
+    UINT  uCallbackMessage;
+    HICON hIcon;
+    char  szTip[64];
+} NOTIFYICONDATA;
+BOOL    WINAPI Shell_NotifyIcon(DWORD msg, NOTIFYICONDATA *nid);
+/* what the taskbar shows: the n-th icon there is (FALSE: no more), its
+ * uFlags what it has; the registered message "TrayNotify" is posted to the
+ * SetTaskmanWindow's when they change */
+BOOL    WINAPI GetTrayIconN(int n, NOTIFYICONDATA *nid);
+#define ABM_NEW             0
+#define ABM_REMOVE          1
+#define ABM_QUERYPOS        2
+#define ABM_SETPOS          3
+#define ABM_GETSTATE        4
+#define ABM_GETTASKBARPOS   5
+#define ABM_ACTIVATE        6
+#define ABM_GETAUTOHIDEBAR  7
+#define ABM_SETAUTOHIDEBAR  8
+#define ABM_WINDOWPOSCHANGED 9
+#define ABS_AUTOHIDE        1
+#define ABS_ALWAYSONTOP     2
+#define ABE_LEFT            0
+#define ABE_TOP             1
+#define ABE_RIGHT           2
+#define ABE_BOTTOM          3
+typedef struct tagAPPBARDATA {
+    DWORD  cbSize;
+    HWND   hWnd;
+    UINT   uCallbackMessage, uEdge;
+    RECT   rc;
+    LPARAM lParam;
+} APPBARDATA;
+DWORD   WINAPI SHAppBarMessage(DWORD msg, APPBARDATA *abd);
+
+/* A popup menu's icons (at the left of its items, size x size: 16, 32; 0
+ * none) and the strip at its left: a bitmap at its foot, the colour above
+ * it (0 no strip): the Start menu's */
+BOOL    WINAPI SetMenuLookN(HMENU menu, int size, HBITMAP strip, COLORREF color);
+BOOL    WINAPI SetMenuItemIconN(HMENU menu, UINT item, UINT flags, HICON icon);
 
 /* WINN native extensions: shared keyboard layout, 0=Latin, 1=Russian. */
 int     WINAPI GetKeyboardLayoutN(void);

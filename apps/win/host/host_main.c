@@ -21,6 +21,7 @@
 /* the applications, built in (WinMain renamed by the Makefile) */
 int PASCAL demo_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
 int PASCAL progman_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
+int PASCAL prog98_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
 int PASCAL notepad_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
 int PASCAL clock_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
 int PASCAL calc_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
@@ -39,6 +40,11 @@ static int demo_entry(const win_app_host *h)
 static int progman_entry(const win_app_host *h)
 {
     return progman_WinMain(h->hinstance, 0, (LPSTR)h->cmdline, h->show);
+}
+
+static int prog98_entry(const win_app_host *h)
+{
+    return prog98_WinMain(h->hinstance, 0, (LPSTR)h->cmdline, h->show);
 }
 
 static int notepad_entry(const win_app_host *h)
@@ -96,6 +102,8 @@ win_app_entry win_host_app(const char *prog)
         return demo_entry;
     if (!lstrcmpi(b, "PROGMAN.EXE"))
         return progman_entry;
+    if (!lstrcmpi(b, "PROG98.EXE"))
+        return prog98_entry;
     if (!lstrcmpi(b, "NOTEPAD.EXE"))
         return notepad_entry;
     if (!lstrcmpi(b, "CLOCK.EXE"))
@@ -243,6 +251,8 @@ void host_script_idle(uint32_t now)
                 host_push_mouse(mx, my, btn | 1);
                 host_push_mouse(mx, my, btn);
             }
+        } else if (!strcmp(cmd, "look")) {
+            SetLookN(x);                /* 95 or 31, as a shell asks for it */
         } else if (!strcmp(cmd, "key")) {
             sscanf(rest, "%255s", a);
             key(parse_vk(a), 1);

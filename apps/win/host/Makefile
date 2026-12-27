@@ -26,7 +26,7 @@ GDICORE  = $(filter-out ../core/exports.c ../core/task.c ../core/file.c ../core/
             ../core/winreg.c,$(CORE))
 
 # the applications, built in; each WinMain gets its own name
-APPS     = demo.o progman.o notepad.o clock.o calc.o control.o winfile.o taskman.o winmine.o winhelp.o hlpfile.o \
+APPS     = demo.o progman.o pmgroup.o $(P98) pmgroup98.o notepad.o clock.o calc.o control.o winfile.o taskman.o winmine.o winhelp.o hlpfile.o \
            winweb.o winweb-page.o winweb-layout.o winweb-picture.o winweb-text.o host_net.o net-html.o net-inflate.o \
            appinfo.o
 # the native DLLs, built in (host_dlls.c names them); each WinDllInit its own
@@ -95,6 +95,8 @@ OWHELLO.EXE OWBUSY.EXE OWLOAD.EXE OWWIN.EXE OWMENU.EXE OWSEGS.EXE OWDEMO.EXE OWF
 # Win32 programs (PE) built by Open Watcom
 OW32.EXE OW32DLL.DLL OW32S.EXE OW32X.EXE OW32W.EXE OW32H.EXE OW32D.EXE OW32G.EXE OW32P.EXE OW32V.EXE OW32C.EXE: mkpe_watcom.py
 	python3 mkpe_watcom.py $(basename $@) $@
+TRAY32.EXE: mkpe_clang.py
+	python3 mkpe_clang.py $(basename $@) $@
 # a self-loading program (OWSEGS's segments after a loader of its own)
 SELFLOAD.EXE: mkne_selfload.py OWSEGS.EXE
 	python3 mkne_selfload.py OWSEGS.EXE $@
@@ -102,7 +104,7 @@ NEFIXTURES: NEAPP-fixture.exe NEDIALOG.EXE NELOOP-fixture.exe NEFAULT.EXE NEHANG
 	NESTACK.EXE NECLI.EXE NEOUT.EXE NECR0.EXE NEHLT.EXE NEFPU.EXE NEUNDEF.EXE OWHELLO.EXE OWBUSY.EXE OWLOAD.EXE \
 	OWWIN.EXE OWMENU.EXE OWSEGS.EXE OWDEMO.EXE OWFILE.EXE OWFILEL.EXE OWRES.EXE OWKERN.EXE \
 	OWUSE.EXE OWDLL.DLL OWDLL2.DLL OWFPU.EXE OWAPI.EXE OWGDI.EXE OWAPI2.EXE OWMETA.EXE OWSYS.EXE OWFONT.EXE OWHELP.EXE OWDLG.EXE OWMISC.EXE OWSND.EXE OW31.EXE OWTT.EXE OWMORE.EXE OWDRV.DLL OWVFW.EXE OWVIDC.DRV OW95.EXE OW95X.EXE OWMIDI.EXE OWPRINT.EXE OWLAND.EXE OWMIXER.EXE OWWAVE.EXE OWHOOK.EXE OWDDE.EXE OWREAL.EXE OWCTL.EXE WINNTEST.FON WINNTEST.HLP WINNTEST.TTF WINNTEST.FOT \
-	OW32.EXE OW32DLL.DLL OW32S.EXE OW32X.EXE OW32W.EXE OW32H.EXE OW32D.EXE OW32G.EXE OW32P.EXE OW32V.EXE OW32C.EXE SELFLOAD.EXE
+	OW32.EXE OW32DLL.DLL OW32S.EXE OW32X.EXE OW32W.EXE OW32H.EXE OW32D.EXE OW32G.EXE OW32P.EXE OW32V.EXE OW32C.EXE TRAY32.EXE SELFLOAD.EXE
 
 test_ne_multi: ../core/ne.c ../core/ne_guest.c test_ne_multi.c NEAPP-fixture.exe
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ ../core/ne.c ../core/ne_guest.c test_ne_multi.c
@@ -187,8 +189,20 @@ test_media: test_media.c ../../windll/mmsystem/audio.c ../../windll/mmsystem/vid
 demo.o: ../../winapps/demo/demo.c
 	$(CC) $(CFLAGS) $(INC) -DWinMain=demo_WinMain -c -o $@ $<
 
-progman.o: ../../winapps/progman/progman.c
+progman.o: ../../winapps/progman/progman.c ../../winapps/progman/pmgroup.h
 	$(CC) $(CFLAGS) $(INC) -DWinMain=progman_WinMain -c -o $@ $<
+pmgroup.o: ../../winapps/progman/pmgroup.c ../../winapps/progman/pmgroup.h
+	$(CC) $(CFLAGS) $(INC) -c -o $@ $<
+# PROG98 has the groups too: its own copy of them, by other names here
+PM_NAMES = groups ngroups init load save make_main group_named add_group delete_group items_changed \
+	remove_item item_icon forget_icon program_path numbers edit_item edit_group ask_run run run_startup \
+	dde_start dde_stop dde_message
+PM98     = $(foreach n,$(PM_NAMES),-Dpm_$(n)=pm98_$(n))
+P98      = prog98.o p98bar.o p98menu.o p98fold.o
+$(P98): %.o: ../../winapps/prog98/%.c ../../winapps/prog98/prog98.h ../../winapps/progman/pmgroup.h
+	$(CC) $(CFLAGS) $(INC) $(PM98) -DWinMain=prog98_WinMain -c -o $@ $<
+pmgroup98.o: ../../winapps/progman/pmgroup.c ../../winapps/progman/pmgroup.h
+	$(CC) $(CFLAGS) $(INC) $(PM98) -c -o $@ $<
 
 notepad.o: ../../winapps/notepad/notepad.c
 	$(CC) $(CFLAGS) $(INC) -DWinMain=notepad_WinMain -c -o $@ $<
@@ -300,9 +314,9 @@ HOSTWIN: NEFIXTURES
 	cp NEDIALOG.EXE NEFAULT.EXE NEHANG.EXE OWHELLO.EXE OWBUSY.EXE OWLOAD.EXE OWWIN.EXE OWMENU.EXE OWSEGS.EXE \
 		OWDEMO.EXE OWFILE.EXE OWFILEL.EXE OWRES.EXE OWKERN.EXE OWUSE.EXE OWDLL.DLL OWDLL2.DLL OWFPU.EXE \
 		OWAPI.EXE OWGDI.EXE OWAPI2.EXE OWMETA.EXE OWSYS.EXE OWFONT.EXE OWHELP.EXE OWDLG.EXE OWMISC.EXE OWSND.EXE OW31.EXE OWTT.EXE OWMORE.EXE OWDRV.DLL OWVFW.EXE OWVIDC.DRV OW95.EXE OW95X.EXE OWMIDI.EXE OWPRINT.EXE OWLAND.EXE OWMIXER.EXE OWWAVE.EXE OWHOOK.EXE OWDDE.EXE OWREAL.EXE OWCTL.EXE WINNTEST.FON WINNTEST.HLP WINNTEST.TTF WINNTEST.FOT \
-		OW32.EXE OW32DLL.DLL OW32S.EXE OW32X.EXE OW32W.EXE OW32H.EXE OW32D.EXE OW32G.EXE OW32P.EXE OW32V.EXE OW32C.EXE SELFLOAD.EXE HOSTWIN/
+		OW32.EXE OW32DLL.DLL OW32S.EXE OW32X.EXE OW32W.EXE OW32H.EXE OW32D.EXE OW32G.EXE OW32P.EXE OW32V.EXE OW32C.EXE TRAY32.EXE SELFLOAD.EXE HOSTWIN/
 	cp ../../compiled/win31x/WIN.INI HOSTWIN/
-	touch HOSTWIN/DEMO.EXE HOSTWIN/PROGMAN.EXE HOSTWIN/NOTEPAD.EXE HOSTWIN/CLOCK.EXE HOSTWIN/CALC.EXE HOSTWIN/CONTROL.EXE HOSTWIN/WINFILE.EXE HOSTWIN/TASKMAN.EXE HOSTWIN/WINMINE.EXE HOSTWIN/WINWEB.EXE HOSTWIN/WINN.EXE HOSTWIN/NC.EXE
+	touch HOSTWIN/DEMO.EXE HOSTWIN/PROGMAN.EXE HOSTWIN/PROG98.EXE HOSTWIN/NOTEPAD.EXE HOSTWIN/CLOCK.EXE HOSTWIN/CALC.EXE HOSTWIN/CONTROL.EXE HOSTWIN/WINFILE.EXE HOSTWIN/TASKMAN.EXE HOSTWIN/WINMINE.EXE HOSTWIN/WINWEB.EXE HOSTWIN/WINN.EXE HOSTWIN/NC.EXE
 	mkdir -p HOSTWIN/DOCS
 	printf 'Notepad test file\n\tTabbed line\tand more\nThis is a rather long line that goes on and on past the right edge of the window so that horizontal scrolling is needed to see its end.\nLast line\n' > HOSTWIN/README.TXT
 	python3 mkweb.py HOSTWIN/WEB/TEST
@@ -310,7 +324,7 @@ HOSTWIN: NEFIXTURES
 	cp HOSTWIN/README.TXT HOSTWIN/DOCS/README.TXT
 
 clean:
-	rm -rf test_gdi test_x86bridge test_ne test_ne_image test_ne_guest test_ne_guest_api test_ne_boot test_ne_multi test_ne_launch test_ne_rm_gate test_ne_run i386-host.o *-fixture.exe NEDIALOG.EXE NEFAULT.EXE NEHANG.EXE NESTACK.EXE NECLI.EXE NEOUT.EXE NECR0.EXE NEHLT.EXE NEFPU.EXE NEUNDEF.EXE OWHELLO.EXE OWBUSY.EXE OWLOAD.EXE OWWIN.EXE OWMENU.EXE OWSEGS.EXE OWDEMO.EXE OWDEMO.TMP OWFILE.EXE OWFILEL.EXE OWRES.EXE OWKERN.EXE OWUSE.EXE OWDLL.DLL OWDLL2.DLL OWFPU.EXE OWAPI.EXE OWGDI.EXE OWAPI2.EXE OWMETA.EXE OWSYS.EXE OWFONT.EXE OWHELP.EXE OWDLG.EXE OWMISC.EXE OWSND.EXE OW31.EXE OWTT.EXE OWMORE.EXE OWDRV.DLL OWVFW.EXE OWVIDC.DRV OW95.EXE OW95X.EXE OWMIDI.EXE OWPRINT.EXE OWLAND.EXE OWMIXER.EXE OWWAVE.EXE OWHOOK.EXE OWDDE.EXE OWREAL.EXE OWCTL.EXE OW32.EXE OW32DLL.DLL OW32S.EXE OW32X.EXE OW32W.EXE OW32H.EXE OW32D.EXE OW32G.EXE OW32P.EXE OW32V.EXE OW32C.EXE SELFLOAD.EXE WINNTEST.FON WINNTEST.HLP WINNTEST.TTF WINNTEST.FOT winhost winhost800 winhostvga *.o *.ppm *.png appinfo.c HOSTWIN
+	rm -rf test_gdi test_x86bridge test_ne test_ne_image test_ne_guest test_ne_guest_api test_ne_boot test_ne_multi test_ne_launch test_ne_rm_gate test_ne_run i386-host.o *-fixture.exe NEDIALOG.EXE NEFAULT.EXE NEHANG.EXE NESTACK.EXE NECLI.EXE NEOUT.EXE NECR0.EXE NEHLT.EXE NEFPU.EXE NEUNDEF.EXE OWHELLO.EXE OWBUSY.EXE OWLOAD.EXE OWWIN.EXE OWMENU.EXE OWSEGS.EXE OWDEMO.EXE OWDEMO.TMP OWFILE.EXE OWFILEL.EXE OWRES.EXE OWKERN.EXE OWUSE.EXE OWDLL.DLL OWDLL2.DLL OWFPU.EXE OWAPI.EXE OWGDI.EXE OWAPI2.EXE OWMETA.EXE OWSYS.EXE OWFONT.EXE OWHELP.EXE OWDLG.EXE OWMISC.EXE OWSND.EXE OW31.EXE OWTT.EXE OWMORE.EXE OWDRV.DLL OWVFW.EXE OWVIDC.DRV OW95.EXE OW95X.EXE OWMIDI.EXE OWPRINT.EXE OWLAND.EXE OWMIXER.EXE OWWAVE.EXE OWHOOK.EXE OWDDE.EXE OWREAL.EXE OWCTL.EXE OW32.EXE OW32DLL.DLL OW32S.EXE OW32X.EXE OW32W.EXE OW32H.EXE OW32D.EXE OW32G.EXE OW32P.EXE OW32V.EXE OW32C.EXE TRAY32.EXE SELFLOAD.EXE WINNTEST.FON WINNTEST.HLP WINNTEST.TTF WINNTEST.FOT winhost winhost800 winhostvga *.o *.ppm *.png appinfo.c HOSTWIN
 
 .PHONY: all check clean HOSTWIN NEFIXTURES
 

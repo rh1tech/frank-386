@@ -12179,6 +12179,261 @@ WinRegQueryClassStringN:
     .ltorg
     .size WinRegQueryClassStringN, .-WinRegQueryClassStringN
 
+    .section .text.winapi.SetLookN,"ax",%progbits
+    .global SetLookN
+    .type SetLookN, %function
+    .thumb_func
+SetLookN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =156
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size SetLookN, .-SetLookN
+
+    .section .text.winapi.GetLookN,"ax",%progbits
+    .global GetLookN
+    .type GetLookN, %function
+    .thumb_func
+GetLookN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =160
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size GetLookN, .-GetLookN
+
+    .section .text.winapi.SetShellWindow,"ax",%progbits
+    .global SetShellWindow
+    .type SetShellWindow, %function
+    .thumb_func
+SetShellWindow:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =164
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size SetShellWindow, .-SetShellWindow
+
+    .section .text.winapi.SetTaskmanWindow,"ax",%progbits
+    .global SetTaskmanWindow
+    .type SetTaskmanWindow, %function
+    .thumb_func
+SetTaskmanWindow:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =168
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size SetTaskmanWindow, .-SetTaskmanWindow
+
+    .section .text.winapi.GetTaskmanWindow,"ax",%progbits
+    .global GetTaskmanWindow
+    .type GetTaskmanWindow, %function
+    .thumb_func
+GetTaskmanWindow:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =172
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size GetTaskmanWindow, .-GetTaskmanWindow
+
+    .section .text.winapi.PaintDesktop,"ax",%progbits
+    .global PaintDesktop
+    .type PaintDesktop, %function
+    .thumb_func
+PaintDesktop:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =176
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size PaintDesktop, .-PaintDesktop
+
+    .section .text.winapi.RegisterShellHookWindow,"ax",%progbits
+    .global RegisterShellHookWindow
+    .type RegisterShellHookWindow, %function
+    .thumb_func
+RegisterShellHookWindow:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =180
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size RegisterShellHookWindow, .-RegisterShellHookWindow
+
+    .section .text.winapi.DeregisterShellHookWindow,"ax",%progbits
+    .global DeregisterShellHookWindow
+    .type DeregisterShellHookWindow, %function
+    .thumb_func
+DeregisterShellHookWindow:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =184
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size DeregisterShellHookWindow, .-DeregisterShellHookWindow
+
+    .section .text.winapi.FlashWindowEx,"ax",%progbits
+    .global FlashWindowEx
+    .type FlashWindowEx, %function
+    .thumb_func
+FlashWindowEx:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =188
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size FlashWindowEx, .-FlashWindowEx
+
+    .section .text.winapi.Shell_NotifyIcon,"ax",%progbits
+    .global Shell_NotifyIcon
+    .type Shell_NotifyIcon, %function
+    .thumb_func
+Shell_NotifyIcon:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =192
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size Shell_NotifyIcon, .-Shell_NotifyIcon
+
+    .section .text.winapi.GetTrayIconN,"ax",%progbits
+    .global GetTrayIconN
+    .type GetTrayIconN, %function
+    .thumb_func
+GetTrayIconN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =196
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size GetTrayIconN, .-GetTrayIconN
+
+    .section .text.winapi.SHAppBarMessage,"ax",%progbits
+    .global SHAppBarMessage
+    .type SHAppBarMessage, %function
+    .thumb_func
+SHAppBarMessage:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =200
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size SHAppBarMessage, .-SHAppBarMessage
+
+    .section .text.winapi.SetMenuLookN,"ax",%progbits
+    .global SetMenuLookN
+    .type SetMenuLookN, %function
+    .thumb_func
+SetMenuLookN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =204
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size SetMenuLookN, .-SetMenuLookN
+
+    .section .text.winapi.SetMenuItemIconN,"ax",%progbits
+    .global SetMenuItemIconN
+    .type SetMenuItemIconN, %function
+    .thumb_func
+SetMenuItemIconN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =208
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size SetMenuItemIconN, .-SetMenuItemIconN
+
+    .section .text.winapi.GetWindowIconN,"ax",%progbits
+    .global GetWindowIconN
+    .type GetWindowIconN, %function
+    .thumb_func
+GetWindowIconN:
+    push {r0, r1}
+    ldr  r0, =__win_api
+    ldr  r0, [r0]
+    ldr  r0, [r0, #12]
+    ldr  r1, =212
+    ldr  r0, [r0, r1]
+    mov  r12, r0
+    pop  {r0, r1}
+    bx   r12
+    .ltorg
+    .size GetWindowIconN, .-GetWindowIconN
+
     .section .text.winapi.GetOpenFileName,"ax",%progbits
     .global GetOpenFileName
     .type GetOpenFileName, %function

@@ -280,21 +280,40 @@ static void unlink_wnd(wwnd *w)
     w->next = NULL;
 }
 
+/* Top-level windows' layers: the ones kept on top (WS_EX_TOPMOST), the
+ * others, the shell's desktop window (SetShellWindow) under them all */
+static int layer(const wwnd *w)
+{
+    return w->style & WS_CHILD ? 1 : w->exstyle & WS_EX_TOPMOST ? 2 : w->h != U.shell_wnd;
+}
+
+/* the first one of its layer (among a parent's children the first) */
 static void link_top(wwnd *w)
 {
     win_sys.vis_gen++;
-    w->next = w->parent->child;
-    w->parent->child = w;
+    wwnd **pp = &w->parent->child;
+    while (*pp && layer(*pp) > layer(w))
+        pp = &(*pp)->next;
+    w->next = *pp;
+    *pp = w;
+}
+
+static int is_top(const wwnd *w)
+{
+    const wwnd *t = w->parent->child;
+    while (t && t != w && layer(t) > layer(w))
+        t = t->next;
+    return t == w;
 }
 
 static void link_bottom(wwnd *w)
 {
     win_sys.vis_gen++;
     wwnd **pp = &w->parent->child;
-    while (*pp)
+    while (*pp && layer(*pp) >= layer(w))
         pp = &(*pp)->next;
+    w->next = *pp;
     *pp = w;
-    w->next = NULL;
 }
 
 static void link_after(wwnd *w, wwnd *after)
@@ -410,6 +429,35 @@ HWND WINAPI FindWindow(LPCSTR klass, LPCSTR title)
         return w->h;
     }
     return 0;
+}
+
+/* WS_EX_TOPMOST for the window and those it owns: the ones it owns stay
+ * over it */
+static void set_topmost(wwnd *w, int on)
+{
+    if (((w->exstyle & WS_EX_TOPMOST) != 0) == on)
+        return;
+    w->exstyle ^= WS_EX_TOPMOST;
+    unlink_wnd(w);
+    link_top(w);
+    for (wwnd *t = U.desktop->child, *n; t; t = n) {
+        n = t->next;
+        if (t->owner == w && ((t->exstyle & WS_EX_TOPMOST) != 0) != on) {
+            set_topmost(t, on);
+            n = U.desktop->child;       /* the list is another now */
+        }
+    }
+}
+
+/* the shell's desktop window: at the bottom from now on (shell95.c) */
+void user_set_shell_wnd(HWND h)
+{
+    wwnd *w = user_wnd(h);
+    U.shell_wnd = h;
+    if (w) {
+        unlink_wnd(w);
+        link_bottom(w);
+    }
 }
 
 /* Windows 95's: among parent's children (0: the desktop's) after the
@@ -529,6 +577,8 @@ BOOL WINAPI FlashWindow(HWND h, BOOL invert)
     wwnd *w = user_wnd(h);
     if (!w)
         return FALSE;
+    if (invert && user_toplevel(w) != U.active)
+        user_shell_notify(HSHELL_FLASH, user_toplevel(w));
     BOOL was = w->active_frame;
     SendMessage(h, WM_NCACTIVATE, invert ? !was : user_toplevel(w) == U.active, 0);
     return was;
@@ -717,9 +767,27 @@ int user_frame_width(DWORD style, DWORD exstyle)
         return UM_FRAME;
     if ((exstyle & WS_EX_DLGMODALFRAME) || ((style & WS_DLGFRAME) && !(style & WS_BORDER)))
         return UM_FRAME;
+    if (U.look95 && user_has_caption(style) && (exstyle & WS_EX_WINDOWEDGE))
+        return UM_FRAME - 1;
+    if (U.look95 && (exstyle & WS_EX_CLIENTEDGE) && !(style & WS_DLGFRAME))
+        return 0;                       /* a control's: its edge is its border */
     if (style & (WS_BORDER | WS_DLGFRAME))
         return UM_BORDER;
     return 0;
+}
+
+int user_client_edge(DWORD exstyle)
+{
+    return !U.look95 ? 0 : exstyle & WS_EX_CLIENTEDGE ? 2 : exstyle & WS_EX_STATICEDGE ? 1 : 0;
+}
+
+/* The Windows 95 look's 3-pixel frame of a caption window that cannot be
+ * sized: WINN's programs' and those for Windows 4.0. The others counted on
+ * the line Windows 3.1 had there (their windows are that large) */
+static DWORD window_edge(DWORD style, DWORD ex)
+{
+    return U.look95 && user_has_caption(style) && !(style & WS_THICKFRAME) &&
+           task_current()->edges ? ex | WS_EX_WINDOWEDGE : ex;
 }
 
 static int own_icon(const wwnd *w) { return w->cls && !w->cls->wc.hIcon; }
@@ -747,6 +815,8 @@ static void nc_calc(DWORD style, DWORD ex, int menu_h, int self_icon, const RECT
     if (user_has_caption(style))
         cl->top += UM_CAPTION + 1;
     cl->top += menu_h;
+    f = user_client_edge(ex);
+    InflateRect(cl, -f, -f);
     if (style & WS_VSCROLL)
         cl->right -= UM_SCROLL - 1;
     if (style & WS_HSCROLL)
@@ -764,7 +834,7 @@ void WINAPI AdjustWindowRectEx(LPRECT rc, DWORD style, BOOL menu, DWORD ex)
 {
     if (menu && !(style & WS_CHILD))
         rc->top -= UM_MENU + 1;
-    int f = user_frame_width(style, ex);
+    int f = user_frame_width(style, window_edge(style, ex)) + user_client_edge(ex);
     InflateRect(rc, f, f);
     if (user_has_caption(style))
         rc->top -= UM_CAPTION + 1;
@@ -1136,18 +1206,32 @@ BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT 
     if (!(flags & SWP_NOZORDER) && w->parent) {
         wwnd *a = NULL;
         if (after == HWND_BOTTOM) {
+            if (!(w->style & WS_CHILD))
+                set_topmost(w, 0);
             unlink_wnd(w);
             link_bottom(w);
             zchg = 1;
+        } else if (!(w->style & WS_CHILD) &&
+                   ((after == HWND_TOPMOST && !(w->exstyle & WS_EX_TOPMOST)) ||
+                    (after == HWND_NOTOPMOST && (w->exstyle & WS_EX_TOPMOST)))) {
+            set_topmost(w, after == HWND_TOPMOST);
+            zchg = 1;
+        } else if (after == HWND_NOTOPMOST && !(w->style & WS_CHILD)) {
+            /* not on top of all: it stays where it is */
         } else if (after == HWND_TOP || after == HWND_TOPMOST || after == HWND_NOTOPMOST) {
-            if (w->parent->child != w) {
+            if (!is_top(w)) {
                 unlink_wnd(w);
                 link_top(w);
                 zchg = 1;
             }
         } else if ((a = user_wnd(after)) && a->parent == w->parent && a != w) {
+            if (layer(a) < layer(w) && !(w->style & WS_CHILD))
+                set_topmost(w, 0);      /* behind one that is not: neither is it */
             unlink_wnd(w);
-            link_after(w, a);
+            if (layer(a) > layer(w))
+                link_top(w);
+            else
+                link_after(w, a);
             zchg = 1;
         }
     }
@@ -1159,6 +1243,8 @@ BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT 
     if (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))
         win_sys.vis_gen++;
     int now_vis = user_is_visible(w);
+    if (was_vis != now_vis)
+        user_shell_notify(now_vis ? HSHELL_WINDOWCREATED : HSHELL_WINDOWDESTROYED, w);
 
     if (!(flags & SWP_NOREDRAW) && (geo || zchg || was_vis != now_vis)) {
         wrgn nw;
@@ -1345,7 +1431,16 @@ HWND WINAPI SetActiveWindow(HWND h)
         SendMessage(w->h, WM_NCACTIVATE, TRUE, 0);
         SendMessage(w->h, WM_ACTIVATE, WA_ACTIVE, MAKELPARAM(old, (w->style & WS_MINIMIZE) ? 1 : 0));
     }
+    user_shell_notify(HSHELL_WINDOWACTIVATED, U.active);
     return old;
+}
+
+/* a window the activation goes to by itself: not the shell's, a tool's,
+ * the taskbar */
+static int takes_turn(wwnd *t)
+{
+    return can_activate(t) && t->h != U.shell_wnd &&
+           !(t->exstyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE));
 }
 
 /* After the active window went away: next visible top-level window. */
@@ -1357,8 +1452,10 @@ static void activate_other(wwnd *gone)
     /* an open window first; when only icons are left, a window just
      * minimized stays active as its icon */
     for (wwnd *t = U.desktop->child; !cand && t; t = t->next)
-        if (t != gone && can_activate(t) && !(t->style & WS_MINIMIZE))
+        if (t != gone && takes_turn(t) && !(t->style & WS_MINIMIZE))
             cand = t;
+    if (!cand && can_activate(user_wnd(U.shell_wnd)))
+        cand = user_wnd(U.shell_wnd);   /* its icons are not on the screen */
     int alive = gone && !gone->destroying && IsWindow(gone->h);
     if (!cand && alive && can_activate(gone))
         return;
@@ -1465,7 +1562,13 @@ void user_icon_slot(wwnd *w, RECT *r)
 {
     wwnd *p = (w->style & WS_CHILD) && w->parent ? w->parent : U.desktop;
     int ox = 0, oy = 0;
-    int sw = win_sys.screen.width, sh = win_sys.screen.height;
+    RECT area;
+    user_work_area(&area);
+    int sw = area.right, sh = area.bottom;
+    if (U.hide_min && p == U.desktop) { /* off the screen: it is in the taskbar */
+        SetRect(r, 3000, 3000, 3000 + UM_ICONW, 3000 + UM_ICONH);
+        return;
+    }
     if (p != U.desktop) {
         ox = p->client.left;
         oy = p->client.top;
@@ -1499,6 +1602,50 @@ void user_icon_slot(wwnd *w, RECT *r)
         }
         if (!taken)
             return;
+    }
+}
+
+/* where the window goes as it is maximized, by its own word if it has one */
+static void maximized_place(wwnd *w, MINMAXINFO *mm)
+{
+    RECT r;
+    user_work_area(&r);
+    if (w->style & WS_CHILD)
+        GetClientRect(w->parent->h, &r);
+    int fw = user_frame_width(w->style, w->exstyle);
+    InflateRect(&r, fw, fw);
+    memset(mm, 0, sizeof(*mm));
+    mm->ptMaxSize.x = r.right - r.left; mm->ptMaxSize.y = r.bottom - r.top;
+    mm->ptMaxPosition.x = r.left; mm->ptMaxPosition.y = r.top;
+    mm->ptMaxTrackSize = mm->ptMaxSize;
+    SendMessage(w->h, WM_GETMINMAXINFO, 0, (LPARAM)(intptr_t)mm);
+}
+
+/* SPI_SETWORKAREA's: the maximized windows as large as it, the icons at
+ * its foot */
+void user_work_area_changed(void)
+{
+    HWND list[32];
+    int n = 0;
+    for (wwnd *w = U.desktop->child; w && n < 32; w = w->next)
+        if ((w->style & WS_VISIBLE) && ((w->style & WS_MAXIMIZE) ||
+                                        ((w->style & WS_MINIMIZE) && !U.hide_min)))
+            list[n++] = w->h;
+    while (n-- > 0) {
+        wwnd *w = user_wnd(list[n]);
+        RECT r;
+        MINMAXINFO mm;
+        if (!w)
+            continue;
+        if (w->style & WS_MINIMIZE) {
+            user_icon_slot(w, &r);
+        } else {
+            maximized_place(w, &mm);
+            SetRect(&r, mm.ptMaxPosition.x, mm.ptMaxPosition.y, mm.ptMaxPosition.x + mm.ptMaxSize.x,
+                    mm.ptMaxPosition.y + mm.ptMaxSize.y);
+        }
+        SetWindowPos(list[n], 0, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -1549,17 +1696,8 @@ static BOOL show_window(HWND h, int cmd)
         }
         w->style |= WS_MAXIMIZE;
         w->style &= ~WS_MINIMIZE;
-        RECT r = { 0, 0, win_sys.screen.width, win_sys.screen.height };
-        if (w->style & WS_CHILD)
-            GetClientRect(w->parent->h, &r);
-        int fw = user_frame_width(w->style, w->exstyle);
-        InflateRect(&r, fw, fw);
         MINMAXINFO mm;
-        memset(&mm, 0, sizeof(mm));
-        mm.ptMaxSize.x = r.right - r.left; mm.ptMaxSize.y = r.bottom - r.top;
-        mm.ptMaxPosition.x = r.left; mm.ptMaxPosition.y = r.top;
-        mm.ptMaxTrackSize = mm.ptMaxSize;
-        SendMessage(h, WM_GETMINMAXINFO, 0, (LPARAM)(intptr_t)&mm);
+        maximized_place(w, &mm);
         if (!was)
             SendMessage(h, WM_SHOWWINDOW, TRUE, 0);
         SetWindowPos(h, 0, mm.ptMaxPosition.x, mm.ptMaxPosition.y, mm.ptMaxSize.x, mm.ptMaxSize.y,
@@ -1612,8 +1750,11 @@ BOOL WINAPI ShowWindow(HWND h, int cmd)
               cmd == SW_SHOWMAXIMIZED || cmd == SW_RESTORE) &&
         user_hook(WH_CBT, HCBT_MINMAX, (WPARAM)h, (LPARAM)cmd))
         return (w = user_wnd(h)) != NULL && (w->style & WS_VISIBLE) != 0;
+    const DWORD icon = w ? w->style & WS_MINIMIZE : 0;
     BOOL was = show_window(h, cmd);
     w = user_wnd(h);
+    if (w && (w->style & WS_MINIMIZE) != icon)
+        user_shell_notify(HSHELL_REDRAW, w);    /* its button is pressed, or not */
     if (w && w->need_size && !w->destroying) {
         w->need_size = 0;
         RECT c = w->client;
@@ -1660,7 +1801,9 @@ HWND WINAPI CreateWindowEx(DWORD ex, LPCSTR klass, LPCSTR title, DWORD style,
     w->h = h;
     w->cls = c;
     w->proc = c->wc.lpfnWndProc;
-    w->exstyle = ex;
+    w->exstyle = window_edge(style & (WS_CHILD | WS_POPUP) ? style : style | WS_CAPTION, ex);
+    if (owner && (owner->exstyle & WS_EX_TOPMOST))
+        w->exstyle |= WS_EX_TOPMOST;    /* over its owner, wherever that is */
     w->parent = parent;
     w->owner = owner;
     w->inst = inst;
@@ -1687,10 +1830,12 @@ HWND WINAPI CreateWindowEx(DWORD ex, LPCSTR klass, LPCSTR title, DWORD style,
     w->style = style & ~WS_VISIBLE;
 
     /* default size and position for overlapped windows */
-    int sw = win_sys.screen.width, sh = win_sys.screen.height;
+    RECT area;
+    user_work_area(&area);
+    int sw = area.right - area.left, sh = area.bottom - area.top;
     if (x == CW_USEDEFAULT) {
-        x = 16 + (cascade % 8) * 22;
-        y = 16 + (cascade % 8) * 22;
+        x = area.left + 16 + (cascade % 8) * 22;
+        y = area.top + 16 + (cascade % 8) * 22;
         cascade++;
     }
     if (cx == CW_USEDEFAULT) {
@@ -1802,6 +1947,7 @@ static void free_tree(wwnd *w)
     if (U.capture == w) U.capture = NULL;
     if (U.locked == w) U.locked = NULL;
     user_caret_window_gone(h);
+    user_shell_window_gone(h);
     user_kill_window_timers(h);
     user_purge_window(h);
     while (w->props) {

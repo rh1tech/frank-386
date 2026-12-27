@@ -528,6 +528,16 @@ static int list_key(const char *key, const char *val, void *c)
     return 0;
 }
 
+/* SYSTEM.INI's shell as a Win16 or Win32 program sees it: a setup makes its
+ * groups only if it is "progman.exe", and PROG98 has PROGMAN's groups and
+ * DDE */
+static void shell_for_guest(char *buf, int size)
+{
+    const wtask *t = task_current();
+    if (t && t->module && !t->entry && !lstrcmpi(buf, "prog98.exe"))
+        lstrcpyn(buf, "progman.exe", size);
+}
+
 int WINAPI GetPrivateProfileString(LPCSTR section, LPCSTR key, LPCSTR def,
                                    LPSTR buf, int size, LPCSTR file)
 {
@@ -546,6 +556,8 @@ int WINAPI GetPrivateProfileString(LPCSTR section, LPCSTR key, LPCSTR def,
     scan(file, section, find_key, &p);
     if (!p.found)
         lstrcpyn(buf, def ? def : "", size);
+    else if (!lstrcmpi(key, "shell") && !lstrcmpi(section, "boot"))
+        shell_for_guest(buf, size);
     return lstrlen(buf);
 }
 

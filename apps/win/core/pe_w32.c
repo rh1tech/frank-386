@@ -1876,12 +1876,8 @@ static NOINLINE int user(pe_args *a, unsigned fn, uint32_t *eax)
     case W_SetMenuItemInfoA:
     case W_InsertMenuItemA: v = menu_item(a, fn); break;
     case W_TrackPopupMenuEx: {              /* (menu, flags, x, y, window, TPMPARAMS) */
-        const UINT flags = ARG(1);
-        const HWND h = (HWND)ARG(4);
-        MSG m;
-        v = (uint32_t)TrackPopupMenu((HMENU)ARG(0), flags & 0x0eu, (int)ARG(2), (int)ARG(3), 0, h, NULL);
-        if (flags & 0x100u)                 /* TPM_RETURNCMD: no message, the command */
-            v = PeekMessage(&m, h, WM_COMMAND, WM_COMMAND, PM_REMOVE) ? (uint32_t)m.wParam : 0;
+        v = (uint32_t)TrackPopupMenu((HMENU)ARG(0), (UINT)ARG(1), (int)ARG(2), (int)ARG(3), 0,
+                                     (HWND)ARG(4), NULL);
         break;
     }
     case W_EnumThreadWindows: {

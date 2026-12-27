@@ -25,6 +25,7 @@ typedef struct wprop {
 typedef struct wscroll {
     int min, max, pos;
     UINT off;                    /* EnableScrollBar's: ESB_DISABLE_LTUP, _RTDN */
+    int page;                    /* what is seen at once (SetScrollInfo's); 0 not known */
 } wscroll;
 
 typedef struct wwnd {
@@ -56,6 +57,7 @@ typedef struct wwnd {
     HTASK     task;              /* owner task; 0 = the desktop */
     int       dialog;            /* made by the dialog manager */
     int       need_size;         /* overlapped: WM_SIZE, WM_MOVE at its first ShowWindow */
+    HICON     icon[2];           /* WM_SETICON's: small, big; 0: the class's */
 } wwnd;
 
 /* Global USER state. */
@@ -74,6 +76,13 @@ typedef struct wuser {
     uint32_t last_click_time;
     int      last_click_x, last_click_y, last_click_msg;
     HWND     last_click_hwnd;
+    /* Windows 95's: the look (SetLookN), the shell's windows and settings
+     * (shell95.c), back to Windows 3.1's when the task that made them ends */
+    int      look95;             /* frames, buttons and menus as Windows 95's (nc95.c) */
+    int      hide_min;           /* minimized windows not shown (SPI_SETMINIMIZEDMETRICS) */
+    RECT     work;               /* the work area (SPI_SETWORKAREA); empty: the whole screen */
+    HWND     shell_wnd;          /* SetShellWindow's: under all the others */
+    HWND     taskman_wnd;        /* SetTaskmanWindow's: Ctrl+Esc is its */
 } wuser;
 
 extern wuser U;
@@ -95,6 +104,7 @@ wwnd   *user_toplevel(wwnd *w);
 int     user_is_visible(const wwnd *w);
 void    user_nc_rects(const wwnd *w, RECT *client);   /* client from rc */
 int     user_frame_width(DWORD style, DWORD exstyle);
+int     user_client_edge(DWORD exstyle);    /* WS_EX_CLIENTEDGE's (the Windows 95 look) */
 int     user_has_caption(DWORD style);
 void    user_vis_region(const wwnd *w, int client_only, wrgn *out);
 void    user_invalidate_screen(const wrgn *r);
@@ -153,12 +163,44 @@ void    user_draw_arrow(HDC dc, const RECT *rc, int dir, COLORREF c);
 void    user_scroll_set(wwnd *w, int bar, int min, int max, int pos, int redraw);
 void    user_scroll_ctl_track(wwnd *w, int x, int y);
 
+/* nc95.c: the Windows 95 look (U.look95). An edge drawn inside r, which
+ * becomes what is inside it */
+enum { EDGE95_FRAME, EDGE95_BUTTON, EDGE95_PUSHED, EDGE95_FIELD, EDGE95_THIN, EDGE95_RAISED1,
+       EDGE95_ETCHED };
+void    user_edge95(HDC dc, RECT *r, int kind);
+void    user_button95(HDC dc, const RECT *rc, int pressed);  /* an edge and the face */
+/* an arrow (0 up, 1 down, 2 left, 3 right) centred, embossed if disabled */
+void    user_arrow95(HDC dc, const RECT *rc, int dir, int disabled);
+HBRUSH  user_dither95(HDC dc);          /* the face and white, a pixel each */
+/* the caption's buttons, HTMINBUTTON ... (HTMAXBUTTON: restore 1 its other
+ * picture); a mark: 0 a check, 1 a round one, at x, y */
+void    user_capbutton95(HDC dc, const RECT *rc, int hit, int restore, int pressed, int disabled);
+void    user_mark95(HDC dc, int x, int y, int radio, HBRUSH br);
+/* text disabled as Windows 95 has it: white one pixel off, grey over it */
+void    user_checkbox95(HDC dc, int x, int y, int radio, int check, int gray);
+void    user_text95(HDC dc, LPCSTR s, int n, const RECT *rc, UINT fmt, int disabled);
+HICON   user_window_icon(const wwnd *w, int big);   /* WM_SETICON's or its class's; 0 */
+
+/* shell95.c: Windows 95's shell: its window, the hooks that tell it of the
+ * top-level windows (HSHELL_), the icons beside its clock (Shell_NotifyIcon) */
+void    user_work_area(RECT *r);        /* the screen without the taskbar */
+void    user_set_shell_wnd(HWND h);     /* wnd.c */
+void    user_work_area_changed(void);   /* the maximized windows, the icons */
+/* a window the taskbar and Alt+Tab have */
+int     user_task_window(const wwnd *w);
+int     user_posted(HWND h, UINT m, WPARAM wp, LPARAM lp);  /* msg.c: in the queue already */
+void    user_shell_notify(int code, wwnd *w);
+void    user_shell_window_gone(HWND h);
+void    user_shell_task_ended(HTASK task);
+int     user_shell_taskman(void);       /* Ctrl+Esc taken by the taskbar: 1 */
+
 /* menu.c */
 int     user_menu_bar_height(const wwnd *w);           /* 0 or UM_MENU + 1 */
 void    user_menu_paint_bar(wwnd *w, HDC wdc, const RECT *bar);
 void    user_menu_track_bar(wwnd *w, int x, int y);    /* mouse on the bar */
 void    user_menu_key(wwnd *w, int ch);                /* SC_KEYMENU */
 void    user_menu_track_sys(wwnd *w, int by_key);
+void    user_menu_track_sys_at(wwnd *w, int x, int y);  /* ... at a point of the screen */
 void    user_menu_destroy_window(wwnd *w);
 void    user_menu_not_kept(const wwnd *w, const wrgn *r);  /* to be painted anew (w 0: all) */
 int     user_translate_accel(HWND h, HACCEL a, MSG *m);
@@ -167,12 +209,18 @@ int     user_translate_accel(HWND h, HACCEL a, MSG *m);
 HBRUSH  user_sys_brush(int index);
 void    user_init_sysmet(void);
 void    user_load_colors(void);             /* WIN.INI [colors] */
+void    user_look_colors(void);             /* the look's colours, WIN.INI's over them */
 void    user_load_desktop(void);            /* WIN.INI [Desktop] Pattern */
 HBRUSH  user_desktop_pattern(void);         /* 0: plain colour */
 void    user_draw_wallpaper(HDC dc, const RECT *rc);   /* the desktop's bitmap, if any */
 HBITMAP user_load_bmp(const char *name, int *w, int *h);  /* a .BMP file, its size */
 void    user_repaint_all(void);
 int     user_draw_text(HDC dc, LPCSTR s, int n, RECT *rc, UINT fmt);
+
+/* icon.c: the icon 16 x 16, of its pixels two by two (the last ones kept);
+ * forgotten as it is destroyed */
+BOOL    user_draw_small_icon(HDC dc, int x, int y, HICON icon);
+void    user_small_icon_forget(HICON icon);
 
 /* controls */
 LRESULT CALLBACK user_button_proc(HWND, UINT, WPARAM, LPARAM);

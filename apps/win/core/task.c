@@ -795,6 +795,12 @@ UINT WINAPI WinExec(LPCSTR cmd, UINT show)
      * of the program file (as for a Program Manager item). */
     if (use_exe_dir)
         win_file_task_workdir(t, path);
+    /* written for Windows 4.0 or WINN's own: the 95 look's wider frames */
+    t->edges = 1;
+#ifdef TASK_NE
+    if (ne_guest)
+        t->edges = win_pe_is(path) >= 4;
+#endif
     /* The hourglass stays while it starts (a Win16 program loads in its
      * own task), until it reaches its message loop, waits for input
      * or ends. */
