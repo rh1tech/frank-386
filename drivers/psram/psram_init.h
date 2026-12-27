@@ -57,6 +57,9 @@ void psram_reset_init(uint cs_pin);
  */
 void qspi_tune(int flash_mhz, int psram_mhz);
 void psram_use_tuned(void);
+#if FAST16_STATS
+extern uint16_t qspi_flash_wrong[8];    /* by delay: words of 8704 that flash read wrong then */
+#endif
 
 /*
  * While one core changes the timing of flash or PSRAM the other must not read

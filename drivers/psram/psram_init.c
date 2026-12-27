@@ -248,45 +248,98 @@ static uint32_t psram_with(uint32_t timing, uint32_t divisor, uint32_t delay) {
 }
 #endif
 
-/* The delays, a bit each, at which 64 words past the cache read as they do
- * now; for PSRAM also written so, and seen with the clock of now. */
-static uint32_t PSRAM_BOOT_FUNC(qmi_passes)(unsigned window, uint32_t timing, volatile uint32_t *at,
-                                            uint32_t step, bool writes) {
+/* How many of the words that are read at each delay (past the cache, `rounds`
+ * times n <= 64 of them) are not what they are with the clock of now */
+static void PSRAM_BOOT_FUNC(flash_misreads)(uint32_t timing, const volatile uint32_t *at, uint32_t step,
+                                            unsigned n, unsigned rounds, uint16_t wrong[8]) {
+    uint32_t kept[64];
+    const uint32_t irq = save_and_disable_interrupts();
+    const uint32_t was = qmi_hw->m[0].timing;
+    for (unsigned k = 0; k < n; ++k) kept[k] = at[k * step];
+    for (unsigned delay = 0; delay < 8u; ++delay) {
+        uint32_t bad = 0;
+        qmi_timing(0, timing | delay << QMI_M0_TIMING_RXDELAY_LSB);
+        for (unsigned round = 0; round < rounds; ++round)
+            for (unsigned k = 0; k < n; ++k) bad += at[k * step] != kept[k];
+        wrong[delay] = (uint16_t)(wrong[delay] + bad);
+    }
+    qmi_timing(0, was);
+    restore_interrupts(irq);
+}
+
+#if QSPI_PSRAM_ALLOWED
+/* The delays, a bit each, at which 64 words of PSRAM past the cache read as
+ * they were written, also with the clock of now */
+static uint32_t PSRAM_BOOT_FUNC(psram_passes)(uint32_t timing, volatile uint32_t *at, uint32_t step) {
     uint32_t kept[64], passes = 0;
     const uint32_t irq = save_and_disable_interrupts();
-    const uint32_t was = qmi_hw->m[window].timing;
+    const uint32_t was = qmi_hw->m[1].timing;
     for (unsigned k = 0; k < 64u; ++k) kept[k] = at[k * step];
     for (unsigned delay = 0; delay < 8u; ++delay) {
         uint32_t wrong = 0;
         for (unsigned round = 0; !wrong && round < 16u; ++round) {
-            const uint32_t change = writes ? 0x9E3779B9u * (round * 8u + delay + 1u) : 0u;
-            qmi_timing(window, timing | delay << QMI_M1_TIMING_RXDELAY_LSB);
-            if (writes) for (unsigned k = 0; k < 64u; ++k) at[k * step] = kept[k] ^ (change + k * 0x01000193u);
+            const uint32_t change = 0x9E3779B9u * (round * 8u + delay + 1u);
+            qmi_timing(1, timing | delay << QMI_M1_TIMING_RXDELAY_LSB);
+            for (unsigned k = 0; k < 64u; ++k) at[k * step] = kept[k] ^ (change + k * 0x01000193u);
             __dsb();
-            for (unsigned k = 0; k < 64u; ++k) wrong |= at[k * step] ^ kept[k] ^ (writes ? change + k * 0x01000193u : 0u);
-            if (!writes) continue;
-            qmi_timing(window, was);
+            for (unsigned k = 0; k < 64u; ++k) wrong |= at[k * step] ^ kept[k] ^ (change + k * 0x01000193u);
+            qmi_timing(1, was);
             for (unsigned k = 0; k < 64u; ++k) wrong |= at[k * step] ^ kept[k] ^ (change + k * 0x01000193u);
         }
         if (!wrong) passes |= 1u << delay;
     }
-    qmi_timing(window, was);
-    if (writes) for (unsigned k = 0; k < 64u; ++k) at[k * step] = kept[k];
+    qmi_timing(1, was);
+    for (unsigned k = 0; k < 64u; ++k) at[k * step] = kept[k];
     __dsb();
     restore_interrupts(irq);
     return passes;
 }
+#endif
 
-/* The middle of the longest run of delays; -1: there are no two in a row.
- * The field ends at 7, what works may not. */
-static int middle_delay(uint32_t passes) {
+/* The middle of the longest run of delays, the later one of two: the data come
+ * later when the board is warm. -1: there are no two in a row. The field ends
+ * at 7, what works may not: the data stay for a clock of 2 * divisor steps, of
+ * which some 4 are gone to when they come and go. */
+static int middle_delay(uint32_t passes, uint32_t divisor) {
     unsigned best = 0, first = 0;
     for (unsigned from = 0; from < 8u; ++from) {
         unsigned n = 0;
         while (from + n < 8u && passes >> (from + n) & 1u) ++n;
         if (n > best) best = n, first = from;
     }
-    return best < 2u ? -1 : (int)(first + (first + best == 8u ? best / 2u : (best - 1u) / 2u));
+    if (best < 2u) return -1;
+    unsigned delay = first + best / 2u;
+    if (first + best == 8u && first + divisor - 2u > delay) delay = first + divisor - 2u;
+    return delay < 7u ? (int)delay : 7;
+}
+
+/* What is hard to read: all lines change at once, or for one half byte only */
+static const uint32_t flash_pattern[16] = {
+    0x0F0F0F0Fu, 0xF0F0F0F0u, 0x5A5A5A5Au, 0xA5A5A5A5u, 0xFFFFF0FFu, 0x00000F00u, 0xFF0FFFFFu, 0x00F00000u,
+    0x55AA55AAu, 0x3C3C3C3Cu, 0xC3C3C3C3u, 0x0FF00FF0u, 0xF00FF00Fu, 0x96969696u, 0x69696969u, 0x5AA55AA5u
+};
+#if FAST16_STATS
+uint16_t qspi_flash_wrong[8];           /* for JITMODE */
+#endif
+
+/* The delays, a bit each, at which flash reads without a fault: those words,
+ * and 4096 from all over the first MB. It takes some 20 ms. The program is
+ * different in each build, so a few of its words would not do: a delay that
+ * is wrong once in thousands of reads passed or not as they happened to be. */
+static uint32_t flash_passes(uint32_t timing) {
+    const volatile uint32_t *const flash = (const volatile uint32_t *)XIP_NOCACHE_NOALLOC_BASE;
+    uint16_t wrong[8] = { 0 };
+    uint32_t passes = 0;
+    flash_misreads(timing, flash + ((uintptr_t)flash_pattern - XIP_BASE) / 4u, 1, 16, 32, wrong);
+    for (unsigned part = 0; part < 64u; ++part)
+        flash_misreads(timing, flash + 1024u + part * 64u * 61u, 61, 64, 2, wrong);
+    for (unsigned delay = 0; delay < 8u; ++delay) {
+        if (!wrong[delay]) passes |= 1u << delay;
+#if FAST16_STATS
+        qspi_flash_wrong[delay] = wrong[delay];
+#endif
+    }
+    return passes;
 }
 
 /* At boot, before core 1 runs and before anything is in PSRAM: what the
@@ -300,8 +353,7 @@ void qspi_tune(int flash_mhz, int psram_mhz) {
         uint32_t divisor = (hz + flash_hz - (flash_hz >> 4) - 1u) / flash_hz;
         while (divisor < 2u || hz / divisor > FLASH_TUNE_MAX_HZ) ++divisor;
         for (; divisor < (flash_now ? flash_now : 256u); ++divisor) {
-            const int delay = middle_delay(qmi_passes(0, qmi_with(flash, divisor, 0),
-                                                      (volatile uint32_t *)XIP_NOCACHE_NOALLOC_BASE + 1024, 2045u, false));
+            const int delay = middle_delay(flash_passes(qmi_with(flash, divisor, 0)), divisor);
             if (delay < 0) continue;
             qmi_timing(0, qmi_with(flash, divisor, (uint32_t)delay));
             break;
@@ -314,8 +366,8 @@ void qspi_tune(int flash_mhz, int psram_mhz) {
     const uint32_t divisor = (hz + most - 1u) / most;
     if (divisor < 2u || hz / divisor <= 133500000u || hz / divisor > PSRAM_TUNE_MAX_HZ ||
         divisor >= (psram & QMI_M1_TIMING_CLKDIV_BITS)) return;
-    const int delay = middle_delay(qmi_passes(1, psram_with(psram, divisor, 0), (volatile uint32_t *)PSRAM_UNCACHED_BASE_ADDR,
-                                              (detected_psram_size / 256u - 4u) / 4u, true));
+    const int delay = middle_delay(psram_passes(psram_with(psram, divisor, 0), (volatile uint32_t *)PSRAM_UNCACHED_BASE_ADDR,
+                                                (detected_psram_size / 256u - 4u) / 4u), divisor);
     if (delay >= 0) tuned_psram = divisor << 8 | (uint32_t)delay;
 #endif
 }

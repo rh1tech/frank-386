@@ -79,6 +79,12 @@ static void say_clocks(const struct jit_shell *shell, const char *before)
     const uint32_t psram = qmi_hw->m[1].timing & QMI_M1_TIMING_CLKDIV_BITS;
     say(shell, "%sCPU %u MHz, PSRAM %u, flash %u\n", before, mhz,
         psram_detected_size() ? mhz / (unsigned)(psram ? psram : 256u) : 0u, mhz / (unsigned)(flash ? flash : 256u));
+#if FAST16_STATS
+    say(shell, "flash delay %u of 0-7; of 8704 words wrong at the start:",
+        (unsigned)((qmi_hw->m[0].timing & QMI_M0_TIMING_RXDELAY_BITS) >> QMI_M0_TIMING_RXDELAY_LSB));
+    for (unsigned k = 0; k < 8u; ++k) say(shell, " %u", (unsigned)qspi_flash_wrong[k]);
+    say(shell, "\n");
+#endif
 }
 
 #if FAST16_STATS
