@@ -58,6 +58,17 @@ void psram_reset_init(uint cs_pin);
 void qspi_tune(int flash_mhz, int psram_mhz);
 void psram_use_tuned(void);
 
+/*
+ * While one core changes the timing of flash or PSRAM the other must not read
+ * them: in the QMI's direct mode that is a bus error, for an instruction, too.
+ * The other core only waits then (at boot, for a flag), and calls qspi_yield()
+ * all the time. Between qspi_hold(), which waits for that, and qspi_release()
+ * it stays in RAM with its interrupts off: a few us, no more.
+ */
+void qspi_yield(void);
+void qspi_hold(void);
+void qspi_release(void);
+
 /** MF ID and KGD read by psram_reset_init() (0x0D, 0x5D on APS6404). */
 void psram_get_id(uint8_t *mfid, uint8_t *kgd);
 

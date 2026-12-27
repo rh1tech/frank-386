@@ -1816,7 +1816,8 @@ static enum vreg_voltage get_voltage_for_freq(int mhz) {
 
 /**
  * Reconfigure clocks at runtime based on INI settings.
- * This function MUST run from RAM, not flash.
+ * This function MUST run from RAM, not flash. Core 1 waits in core1_entry()
+ * and is held there where flash cannot be read or changes its timing.
  */
 static void __no_inline_not_in_flash_func(reconfigure_clocks)(int cpu_mhz, int psram_mhz, uint psram_pin, int cfg_flash) {
     int current_mhz = clock_get_hz(clk_sys) / 1000000;
@@ -1834,7 +1835,9 @@ static void __no_inline_not_in_flash_func(reconfigure_clocks)(int cpu_mhz, int p
 
         if (lowering) {
             // LOWERING: clock first, then voltage (safe order)
+            qspi_hold();
             set_flash_timings(cpu_mhz, cfg_flash);
+            qspi_release();
             set_sys_clock_khz(cpu_mhz * 1000, false);
             sleep_ms(10);
             vreg_set_voltage(new_voltage);
@@ -1845,7 +1848,9 @@ static void __no_inline_not_in_flash_func(reconfigure_clocks)(int cpu_mhz, int p
             vreg_set_voltage(new_voltage);
             current_vreg_mv = vreg_to_mv(new_voltage);
             sleep_ms(50);  // Stabilization delay
+            qspi_hold();
             set_flash_timings(cpu_mhz, cfg_flash);
+            qspi_release();
             set_sys_clock_khz(cpu_mhz * 1000, false);
         }
         console_reclock();
@@ -1865,7 +1870,9 @@ static void __no_inline_not_in_flash_func(reconfigure_clocks)(int cpu_mhz, int p
     }
 
     // Re-initialize PSRAM with the new frequency
+    qspi_hold();
     psram_init_with_freq(psram_pin, psram_mhz);
+    qspi_release();
 
     // Recalculate VGA PIO clock divider (vga_hw_init ran before this call)
     vga_hw_reclock();
@@ -2255,10 +2262,8 @@ static bool init_hardware(void) {
     // Initialize VGA early so we can show errors on screen
     multicore_launch_core1(core1_entry);
 
-    while(!vga_initialized) {
-        sleep_ms(1);
-        __dmb();
-    }
+    while (!vga_initialized)
+        qspi_yield();   // core 1 may raise the clock for HDMI
     __dmb();
 
     if (config_safe_setup && res == FR_OK)
@@ -2950,12 +2955,11 @@ static void __not_in_flash_func(core1_entry)(void) {
     sleep_ms(100);
     vga_initialized = true;
 
-    while(!initialized) {
+    while (!initialized) {
 #ifdef MURM_EXT_HOST
         ext_host_service();
 #endif
-        sleep_ms(1);
-        __dmb();
+        qspi_yield();   /* core 0 sets the clocks of config.ini */
     }
     __dmb();  /* observe the periodic-source choice published by core 0 */
 #if AUDIO_MIXER_CORE1

@@ -1765,7 +1765,9 @@ static void hdmi_boost_clock(void) {
     vreg_disable_voltage_limit();
     vreg_set_voltage(VREG_VOLTAGE_1_60);
     sleep_ms(50);
+    qspi_hold();        /* core 0 waits in init_hardware() */
     set_flash_timings(HDMI_SYS_CLOCK_MHZ, FLASH_MAX_FREQ_MHZ);
+    qspi_release();
     set_sys_clock_khz(HDMI_SYS_CLOCK_MHZ * 1000, false);
     /* clk_peri moved with clk_sys; the UART's divisors did not. */
     extern void console_reclock(void);
@@ -1773,7 +1775,9 @@ static void hdmi_boost_clock(void) {
     // Immediately reinit PSRAM for the new clock speed.
     // Without this, PSRAM runs at ~177 MHz (overclocked) until
     // reconfigure_clocks runs much later, causing intermittent hangs.
+    qspi_hold();
     psram_init_with_freq(get_psram_pin(), PSRAM_MAX_FREQ_MHZ);
+    qspi_release();
 }
 
 /* Recalculate and apply VGA PIO clock divider after a sysclk change. */

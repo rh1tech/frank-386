@@ -329,6 +329,30 @@ void psram_use_tuned(void) {
 #endif
 }
 
+static volatile bool qspi_held, qspi_yielded;
+
+void __no_inline_not_in_flash_func(qspi_yield)(void) {
+    if (!qspi_held) return;
+    const uint32_t irq = save_and_disable_interrupts();
+    qspi_yielded = true;
+    while (qspi_held) tight_loop_contents();
+    __dmb();
+    qspi_yielded = false;
+    restore_interrupts(irq);
+}
+
+void qspi_hold(void) {
+    qspi_held = true;
+    while (!qspi_yielded) tight_loop_contents();
+    __dmb();
+}
+
+void qspi_release(void) {
+    __dmb();
+    qspi_held = false;
+    while (qspi_yielded) tight_loop_contents();
+}
+
 /* The plain init, exactly as before the frank-386 v1.06 port: boards on
  * which PSRAM came up this way keep the same bring-up sequence. */
 void __no_inline_not_in_flash_func(psram_init)(uint cs_pin) {
