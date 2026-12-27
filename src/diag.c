@@ -257,11 +257,12 @@ static bool diag_text_mode(void)
     return true;
 }
 
+static volatile int diag_faulted;
+
 void diag_fault_c(uint32_t *frame)
 {
-    static volatile int once;
-    if (!once) {
-        once = 1;
+    if (!diag_faulted) {
+        diag_faulted = 1;
         diag_dump("CORE0 FAULT", frame);
         if (diag_text_mode())
             diag_dump("CORE0 FAULT", frame);
@@ -300,7 +301,7 @@ void isr_usagefault(void) __attribute__((alias("isr_hardfault")));
 /* ------------------------------------------------------------------ */
 
 #define DIAG_TICK_US      500000u
-#define DIAG_STALL_TICKS  4          /* ~2 s without a pc_step() */
+#define DIAG_STALL_TICKS  12         /* ~6 s without platform_poll() */
 
 static int      diag_alarm_num = -1;
 static uint32_t diag_last_hb;
@@ -348,7 +349,7 @@ void diag_alarm_c(uint32_t *frame)
         return;
     diag_reported++;
 
-    /* pc_step() has not run for ~2 s, yet this IRQ still fires: core0 is
+    /* platform_poll() has not run for ~6 s, yet this IRQ still fires: core0 is
        looping in native code with interrupts on.  f[6] is inside that loop. */
     diag_dump("CORE0 STALL - native loop, IRQs alive", frame);
 }
@@ -385,13 +386,13 @@ void diag_core1_poll(void)
         return;
     next = make_timeout_time_ms(1000);
 
-    if (diag_hb != last_hb) {
+    if (diag_hb != last_hb || diag_faulted) {     /* (its report stays) */
         last_hb = diag_hb;
         said = 0;
         return;
     }
 
-    if (said++ == 3) {
+    if (said++ == 8) {
         diag_row = 0;
         diag_puts("*** CORE0 STALL seen from core1 ***");
 

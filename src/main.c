@@ -104,6 +104,9 @@ bool ega128_paging_flush(void);
 #include "diskcache.h"
 #include "disk.h"
 #include "gameport.h"
+#ifdef DIAG_ENABLED
+#include "diag.h"        /* on-device fault/hang catcher, gated by CMake */
+#endif
 
 //=============================================================================
 // Version Information
@@ -1423,6 +1426,9 @@ static void platform_poll(void *opaque) {
      * C stack indefinitely, so main()'s outer loop is not guaranteed to run
      * while an OSD warning is visible.
      */
+#ifdef DIAG_ENABLED
+    diag_heartbeat();
+#endif
     cpu_feature_warning_tick();
     video_notice_tick();
     poll_keyboard();
@@ -1870,10 +1876,6 @@ static void __no_inline_not_in_flash_func(reconfigure_clocks)(int cpu_mhz, int p
 //=============================================================================
 // Hardware Initialization
 //=============================================================================
-#ifdef DIAG_ENABLED
-#include "diag.h"        /* on-device fault/hang catcher, gated by CMake */
-#endif
-
 static void core1_entry(void);
 
 /*
