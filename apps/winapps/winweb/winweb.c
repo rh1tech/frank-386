@@ -1713,11 +1713,6 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
         last_bytes = 0;
     else if (now && !begins(here_url(), "about:"))
         last_bytes = page_bytes(now);
-    page *p = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML);
-    while (!p && make_room())
-        p = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML);
-    if (!p)
-        return false;
     editor_close(false);
     if (hover[0])
         say_hover("");
@@ -1730,12 +1725,20 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
     absent = 0;
     if (in.reload)
         forget_silent();
+    /* It goes before there is a new one: with its scripts it can have nearly all
+     * of the memory. Its pictures may go then, too. */
+    const uint32_t old = now_id;
     page_free(now);
-    now = p;
+    now = NULL;
+    now_id = 0;
+    while (!(now = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML)) && make_room()) {}
+    if (!now) {
+        InvalidateRect(hview, NULL, FALSE);
+        return false;
+    }
     in.kind = kind;
     in.charset = charset;
     in.began = true;
-    const uint32_t old = now_id;
     now_id = in.of->how >= 0 ? visits[in.of->how]->id : ++ids;
     if (in.reload)                      /* its pictures, too */
         for (picture *q = pictures; q; q = q->next)
