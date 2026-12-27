@@ -785,9 +785,7 @@ static bool picture_drop(void)          /* one that no page on display has */
         return false;
     picture *p = *oldest;
     *oldest = p->next;
-    free(p->bits);
-    free(p->url);
-    free(p);
+    picture_free(p);
     return true;
 }
 
@@ -1040,6 +1038,8 @@ static void show(void)
     HDC dc = GetDC(hview);
     page_layout(now, dc, view_w > 60 ? view_w : 60, view_h);
     ReleaseDC(hview, dc);
+    COLORREF own[16];
+    colours_own(own, page_colours(now, own, 16));       /* all of it is drawn again below */
     const int marked = mark ? page_marked(now, mark) : -1;
     if (marked >= 0)
         at_y = marked - below;
@@ -1550,7 +1550,7 @@ static int net_begin(void *context, const dos_net_answer *answer)
     if (in.to_page) {
         uint8_t kind = KIND_HTML;
         if (begins(type, "image/"))
-            kind = begins(type + 6, "svg") ? KIND_TEXT : KIND_PICTURE;
+            kind = KIND_PICTURE;
         else if (begins(type, "text/html") || begins(type, "application/xhtml") || !*type)
             kind = KIND_HTML;
         else if (begins(type, "text/") || begins(type, "application/json") ||
@@ -1826,6 +1826,14 @@ static bool step_ended(int result)
     return true;
 }
 
+/* Scripts get "load" for each, those that have come before the scripts, too */
+static void sheets_tell(void)
+{
+    bool good;
+    for (node *n; js_runs(now) && !leaves() && (n = sheet_tell(now, &good)) != NULL; )
+        js_event(now, n, good ? "load" : "error");
+}
+
 /* The next style sheet that is still missing. False: none is. */
 static bool sheet_next(void)
 {
@@ -1834,7 +1842,6 @@ static bool sheet_next(void)
     if (!s)
         return false;
     char *link = copy_text(s->url), *base = copy_text(s->of && s->of->full ? s->of->full : base_url());
-    node *const n = s->n;
     stop = false;
     work(true);
     if (link && base) {
@@ -1850,8 +1857,7 @@ static bool sheet_next(void)
             } else {
                 show_some();
             }
-            if (n && js_runs(now))
-                js_event(now, n, t ? "load" : "error");
+            sheets_tell();
         }
     }
     free(link);
@@ -1861,47 +1867,98 @@ static bool sheet_next(void)
 
 /* ----------------------------------------------------------------- pictures */
 
+static uint32_t hash_of(const char *t)
+{
+    uint32_t h = 2166136261u;
+    while (*t)
+        h = (h ^ (uint8_t)*t++) * 16777619u;
+    return h;
+}
+
+/* That of an address in the page, which can be new: then it waits, or is a
+ * drawing with its text. NULL: there is none. url: room for a whole address. */
+static picture *picture_for(const char *address, char *url, int w, int h, int fit, COLORREF under)
+{
+    const bool drawn = begins(address, "svg:");
+    picture *p, *spare = NULL;
+    if (!drawn && !begins(address, "data:")) {
+        if (!*address || !resolve(url, base_url(), address) || (begins(url, "file:") && !begins(here_url(), "file:")))
+            return NULL;
+        url[until(url, "#")] = 0;
+        address = url;
+    }
+    const uint32_t hash = hash_of(address);
+    for (p = pictures; p && !(p->url && p->hash == hash && !strcmp(p->url, address)); p = p->next)
+        spare = p->url ? spare : p;
+    if (!p) {
+        if (!pictures_on && !drawn && !begins(address, "file:"))
+            return NULL;
+        p = spare ? spare : (picture *)calloc(1, sizeof(picture));
+        if (!p)
+            return NULL;
+        p->url = copy_text(address);
+        if (!spare) {
+            p->next = pictures;
+            pictures = p;
+        }
+        p->used = now_id;               /* there may be an element with it that is not shown */
+        if (!p->url)
+            return NULL;
+        p->hash = hash;
+        p->state = PIC_WAITS;
+        p->want_w = w;
+        p->want_h = h;
+        p->fit = (uint8_t)fit;
+        p->most_w = view_w - 16;
+        p->under = under;
+        if (drawn)
+            picture_of_text(p, p->url + 4);
+    } else if (p->state == PIC_WAITS) {
+        /* For several places: the largest of them; 0 is its own size */
+        p->want_w = p->want_w && w ? (w > p->want_w ? w : p->want_w) : 0;
+        p->want_h = p->want_h && h ? (h > p->want_h ? h : p->want_h) : 0;
+        p->fit = p->fit == fit ? p->fit : FIT_COVER;
+    }
+    p->used = now_id;
+    p->wanted = true;
+    return p;
+}
+
 /* All of the page's: those that are here already are shown, the others wait */
 static void pictures_want(void)
 {
     char *url = (char *)malloc(URL_SIZE);
-    if (!url || !now)
+    int w, h, fit;
+    if (!url || !now) {
+        free(url);
         return;
-    for (node *n = NULL; (n = page_images(now, n)) != NULL; ) {
-        picture *p;
-        int w, h;
-        const char *address = image_address(n);
-        if (!begins(address, "data:")) {
-            if (!*address || !resolve(url, base_url(), address) ||
-                (begins(url, "file:") && !begins(here_url(), "file:")))
-                continue;
-            url[until(url, "#")] = 0;
-            address = url;
-        }
-        image_size(now, n, &w, &h);
-        for (p = pictures; p && strcmp(p->url, address); p = p->next) {}
-        if (!p) {
-            if (!pictures_on && !begins(address, "file:"))
-                continue;
-            p = (picture *)calloc(1, sizeof(picture));
-            if (!p || !(p->url = copy_text(address))) {
-                free(p);
-                break;
-            }
-            p->want_w = w;
-            p->want_h = h;
-            p->most_w = view_w - 16;
-            p->under = image_under(now, n);
-            p->next = pictures;
-            pictures = p;
-        } else if (p->state == PIC_WAITS) {
-            /* For several places: the largest of them; 0 is its own size */
-            p->want_w = p->want_w && w ? (w > p->want_w ? w : p->want_w) : 0;
-            p->want_h = p->want_h && h ? (h > p->want_h ? h : p->want_h) : 0;
-        }
-        p->used = now_id;
-        image_set(now, n, p);
     }
+    for (picture *p = pictures; p; p = p->next)
+        p->wanted = false;
+    for (node *n = NULL; (n = page_images(now, n)) != NULL; ) {
+        image_size(now, n, &w, &h, &fit);
+        picture *p = picture_for(image_address(n), url, w, h, fit, image_under(now, n));
+        if (p)
+            image_set(now, n, p);
+    }
+    for (int i = 0; i < page_backs(now); i++) {
+        COLORREF under;
+        const char *address = back_address(now, i, &w, &h, &fit, &under);
+        if (address)
+            back_set(now, i, picture_for(address, url, w, h, fit, under));
+    }
+    /* Drawings that the page has had: scripts can change them all the time. An
+     * element that is not shown may still point there. */
+    for (picture *p = pictures; p; p = p->next)
+        if (!p->wanted && p->used == now_id && p->url && begins(p->url, "svg:")) {
+            picture *const next = p->next;
+            picture_clear(p);
+            free(p->url);
+            memset(p, 0, sizeof(*p));
+            p->state = PIC_BAD;
+            p->used = now_id;
+            p->next = next;
+        }
     free(url);
 }
 
@@ -1918,47 +1975,85 @@ static void pictures_tell(void)
         }
 }
 
+/* It has come, or looks different now */
+static void picture_shown(const picture *p, bool new)
+{
+    RECT r;
+    int y;
+    for (node *n = NULL; (n = page_images(now, n)) != NULL; )
+        if (image_picture(n) == p) {
+            if (new)
+                image_ready(now, n);
+            if (node_place(now, n, &r))
+                redraw(&r);
+        }
+    for (int i = 0; i < page_backs(now); i++) {
+        uint32_t from = 0;
+        if (back_picture(now, i, &y) == p)
+            while (back_place(now, i, &from, &r))
+                redraw(&r);
+    }
+}
+
+/* For picture_next(): one of the page's, at y */
+typedef struct missing { picture *in_sight, *first, *unfinished; uint32_t seen, waiting; } missing;
+
+static void picture_look(missing *m, picture *q, int y)
+{
+    if (!q)
+        return;
+    m->unfinished = q->unfinished ? q : m->unfinished;
+    m->seen += q->state != PIC_GOOD || !q->text;
+    if (q->state != PIC_WAITS)
+        return;
+    m->waiting++;
+    m->first = m->first ? m->first : q;
+    if (!m->in_sight && y >= at_y - 100 && y < at_y + view_h)
+        m->in_sight = q;
+}
+
 /* One picture that is still missing, those in sight first. False: none is. */
 static bool picture_next(void)
 {
-    picture *p = NULL, *first = NULL;
-    uint32_t seen = 0, waiting = 0;
-    if (!now || rest_stopped)
+    missing m = { NULL, NULL, NULL, 0, 0 };
+    if (!now)
         return false;
     if (page_images_new(now)) {
         pictures_want();
         pictures_tell();
     }
-    for (node *n = NULL; (n = page_images(now, n)) != NULL; ) {
-        picture *q = image_picture(n);
-        if (!q)
-            continue;
-        seen++;
-        if (q->state != PIC_WAITS)
-            continue;
-        waiting++;
-        if (!first)
-            first = q;
-        if (!p && image_y(n) >= at_y - 100 && image_y(n) < at_y + view_h)
-            p = q;
+    for (node *n = NULL; (n = page_images(now, n)) != NULL; )
+        picture_look(&m, image_picture(n), image_y(n));
+    for (int i = 0; i < page_backs(now); i++) {
+        int y;
+        picture *const q = back_picture(now, i, &y);
+        picture_look(&m, q, y);
     }
-    p = p ? p : first;
-    if (!p)
+    if (m.unfinished) {                 /* a large drawing in sight */
+        stop = false;
+        work(true);
+        say("Drawing...");
+        if (picture_finish(m.unfinished) && !closing && !leaves())
+            picture_shown(m.unfinished, false);
+        return true;
+    }
+    picture *const p = m.in_sight ? m.in_sight : m.first;
+    if (!p || rest_stopped)
         return false;
     stop = false;
     work(true);
     in_clear();
     in.put = collect;
     in.limit = MAX_PICTURE;
-    line.pictures = (int)seen;
-    line.picture = (int)(seen - waiting + 1);
+    line.pictures = (int)m.seen;
+    line.picture = (int)(m.seen - m.waiting + 1);
     int result = DOS_NET_DONE;
     if (begins(p->url, "file:") || begins(p->url, "data:")) {
         if (!(p->url[0] == 'f' ? file_read(p->url) : data_read(p->url)))
             result = DOS_NET_FAILED;
     } else {
         say("Loading pictures...");
-        result = fetch(p->url, NULL, "image/png,image/jpeg,image/gif");
+        result = fetch(p->url, NULL, "image/png,image/jpeg,image/gif,image/svg+xml");
     }
     line.pictures = 0;
     if (closing || leaves())
@@ -1990,13 +2085,7 @@ static bool picture_next(void)
         for (const picture *q = pictures; q; q = q->next)
             sum += picture_bytes(q);
     }
-    for (node *n = NULL; (n = page_images(now, n)) != NULL; )
-        if (image_picture(n) == p) {
-            RECT r;
-            image_ready(now, n);
-            if (node_place(now, n, &r))
-                redraw(&r);
-        }
+    picture_shown(p, true);
     show_some();
     pictures_tell();
     return true;
@@ -2085,6 +2174,7 @@ static void page_finish(void)
         if (p && url && in.data) {
             url[until(url, "#")] = 0;
             p->url = url;
+            p->hash = hash_of(url);
             p->used = now_id;
             p->most_w = view_w - 16;
             p->under = RGB(255, 255, 255);
@@ -2308,7 +2398,7 @@ static void load(void)                  /* what is wanted */
                     dot--;
                 const uint8_t kind = begins(dot, ".htm") || begins(dot, ".xht") ? KIND_HTML :
                                      begins(dot, ".gif") || begins(dot, ".png") || begins(dot, ".jpg") ||
-                                     begins(dot, ".jpe") ? KIND_PICTURE : KIND_TEXT;
+                                     begins(dot, ".jpe") || begins(dot, ".svg") ? KIND_PICTURE : KIND_TEXT;
                 HFILE f = _lopen(path, OF_READ);
                 if (f != HFILE_ERROR)
                     _lclose(f);
@@ -3058,6 +3148,7 @@ static bool script_next(void)
     if (!script_wanted) {
         if (!js_next(now, &url))
             return false;
+        sheets_tell();
         script_wanted = url ? copy_text(url) : NULL;
         if (url && !script_wanted)
             js_loaded(now, NULL, 0, NULL);
@@ -3746,7 +3837,7 @@ static void view_paint(HWND h)
         old = SelectPalette(dc, palette, FALSE);
         RealizePalette(dc);
     }
-    SetBkColor(dc, now ? page_back(now) : RGB(255, 255, 255));
+    SetBkColor(dc, now ? colours_solid(page_back(now)) : RGB(255, 255, 255));
     ExtTextOut(dc, 0, 0, ETO_OPAQUE, &ps.rcPaint, NULL, 0, NULL);
     if (now)
         page_draw(now, dc, &ps.rcPaint, at_x, at_y);

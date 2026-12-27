@@ -27,7 +27,7 @@ GDICORE  = $(filter-out ../core/exports.c ../core/task.c ../core/file.c ../core/
 
 # the applications, built in; each WinMain gets its own name
 APPS     = demo.o progman.o pmgroup.o $(P98) pmgroup98.o notepad.o clock.o calc.o control.o winfile.o taskman.o winmine.o winhelp.o hlpfile.o \
-           winweb.o winweb-page.o winweb-style.o winweb-layout.o winweb-script.o winweb-picture.o winweb-text.o \
+           winweb.o winweb-page.o winweb-style.o winweb-layout.o winweb-script.o winweb-picture.o winweb-svg.o winweb-text.o \
            winweb-pool.o winweb-prelude.o host_net.o host_js.o net-html.o net-inflate.o \
            appinfo.o
 # the native DLLs, built in (host_dlls.c names them); each WinDllInit its own

@@ -7,6 +7,7 @@
  *   layout.c   from the tree to places on the screen; drawing, links, finding
  *   script.c   JavaScript: what a page's scripts see of it
  *   picture.c  GIF, PNG and JPEG
+ *   svg.c      drawings
  *   text.c     letters: Unicode and Windows-1251
  *   pool.c     the memory of a page
  *
@@ -31,27 +32,68 @@ extern int (*work_goes_on)(void);
 /* -------------------------------------------------------------- pictures */
 
 enum { PIC_WAITS, PIC_GOOD, PIC_BAD };
+enum { FIT_NONE, FIT_COVER, FIT_CONTAIN };
 
 typedef struct picture {
     struct picture *next;
     char *url;
-    uint8_t state;
-    int w, h;                   /* its own size, 0 not known yet */
+    uint8_t state, fit;         /* fit: want_w x want_h is to be covered by it, or to have it in it */
+    bool wanted;                /* by something that the page shows now */
+    bool unfinished;            /* a drawing: picture_finish() has something to do */
+    int w, h;                   /* its own size, 0 not known yet, or it has none */
     int want_w, want_h;         /* the page's, 0 none: larger pictures are made smaller */
     int most_w;                 /* the window has no room for more, 0 any */
     COLORREF under;             /* behind what is transparent */
     int bits_w, bits_h;
     uint8_t *bits;              /* 8 bits a pixel, from the last row to the first */
+    uint8_t *mask;              /* 1 bit: what is behind it is seen there; or NULL */
     uint32_t used;              /* when a page has last had it */
+    uint32_t hash;              /* of the url */
+    /* A drawing (SVG) */
+    const char *text;
+    char *own_text;
+    uint32_t text_len;
+    float ratio;                /* width / height, 0 any */
+    struct picture *others;     /* as it is drawn in one size, or several of it in one */
+    COLORREF colour;            /* of one of these */
 } picture;
 
 /* The colours of the display; again when it has another palette */
 void colours_make(HDC dc);
 HPALETTE colours_palette(void);         /* 0: the display has none */
+int colours_miss(COLORREF c);
+void colours_own(const COLORREF *want, int n);
+COLORREF colours_solid(COLORREF c);     /* for an area of one colour */
 /* data: the whole file. False: it is damaged, of another kind or too large. */
 bool picture_read(picture *p, const uint8_t *data, uint32_t len);
-void picture_draw(HDC dc, const picture *p, int x, int y, int w, int h);
+void picture_of_text(picture *p, const char *text);     /* a drawing that is in the page */
+/* colour: of the text around it, for drawings, or with PICTURE_TINT: of all that
+ * is in it; under: 0xTTBBGGRR: what is behind it, and how much that is seen through it */
+#define PICTURE_TINT    0x01000000u
+void picture_draw(HDC dc, picture *p, int x, int y, int w, int h, COLORREF colour, COLORREF under);
+void picture_tile(HDC dc, picture *p, const RECT *area, int x, int y, int w, int h, bool across, bool down,
+                  COLORREF colour, COLORREF under);
+/* Draws what took too long while the window was painted. False: there was nothing. */
+bool picture_finish(picture *p);
 uint32_t picture_bytes(const picture *p);
+/* Colours that go over into each other; `area` is what they fill, only what is
+ * in `clip` is drawn */
+typedef struct gradient {
+    bool radial;
+    float x, y, dx, dy;         /* how far it is at the pixel (px, py): (px - x) * dx + (py - y) * dy, */
+                                /* or, radial, the length of ((px - x) * dx, (py - y) * dy) */
+    int count;
+    struct { float at; uint32_t colour; } stop[12];     /* 0xTTBBGGRR */
+} gradient;
+void gradient_draw(HDC dc, const gradient *g, const RECT *area, const RECT *clip);
+void veil_draw(HDC dc, uint32_t colour, const RECT *area, const RECT *clip);    /* 0xTTBBGGRR: one sees through it */
+void picture_clear(picture *p);
+void picture_free(picture *p);
+
+/* A drawing: the text of an <svg> */
+bool svg_is(const uint8_t *data, uint32_t len);
+bool svg_size(const char *text, uint32_t len, int *w, int *h, float *ratio);
+bool svg_draw(const char *text, uint32_t len, int w, int h, COLORREF current, uint8_t *rgba);
 
 /* ---------------------------------------------------------------- a page */
 
@@ -103,6 +145,7 @@ typedef struct sheet {
     char *full;                 /* where it has come from */
     char *media;                /* when it counts, or NULL */
     uint8_t state;              /* SHEET_* */
+    bool told;                  /* the scripts know that it has come */
     /* style.c's */
     struct piece *memory;
     struct rule *rules, *last_rule;
@@ -169,8 +212,17 @@ node *page_images(page *p, node *after);
 bool page_images_new(page *p);          /* since it was called the last time */
 picture *image_picture(const node *image);
 void image_set(page *p, node *image, picture *pic);
-void image_size(page *p, const node *image, int *w, int *h);    /* asked for, 0 none */
+void image_size(page *p, const node *image, int *w, int *h, int *fit);    /* asked for, 0 none */
 COLORREF image_under(page *p, const node *image);
+/* Its colours that are missing most, the most important one first: how many */
+int page_colours(const page *p, COLORREF *to, int most);
+/* The pictures behind something, by their numbers; NULL: this one is not on the page now */
+int page_backs(const page *p);
+const char *back_address(const page *p, int i, int *w, int *h, int *fit, COLORREF *under);
+picture *back_picture(const page *p, int i, int *y);
+void back_set(page *p, int i, picture *pic);
+/* The next place where it is. from: 0 at first */
+bool back_place(const page *p, int i, uint32_t *from, RECT *r);
 void image_ready(page *p, const node *image);   /* its picture has come */
 int image_y(const node *image);
 bool image_tell(node *image);            /* true once: it has come, or it never will */
@@ -179,6 +231,7 @@ bool image_tell(node *image);            /* true once: it has come, or it never 
 sheet *page_sheet(page *p);
 /* text: UTF-8 or as the server says; NULL: it has not come */
 void sheet_ready(page *p, sheet *s, const char *text, uint32_t len, const char *from);
+node *sheet_tell(page *p, bool *good);  /* the next <link> whose sheet has come since, or has not; or NULL */
 
 const char *field_text(const field *f);
 const char *field_area(page *p, field *f);      /* the same, for <textarea>, too */

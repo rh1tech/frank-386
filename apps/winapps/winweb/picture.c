@@ -8,6 +8,7 @@
  *
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "winweb.h"
@@ -20,10 +21,13 @@
 
 #define CUBE        216
 #define GREYS       15          /* between those of the cube */
+#define OWN         13          /* the rest, without those that Windows has: colours of the page */
 
 static struct {
     HPALETTE palette;
     bool sixteen;
+    COLORREF own[OWN];
+    int own_count;
     uint8_t nearest[4096];      /* of the 16 colours, for 4 bits of each part */
     struct {
         BITMAPINFOHEADER head;
@@ -61,13 +65,13 @@ void colours_make(HDC dc)
     h->biPlanes = 1;
     h->biBitCount = 8;
     if (palette && !colours.palette) {
-        LOGPALETTE *lp = (LOGPALETTE *)malloc(sizeof(LOGPALETTE) + 256 * sizeof(PALETTEENTRY));
+        LOGPALETTE *lp = (LOGPALETTE *)malloc(sizeof(LOGPALETTE) + (CUBE + GREYS + OWN) * sizeof(PALETTEENTRY));
         if (lp) {
             lp->palVersion = 0x300;
-            lp->palNumEntries = CUBE + GREYS;
-            for (int i = 0; i < CUBE + GREYS; i++) {
+            lp->palNumEntries = CUBE + GREYS + OWN;
+            for (int i = 0; i < CUBE + GREYS + OWN; i++) {
                 uint8_t rgb[3];
-                colour_of(i, rgb);
+                colour_of(i < CUBE + GREYS ? i : 0, rgb);       /* black takes no place */
                 lp->palPalEntry[i].peRed = rgb[0];
                 lp->palPalEntry[i].peGreen = rgb[1];
                 lp->palPalEntry[i].peBlue = rgb[2];
@@ -109,15 +113,82 @@ void colours_make(HDC dc)
 
 HPALETTE colours_palette(void) { return colours.palette; }
 
+/* How far away the nearest colour is that is always there: 0..255 */
+int colours_miss(COLORREF c)
+{
+    const int rgb[3] = { GetRValue(c), GetGValue(c), GetBValue(c) };
+    int cube = 0, grey = 0;
+    if (!colours.palette)
+        return 0;
+    const int v = ((rgb[0] * 3 + rgb[1] * 6 + rgb[2] + 5) / 10 * 20 + 127) / 255 * 255 / 20;
+    for (int i = 0; i < 3; i++) {
+        const int d = abs(rgb[i] - (rgb[i] + 25) / 51 * 51), e = abs(rgb[i] - v);
+        cube = d > cube ? d : cube;
+        grey = e > grey ? e : grey;
+    }
+    return cube < grey ? cube : grey;
+}
+
+/* The page wants these, the most important one first. What is on the screen
+ * has to be drawn again. */
+void colours_own(const COLORREF *want, int n)
+{
+    bool keep[OWN] = { false };
+    if (!colours.palette)
+        return;
+    n = n > OWN ? OWN : n;
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < colours.own_count; k++)
+            keep[k] = keep[k] || colours.own[k] == want[i];
+    for (int i = 0; i < n; i++) {
+        int k = 0;
+        while (k < colours.own_count && colours.own[k] != want[i])
+            k++;
+        if (k < colours.own_count)
+            continue;
+        for (k = 0; k < colours.own_count && keep[k]; k++) {}
+        if (k == colours.own_count && k < OWN)
+            colours.own_count++;
+        if (k == OWN)
+            break;
+        const PALETTEENTRY e = { GetRValue(want[i]), GetGValue(want[i]), GetBValue(want[i]), 0 };
+        SetPaletteEntries(colours.palette, (UINT)(CUBE + GREYS + k), 1, &e);
+        colours.own[k] = want[i];
+        keep[k] = true;
+    }
+}
+
+/* How much is added to a pixel by where it is: 0..63 */
+static const uint8_t bayer[8][8] = {
+    { 0, 32, 8, 40, 2, 34, 10, 42 }, { 48, 16, 56, 24, 50, 18, 58, 26 },
+    { 12, 44, 4, 36, 14, 46, 6, 38 }, { 60, 28, 52, 20, 62, 30, 54, 22 },
+    { 3, 35, 11, 43, 1, 33, 9, 41 }, { 51, 19, 59, 27, 49, 17, 57, 25 },
+    { 15, 47, 7, 39, 13, 45, 5, 37 }, { 63, 31, 55, 23, 61, 29, 53, 21 }
+};
+
+/* No eye sees the colour in it, but dots of other colours would be seen */
+static bool nearly_grey(int r, int g, int b)
+{
+    return abs(r - g) <= 6 && abs(g - b) <= 6 && abs(r - b) <= 6;
+}
+
+/* What fills an area in the colour c best: of all colours, the nearest to a
+ * light grey is the cream one that Windows has. */
+COLORREF colours_solid(COLORREF c)
+{
+    const int r = GetRValue(c), g = GetGValue(c), b = GetBValue(c);
+    if (!colours.palette || (r == g && g == b) || !nearly_grey(r, g, b))
+        return c;
+    for (int i = 0; i < colours.own_count; i++)
+        if (colours.own[i] == c)
+            return c;
+    const int v = ((r * 3 + g * 6 + b + 5) / 10 * 20 + 127) / 255 * 255 / 20;
+    return RGB(v, v, v);
+}
+
 /* a row of colours, dithered */
 static void to_indices(uint8_t *to, const uint8_t *rgb, int n, int y)
 {
-    static const uint8_t bayer[8][8] = {
-        { 0, 32, 8, 40, 2, 34, 10, 42 }, { 48, 16, 56, 24, 50, 18, 58, 26 },
-        { 12, 44, 4, 36, 14, 46, 6, 38 }, { 60, 28, 52, 20, 62, 30, 54, 22 },
-        { 3, 35, 11, 43, 1, 33, 9, 41 }, { 51, 19, 59, 27, 49, 17, 57, 25 },
-        { 15, 47, 7, 39, 13, 45, 5, 37 }, { 63, 31, 55, 23, 61, 29, 53, 21 }
-    };
     const uint8_t *const level = bayer[y & 7];
     for (int x = 0; x < n; x++, rgb += 3) {
         const int d = level[x & 7];
@@ -130,8 +201,8 @@ static void to_indices(uint8_t *to, const uint8_t *rgb, int n, int y)
                 v = v << 4 | c >> 4;
             }
             to[x] = colours.nearest[v];
-        } else if (rgb[0] == rgb[1] && rgb[1] == rgb[2]) {
-            const int g = (rgb[0] * 1286 + d * 256) >> 14;     /* 0..20 */
+        } else if (nearly_grey(rgb[0], rgb[1], rgb[2])) {
+            const int g = (rgb[1] * 1286 + d * 256) >> 14;     /* 0..20 */
             to[x] = (uint8_t)(g % 4 ? CUBE + g / 4 * 3 + g % 4 - 1 : g / 4 * 43);
         } else {
             const int r = (rgb[0] * 1286 + d * 1024) >> 16, g = (rgb[1] * 1286 + d * 1024) >> 16,
@@ -147,7 +218,7 @@ typedef struct rows {
     picture *p;
     int w, h;                   /* of the rows that come */
     int y, out;
-    uint32_t *sum;              /* of the pixels that become one: red, green, blue */
+    uint32_t *sum;              /* of the pixels that become one: red, green, blue, how opaque */
     uint16_t *count;            /* how many, of a row */
     uint8_t *line;
     int rows_in_sum;
@@ -160,12 +231,18 @@ static void kept_size(const picture *p, int w, int h, int *to_w, int *to_h)
     if (x <= 0 && y <= 0) {
         x = w;
         y = h;
+    } else if (p->fit && x > 0 && y > 0) {
+        const bool wide = y * w > x * h;        /* as high as that, it is wider */
+        if (wide == (p->fit == FIT_COVER))
+            x = y * w / h;
+        else
+            y = x * h / w;
     } else if (y <= 0) {
         y = x * h / w;
     } else if (x <= 0) {
         x = y * w / h;
     }
-    if (p->most_w > 0 && x > p->most_w) {
+    if (p->most_w > 0 && x > p->most_w && !p->fit) {
         y = y * p->most_w / x;
         x = p->most_w;
     }
@@ -183,7 +260,7 @@ static bool rows_open(rows *r, picture *p, int w, int h)
     r->h = h;
     kept_size(p, w, h, &p->bits_w, &p->bits_h);
     p->bits = (uint8_t *)calloc(STRIDE(p), (uint32_t)p->bits_h);
-    r->sum = (uint32_t *)calloc((uint32_t)p->bits_w * 3, sizeof(uint32_t));
+    r->sum = (uint32_t *)calloc((uint32_t)p->bits_w * 4, sizeof(uint32_t));
     r->count = (uint16_t *)calloc((uint32_t)p->bits_w, sizeof(uint16_t));
     r->line = (uint8_t *)malloc((uint32_t)p->bits_w * 3);
     if (!p->bits || !r->sum || !r->count || !r->line)
@@ -205,39 +282,62 @@ static void rows_close(rows *r)
     free(r->line);
 }
 
-static void rows_put(rows *r, const uint8_t *rgb)
+#define MASK_STRIDE(p)  ((((uint32_t)(p)->bits_w + 31) >> 5) * 4)
+
+/* Pixels of the row y from the top that one can see through. The mask is made
+ * when there is one. */
+static void see_through(picture *p, int x, int y)
+{
+    if (!p->mask && !(p->mask = (uint8_t *)calloc(MASK_STRIDE(p), (uint32_t)p->bits_h)))
+        return;
+    p->mask[(uint32_t)(p->bits_h - 1 - y) * MASK_STRIDE(p) + (x >> 3)] |= (uint8_t)(0x80 >> (x & 7));
+    p->bits[(uint32_t)(p->bits_h - 1 - y) * STRIDE(p) + x] = 0;    /* black */
+}
+
+#define CLEAR   40              /* of 255: less than that is nothing at all */
+
+/* opaque: 0..255 for each, or NULL; the colours are mixed with what is behind */
+static void rows_put(rows *r, const uint8_t *rgb, const uint8_t *opaque)
 {
     picture *p = r->p;
     const uint8_t *from = rgb;
     if (r->y >= r->h)
         return;
     const int y = r->y++;
-    if (p->bits_w != r->w || p->bits_h != r->h) {
+    const bool same = p->bits_w == r->w && p->bits_h == r->h;
+    if (!same) {
         uint32_t *s = r->sum;
         int at = 0;
-        for (int x = 0; x < p->bits_w; x++, s += 3)
+        for (int x = 0; x < p->bits_w; x++, s += 4)
             for (int n = r->count[x]; n; n--, at++, rgb += 3) {
                 s[0] += rgb[0];
                 s[1] += rgb[1];
                 s[2] += rgb[2];
+                s[3] += opaque ? opaque[at] : 255;
             }
         r->rows_in_sum++;
         if (r->y < r->h && (int)((uint32_t)r->y * p->bits_h / r->h) == r->out)
             return;
         s = r->sum;
-        for (int x = 0; x < p->bits_w; x++, s += 3) {
+        for (int x = 0; x < p->bits_w; x++, s += 4) {
             const uint32_t n = (uint32_t)r->count[x] * r->rows_in_sum;
             for (int k = 0; k < 3; k++)
                 r->line[x * 3 + k] = (uint8_t)((s[k] + n / 2) / n);
         }
-        memset(r->sum, 0, (uint32_t)p->bits_w * 3 * sizeof(uint32_t));
-        r->rows_in_sum = 0;
         from = r->line;
     } else {
         r->out = y;
     }
-    if (r->out < p->bits_h)
+    if (r->out < p->bits_h) {
         to_indices(p->bits + (p->bits_h - 1 - r->out) * STRIDE(p), from, p->bits_w, r->out);
+        for (int x = 0; x < p->bits_w; x++)
+            if (same ? opaque && opaque[x] < CLEAR :
+                r->sum[x * 4 + 3] < (uint32_t)CLEAR * r->count[x] * r->rows_in_sum)
+                see_through(p, x, r->out);
+    }
+    if (!same)
+        memset(r->sum, 0, (uint32_t)p->bits_w * 4 * sizeof(uint32_t));
+    r->rows_in_sum = 0;
     r->out++;
 }
 
@@ -390,7 +490,7 @@ static bool gif_read(picture *p, const uint8_t *data, uint32_t len)
         return false;
     p->w = w;
     p->h = h;
-    uint8_t *pixels = (uint8_t *)malloc((uint32_t)w * h), *line = (uint8_t *)malloc((uint32_t)w * 3);
+    uint8_t *pixels = (uint8_t *)malloc((uint32_t)w * h), *line = (uint8_t *)malloc((uint32_t)w * 4);
     uint8_t rgb[256][3];
     for (int i = 0; i < 256; i++) {
         if (i < map_size)
@@ -411,9 +511,11 @@ static bool gif_read(picture *p, const uint8_t *data, uint32_t len)
     }
     for (int y = 0; good && y < h; y++) {
         const uint8_t *from = pixels + (uint32_t)y * w;
-        for (int x = 0; x < w; x++)
+        for (int x = 0; x < w; x++) {
             memcpy(line + x * 3, rgb[from[x]], 3);
-        rows_put(&r, line);
+            line[w * 3 + x] = from[x] == clear ? 0 : 255;
+        }
+        rows_put(&r, line, clear >= 0 ? line + w * 3 : NULL);
         good = !give_up(y);
     }
     rows_close(&r);
@@ -435,8 +537,8 @@ typedef struct png {
     int pass, pass_w, pass_h, y;        /* 0..6 when it is interlaced */
     uint32_t row_bytes, have;
     uint8_t *row, *above;               /* each with its filter */
-    uint8_t *line;                      /* 24 bits */
-    uint8_t *all;                       /* of an interlaced picture */
+    uint8_t *line;                      /* 24 bits a pixel; then 8 bits each: how opaque */
+    uint8_t *all;                       /* of an interlaced picture, in the same way */
 } png;
 
 static const uint8_t adam_x[7] = { 0, 4, 0, 2, 0, 1, 0 }, adam_y[7] = { 0, 0, 4, 0, 2, 0, 1 },
@@ -499,7 +601,7 @@ static int png_sample(const png *g, int i)
     return c[i * g->depth / 8] >> (8 - g->depth - i * g->depth % 8) & ((1 << g->depth) - 1);
 }
 
-static void png_pixel(const png *g, int x, uint8_t *to)
+static void png_pixel(const png *g, int x, uint8_t *to, uint8_t *how)
 {
     const int i = x * g->channels, v = png_sample(g, i);
     uint8_t c[3];
@@ -524,6 +626,7 @@ static void png_pixel(const png *g, int x, uint8_t *to)
         if (g->depth == 16)
             opaque >>= 8;
     }
+    *how = (uint8_t)opaque;
     for (int k = 0; k < 3; k++)
         to[k] = opaque == 255 ? c[k] :
                 (uint8_t)((c[k] * opaque + g->under[k] * (255 - opaque) + 127) / 255);
@@ -546,13 +649,14 @@ static int png_data(void *context, const uint8_t *data, uint32_t len)
         g->have = 0;
         if (g->interlaced) {
             const int i = g->pass;
-            uint8_t *to = g->all + ((uint32_t)(adam_y[i] + g->y * adam_dy[i]) * g->w + adam_x[i]) * 3;
+            const uint32_t at = (uint32_t)(adam_y[i] + g->y * adam_dy[i]) * g->w + adam_x[i];
+            uint8_t *to = g->all + at * 3, *how = g->all + (uint32_t)g->w * g->h * 3 + at;
             for (int x = 0; x < g->pass_w; x++)
-                png_pixel(g, x, to + x * adam_dx[i] * 3);
+                png_pixel(g, x, to + x * adam_dx[i] * 3, how + x * adam_dx[i]);
         } else {
             for (int x = 0; x < g->pass_w; x++)
-                png_pixel(g, x, g->line + x * 3);
-            rows_put(&g->r, g->line);
+                png_pixel(g, x, g->line + x * 3, g->line + g->w * 3 + x);
+            rows_put(&g->r, g->line, g->line + g->w * 3);
         }
         uint8_t *swap = g->above;
         g->above = g->row;
@@ -604,9 +708,9 @@ static bool png_read(picture *p, const uint8_t *data, uint32_t len)
     const uint32_t row = ((uint32_t)g->w * g->channels * g->depth + 7) / 8 + 1;
     g->row = sane ? (uint8_t *)malloc(row) : NULL;
     g->above = sane ? (uint8_t *)calloc(1, row) : NULL;
-    g->line = (uint8_t *)malloc((uint32_t)g->w * 3);
+    g->line = (uint8_t *)malloc((uint32_t)g->w * 4);
     if (g->interlaced && sane)
-        g->all = (uint8_t *)calloc((uint32_t)g->w * g->h, 3);
+        g->all = (uint8_t *)calloc((uint32_t)g->w * g->h, 4);
     bool good = z && g->row && g->above && g->line && (!g->interlaced || g->all);
     if (good) {
         p->w = g->w;
@@ -650,7 +754,7 @@ static bool png_read(picture *p, const uint8_t *data, uint32_t len)
         good = !g->failed && (g->y || g->pass || g->done);
         if (g->interlaced)
             for (int y = 0; good && y < g->h; y++)
-                rows_put(&g->r, g->all + (uint32_t)y * g->w * 3);
+                rows_put(&g->r, g->all + (uint32_t)y * g->w * 3, g->all + (uint32_t)(3 * g->h + y) * g->w);
     }
     rows_close(&g->r);
     free(z);
@@ -994,7 +1098,7 @@ static void jpeg_rows(jpeg *j, int mcu_y)
             to[1] = (uint8_t)g;
             to[2] = (uint8_t)b;
         }
-        rows_put(&j->r, j->line);
+        rows_put(&j->r, j->line, NULL);
     }
 }
 
@@ -1293,42 +1397,418 @@ static bool jpeg_read(picture *p, const uint8_t *data, uint32_t len)
     return good;
 }
 
+/* --------------------------------------------------------------- drawings */
+
+/* A drawing (svg.c) is kept as its text. What is on the screen is made for
+ * the size, the colour of the text and what is behind it, when they are known;
+ * the last few of them are kept, as pictures that belong to it. A small
+ * picture that is repeated all over the page gets a larger one in the same way. */
+
+#define MOST_OTHERS 6
+#define MOST_DRAWN  600000      /* pixels; what is larger is drawn smaller */
+
+static picture *other_find(picture *p, int w, int h, COLORREF colour, COLORREF under)
+{
+    static uint32_t clock;
+    for (picture *o = p->others; o; o = o->next)
+        if (o->w == w && o->h == h && o->colour == colour && o->under == under) {
+            o->used = ++clock;
+            return o;
+        }
+    int count = 0;
+    picture **oldest = &p->others;
+    for (picture **o = &p->others; *o; o = &(*o)->next, count++)
+        if ((*o)->used < (*oldest)->used)
+            oldest = o;
+    if (count >= MOST_OTHERS) {
+        picture *gone = *oldest;
+        *oldest = gone->next;
+        picture_free(gone);
+    }
+    picture *o = (picture *)calloc(1, sizeof(picture));
+    if (!o)
+        return NULL;
+    o->w = w;
+    o->h = h;
+    o->colour = colour;
+    o->under = under;
+    o->used = ++clock;
+    o->next = p->others;
+    p->others = o;
+    return o;
+}
+
+/* o->w x o->h of the drawing p. It is PIC_BAD without memory, or if the user has stopped it. */
+static void drawing_make(const picture *p, picture *o)
+{
+    int w = o->w, h = o->h;
+    while ((int64_t)w * h > MOST_DRAWN) {
+        w = (w + 1) / 2;
+        h = (h + 1) / 2;
+    }
+    o->bits_w = w;
+    o->bits_h = h;
+    uint8_t *rgba = (uint8_t *)calloc((uint32_t)w * h, 4), *line = (uint8_t *)malloc((uint32_t)w * 3);
+    o->bits = (uint8_t *)calloc(STRIDE(o), (uint32_t)h);
+    bool good = rgba && line && o->bits && svg_draw(p->text, p->text_len, w, h, o->colour, rgba);
+    const uint8_t under[3] = { GetRValue(o->under), GetGValue(o->under), GetBValue(o->under) };
+    const int seen = 255 - (int)(o->under >> 24);
+    for (int y = 0; good && y < h; y++) {
+        const uint8_t *from = rgba + (uint32_t)y * w * 4;
+        for (int x = 0; x < w; x++) {
+            const int alpha = from[x * 4 + 3] * seen / 255;
+            for (int k = 0; k < 3; k++) {
+                const int c = o->colour & PICTURE_TINT ? (int)(o->colour >> (8 * k) & 255) : from[x * 4 + k];
+                line[x * 3 + k] = (uint8_t)((c * alpha + under[k] * (255 - alpha) + 127) / 255);
+            }
+        }
+        to_indices(o->bits + (uint32_t)(h - 1 - y) * STRIDE(o), line, w, y);
+        for (int x = 0; x < w; x++)
+            if (from[x * 4 + 3] < CLEAR)
+                see_through(o, x, y);
+    }
+    free(rgba);
+    free(line);
+    if (!good) {
+        free(o->bits);
+        o->bits = NULL;
+    }
+    o->state = good ? PIC_GOOD : PIC_BAD;
+}
+
+static bool drawing_read(picture *p, const uint8_t *data, uint32_t len)
+{
+    char *text = (char *)malloc(len + 1);
+    if (!text)
+        return false;
+    memcpy(text, data, len);
+    text[len] = 0;
+    free(p->own_text);
+    p->text = p->own_text = text;
+    p->text_len = len;
+    return svg_size(text, len, &p->w, &p->h, &p->ratio);
+}
+
+/* text stays where it is as long as the picture */
+void picture_of_text(picture *p, const char *text)
+{
+    p->text = text;
+    p->text_len = (uint32_t)strlen(text);
+    p->state = svg_size(text, p->text_len, &p->w, &p->h, &p->ratio) ? PIC_GOOD : PIC_BAD;
+}
+
+/* Now, or later, by picture_finish(), if it takes long */
+static picture *drawing_of(picture *p, int w, int h, COLORREF colour, COLORREF under)
+{
+    picture *o = other_find(p, w, h, colour, under);
+    if (!o || o->state != PIC_WAITS)
+        return o;
+    if (p->text_len > 30000 || (int64_t)w * h > 200000) {
+        p->unfinished = true;
+        return NULL;
+    }
+    int (*const was)(void) = work_goes_on;
+    work_goes_on = NULL;                /* not while the window is painted */
+    drawing_make(p, o);
+    work_goes_on = was;
+    return o;
+}
+
+bool picture_finish(picture *p)
+{
+    bool any = false;
+    p->unfinished = false;
+    for (picture *o = p->others; o; o = o->next)
+        if (o->state == PIC_WAITS) {
+            /* The window may be painted meanwhile, and the list change */
+            picture own = *o;
+            drawing_make(p, &own);
+            picture *there = p->others;
+            while (there && !(there->w == own.w && there->h == own.h && there->colour == own.colour &&
+                              there->under == own.under))
+                there = there->next;
+            if (there && there->state == PIC_WAITS) {
+                there->bits = own.bits;
+                there->mask = own.mask;
+                there->bits_w = own.bits_w;
+                there->bits_h = own.bits_h;
+                there->state = own.state;
+            } else {
+                free(own.bits);
+                free(own.mask);
+            }
+            any = true;
+            break;
+        }
+    for (const picture *o = p->others; o; o = o->next)
+        p->unfinished = p->unfinished || o->state == PIC_WAITS;
+    return any;
+}
+
 /* ------------------------------------------------------------- all of them */
+
+void picture_clear(picture *p)
+{
+    while (p->others) {
+        picture *o = p->others;
+        p->others = o->next;
+        picture_free(o);
+    }
+    free(p->bits);
+    free(p->mask);
+    free(p->own_text);
+    p->bits = p->mask = NULL;
+    p->text = p->own_text = NULL;
+    p->text_len = 0;
+}
+
+void picture_free(picture *p)
+{
+    if (!p)
+        return;
+    picture_clear(p);
+    free(p->url);
+    free(p);
+}
 
 bool picture_read(picture *p, const uint8_t *data, uint32_t len)
 {
     bool good = false;
-    free(p->bits);
-    p->bits = NULL;
+    picture_clear(p);
     if (len > 14 && !memcmp(data, "GIF8", 4))
         good = gif_read(p, data, len);
     else if (len > 45 && !memcmp(data, "\x89PNG\r\n\x1A\n", 8))
         good = png_read(p, data, len);
     else if (len > 4 && data[0] == 0xFF && data[1] == 0xD8)
         good = jpeg_read(p, data, len);
-    if (!good) {
-        free(p->bits);
-        p->bits = NULL;
-    }
+    else if (len > 10 && svg_is(data, len))
+        good = drawing_read(p, data, len);
+    if (!good)
+        picture_clear(p);
     p->state = good ? PIC_GOOD : PIC_BAD;
     return good;
 }
 
 uint32_t picture_bytes(const picture *p)
 {
-    return p->bits ? STRIDE(p) * p->bits_h : 0;
+    uint32_t n = p->text_len;
+    for (const picture *o = p->others; o; o = o->next)
+        n += picture_bytes(o);
+    return n + (p->bits ? STRIDE(p) * p->bits_h : 0) + (p->mask ? MASK_STRIDE(p) * p->bits_h : 0);
 }
 
-void picture_draw(HDC dc, const picture *p, int x, int y, int w, int h)
+static void bits_draw(HDC dc, const picture *p, int x, int y, int w, int h)
 {
     BITMAPINFO *info = (BITMAPINFO *)&colours.info;
     const UINT use = colours.palette ? DIB_PAL_COLORS : DIB_RGB_COLORS;
     if (!p->bits)
         return;
+    if (p->mask) {                      /* black where the picture comes, the rest stays */
+        struct { BITMAPINFOHEADER head; RGBQUAD rgb[2]; } two = { .rgb = { { 0, 0, 0, 0 }, { 255, 255, 255, 0 } } };
+        two.head = colours.info.head;
+        two.head.biWidth = p->bits_w;
+        two.head.biHeight = p->bits_h;
+        two.head.biBitCount = 1;
+        StretchDIBits(dc, x, y, w, h, 0, 0, p->bits_w, p->bits_h, p->mask, (BITMAPINFO *)&two, DIB_RGB_COLORS,
+                      SRCAND);
+    }
     info->bmiHeader.biWidth = p->bits_w;
     info->bmiHeader.biHeight = p->bits_h;
-    if (w == p->bits_w && h == p->bits_h)
+    if (w == p->bits_w && h == p->bits_h && !p->mask)
         SetDIBitsToDevice(dc, x, y, w, h, 0, 0, 0, (UINT)h, p->bits, info, use);
     else
-        StretchDIBits(dc, x, y, w, h, 0, 0, p->bits_w, p->bits_h, p->bits, info, use, SRCCOPY);
+        StretchDIBits(dc, x, y, w, h, 0, 0, p->bits_w, p->bits_h, p->bits, info, use, p->mask ? SRCPAINT : SRCCOPY);
+}
+
+void picture_draw(HDC dc, picture *p, int x, int y, int w, int h, COLORREF colour, COLORREF under)
+{
+    if (w <= 0 || h <= 0 || w > 16000 || h > 16000)
+        return;
+    const picture *o = p->text ? drawing_of(p, w, h, colour, under) : p;
+    if (o)
+        bits_draw(dc, o, x, y, w, h);
+    if (o && !p->text && under >> 24) {
+        const RECT r = { x, y, x + w, y + h };
+        RECT seen;
+        if (GetClipBox(dc, &seen) != NULLREGION && IntersectRect(&seen, &seen, &r))
+            veil_draw(dc, (255 - (under >> 24)) << 24 | (under & 0xFFFFFFu), &r, &seen);
+    }
+}
+
+/* a x b of them in one */
+static const picture *tiles_of(picture *p, int a, int b)
+{
+    picture *o = other_find(p, p->bits_w * a, p->bits_h * b, 0, 0);
+    if (!o || o->state != PIC_WAITS)
+        return o;
+    o->bits_w = o->w;
+    o->bits_h = o->h;
+    o->state = PIC_BAD;
+    o->bits = (uint8_t *)malloc(STRIDE(o) * (uint32_t)o->h);
+    o->mask = p->mask ? (uint8_t *)calloc(MASK_STRIDE(o), (uint32_t)o->h) : NULL;
+    if (!o->bits || (p->mask && !o->mask)) {
+        free(o->bits);
+        free(o->mask);
+        o->bits = o->mask = NULL;
+        return o;
+    }
+    for (int y = 0; y < o->h; y++) {
+        const uint32_t from = (uint32_t)(y % p->bits_h);
+        for (int i = 0; i < a; i++)
+            memcpy(o->bits + (uint32_t)y * STRIDE(o) + i * p->bits_w, p->bits + from * STRIDE(p), (uint32_t)p->bits_w);
+        for (int x = 0; o->mask && x < o->w; x++) {
+            const int k = x % p->bits_w;
+            if (p->mask[from * MASK_STRIDE(p) + (k >> 3)] & 0x80 >> (k & 7))
+                o->mask[(uint32_t)y * MASK_STRIDE(o) + (x >> 3)] |= (uint8_t)(0x80 >> (x & 7));
+        }
+    }
+    o->state = PIC_GOOD;
+    return o;
+}
+
+/* Again and again over `area`; one of them is at x, y */
+void picture_tile(HDC dc, picture *p, const RECT *area, int x, int y, int w, int h, bool across, bool down,
+                  COLORREF colour, COLORREF under)
+{
+    if (w <= 0 || h <= 0 || w > 16000 || h > 16000)
+        return;
+    const picture *o = p->text ? drawing_of(p, w, h, colour, under) : p;
+    if (!o || !o->bits)
+        return;
+    if (across && x > area->left)
+        x -= (x - area->left + w - 1) / w * w;
+    if (across && x + w <= area->left)
+        x += (area->left - x) / w * w;
+    if (down && y > area->top)
+        y -= (y - area->top + h - 1) / h * h;
+    if (down && y + h <= area->top)
+        y += (area->top - y) / h * h;
+    if (w == o->bits_w && h == o->bits_h && !p->text && w * h < 64 * 64) {
+        const int a = across && w < 96 ? (127 + w) / w : 1, b = down && h < 96 ? (127 + h) / h : 1;
+        const picture *more = a * b > 1 ? tiles_of(p, a, b) : NULL;
+        if (more && more->bits) {
+            o = more;
+            w *= a;
+            h *= b;
+        }
+    }
+    for (int ty = y; ty < area->bottom; ty += h) {
+        for (int tx = x; tx < area->right; tx += w) {
+            bits_draw(dc, o, tx, ty, w, h);
+            if (!across)
+                break;
+        }
+        if (!down)
+            break;
+    }
+}
+
+/* --------------------------------------------------- gradients and veils */
+
+#define SHADES  256             /* from one end to the other */
+#define STRIP   16              /* rows at a time */
+
+void gradient_draw(HDC dc, const gradient *g, const RECT *area, const RECT *clip)
+{
+    /* Where the dots are does not depend on what is drawn */
+    const int left = area->left + ((clip->left - area->left) & ~7), top = area->top + ((clip->top - area->top) & ~7),
+              w = clip->right - left, h = clip->bottom - top;
+    if (w <= 0 || h <= 0 || w > MAX_SIDE)
+        return;
+    uint8_t (*shade)[4] = (uint8_t (*)[4])malloc(SHADES * 4);
+    uint8_t *line = (uint8_t *)malloc((uint32_t)w * 3), *opaque = (uint8_t *)malloc((uint32_t)w);
+    picture strip;
+    memset(&strip, 0, sizeof(strip));
+    strip.bits_w = w;
+    strip.bits_h = STRIP;
+    strip.bits = (uint8_t *)malloc(STRIDE(&strip) * STRIP);
+    if (shade && line && opaque && strip.bits) {
+        bool clear = false;
+        int k = 0;
+        for (int i = 0; i < SHADES; i++) {
+            const float t = (float)i / (SHADES - 1);
+            while (k + 1 < g->count && g->stop[k + 1].at <= t)
+                k++;
+            const uint32_t a = g->stop[k].colour, b = g->stop[k + 1 < g->count && t > g->stop[k].at ? k + 1 : k].colour;
+            const float far_off = k + 1 < g->count ? g->stop[k + 1].at - g->stop[k].at : 0;
+            const float part = far_off > 0 && t > g->stop[k].at ? (t - g->stop[k].at) / far_off : 0;
+            for (int j = 0; j < 4; j++) {
+                const float from = (float)(a >> (8 * j) & 255), to = (float)(b >> (8 * j) & 255);
+                shade[i][j] = (uint8_t)(from + (to - from) * part + 0.5f);
+            }
+            clear = clear || shade[i][3] > 3;
+        }
+        if (clear)
+            strip.mask = (uint8_t *)malloc(MASK_STRIDE(&strip) * STRIP);
+        for (int y = 0; y < h; y += STRIP) {
+            if (strip.mask)
+                memset(strip.mask, 0, MASK_STRIDE(&strip) * STRIP);
+            for (int row = 0; row < STRIP; row++) {
+                const float py = (float)(top - area->top + y + row) + 0.5f - g->y,
+                            px = (float)(left - area->left) + 0.5f - g->x;
+                /* 16 bits after the point: they only add from here on */
+                float u = px * g->dx + (g->radial ? 0 : py * g->dy);
+                const float v = g->radial ? py * g->dy : 0;
+                if (g->radial) {
+                    for (int x = 0; x < w; x++, u += g->dx) {
+                        const float d = u * u + v * v;
+                        const int i = d >= 1 ? SHADES - 1 : (int)((float)sqrt((double)d) * (SHADES - 1) + 0.5f);
+                        memcpy(line + x * 3, shade[i], 3);
+                        opaque[x] = (uint8_t)(255 - shade[i][3]);
+                    }
+                } else {
+                    const float most = 16000;
+                    int32_t at = (int32_t)((u < -most ? -most : u > most ? most : u) * 65536);
+                    const int32_t step = (int32_t)(g->dx * 65536);
+                    for (int x = 0; x < w; x++, at += step) {
+                        const int i = at <= 0 ? 0 : at >= 65536 ? SHADES - 1 : at * (SHADES - 1) >> 16;
+                        memcpy(line + x * 3, shade[i], 3);
+                        opaque[x] = (uint8_t)(255 - shade[i][3]);
+                    }
+                }
+                to_indices(strip.bits + (uint32_t)(STRIP - 1 - row) * STRIDE(&strip), line, w, y + row);
+                for (int x = 0; clear && strip.mask && x < w; x++)
+                    if (opaque[x] < 252 && bayer[row & 7][(x + 3) & 7] * 4 >= opaque[x])
+                        see_through(&strip, x, row);
+            }
+            bits_draw(dc, &strip, left, top + y, w, STRIP);
+        }
+    }
+    free(strip.bits);
+    free(strip.mask);
+    free(shade);
+    free(line);
+    free(opaque);
+}
+
+/* Dots of the colour, so many as it is opaque: colours do not mix here */
+void veil_draw(HDC dc, uint32_t colour, const RECT *area, const RECT *clip)
+{
+    enum { SIDE = 64 };
+    const COLORREF c = colours_solid(colour & 0xFFFFFFu);
+    const uint8_t two[6] = { GetRValue(c), GetGValue(c), GetBValue(c), GetRValue(c), GetGValue(c), GetBValue(c) };
+    const int opaque = 255 - (int)(colour >> 24);
+    uint8_t index[2];
+    picture tile;
+    memset(&tile, 0, sizeof(tile));
+    tile.bits_w = tile.bits_h = SIDE;
+    tile.bits = (uint8_t *)malloc(SIDE * SIDE);
+    if (!tile.bits)
+        return;
+    to_indices(index, two, 2, 0);       /* the second has the middle of the pattern: the nearest colour */
+    memset(tile.bits, index[1], SIDE * SIDE);
+    for (int y = 0; y < SIDE; y++)
+        for (int x = 0; x < SIDE; x++)
+            if (bayer[y & 7][x & 7] * 4 >= opaque)
+                see_through(&tile, x, y);
+    const int left = area->left + (clip->left - area->left) / SIDE * SIDE,
+              top = area->top + (clip->top - area->top) / SIDE * SIDE;
+    const int saved = SaveDC(dc);
+    IntersectClipRect(dc, clip->left, clip->top, clip->right, clip->bottom);
+    for (int y = top; y < clip->bottom; y += SIDE)
+        for (int x = left; x < clip->right; x += SIDE)
+            bits_draw(dc, &tile, x, y, SIDE, SIDE);
+    RestoreDC(dc, saved);
+    free(tile.bits);
+    free(tile.mask);
 }

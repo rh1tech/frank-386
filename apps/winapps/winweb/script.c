@@ -1712,21 +1712,18 @@ typedef struct looks { JSValue of; node *n; bool computed; } looks;
 
 /* Properties that are not shown here, but a script may ask whether there are such */
 static const char others[] =
-    " align-content all animation animation-delay animation-direction animation-duration animation-fill-mode "
-    "animation-iteration-count animation-name animation-timing-function appearance aspect-ratio backdrop-filter "
-    "backface-visibility background-attachment background-position background-position-x background-position-y "
-    "background-repeat background-size border-bottom-left-radius border-bottom-right-radius border-image "
-    "border-radius border-top-left-radius border-top-right-radius box-shadow break-inside caption-side "
-    "caret-color column-count column-width columns contain direction empty-cells fill filter font-feature-settings "
-    "font-variant grid-auto-columns grid-auto-rows grid-column-end grid-row-end grid-template-rows hyphens "
-    "image-rendering isolation justify-items justify-self letter-spacing list-style-image list-style-position "
-    "mask mask-image mix-blend-mode object-fit object-position opacity outline outline-color outline-offset "
-    "outline-style outline-width overflow-anchor overflow-wrap perspective pointer-events resize "
-    "scroll-behavior scroll-margin-top scroll-snap-type stroke stroke-dasharray stroke-dashoffset stroke-width "
-    "tab-size table-layout text-align-last text-overflow text-rendering text-shadow touch-action transform-origin "
-    "transform-style transition transition-delay transition-duration transition-property "
-    "transition-timing-function unicode-bidi user-select will-change word-break word-spacing word-wrap "
-    "writing-mode zoom ";
+    " align-content all animation-delay animation-direction animation-duration animation-fill-mode "
+    "animation-iteration-count animation-timing-function appearance backdrop-filter backface-visibility "
+    "background-attachment border-image box-shadow break-inside caption-side caret-color column-count "
+    "column-width columns contain direction empty-cells filter font-feature-settings font-variant "
+    "grid-auto-columns grid-auto-rows grid-column-end grid-row-end grid-template-rows hyphens "
+    "image-rendering isolation list-style-image "
+    "list-style-position mix-blend-mode outline outline-color outline-offset outline-style "
+    "outline-width overflow-anchor overflow-wrap perspective resize scroll-behavior scroll-margin-top "
+    "scroll-snap-type stroke-dasharray stroke-dashoffset tab-size table-layout text-align-last "
+    "text-rendering text-shadow touch-action transform-origin transform-style transition transition-delay "
+    "transition-duration transition-property transition-timing-function unicode-bidi user-select will-change "
+    "word-break word-spacing word-wrap writing-mode zoom ";
 
 static bool css_known(const char *t)
 {
@@ -1816,10 +1813,10 @@ static JSValue style_read(JSContext *ctx, const looks *l, const char *what, bool
     page *p = scripts_of(ctx)->p;
     if (l->computed) {
         static const char *const fixed[][2] = {
-            { "opacity", "1" }, { "transform", "none" }, { "transition-duration", "0s" }, { "transition-delay", "0s" },
-            { "animation-duration", "0s" }, { "animation-delay", "0s" }, { "animation-name", "none" },
+            { "transform", "none" }, { "transition-duration", "0s" }, { "transition-delay", "0s" },
+            { "animation-duration", "0s" }, { "animation-delay", "0s" },
             { "transition-property", "all" }, { "box-shadow", "none" }, { "filter", "none" }, { "zoom", "1" },
-            { "pointer-events", "auto" }, { "direction", "ltr" }, { "background-image", "none" }
+            { "direction", "ltr" }
         };
         char t[200];
         if (l->n->flags & F_IN && l->n->type == ELEMENT) {

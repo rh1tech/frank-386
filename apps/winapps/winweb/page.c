@@ -178,7 +178,7 @@ node *node_new(page *p, uint8_t type, name name)
         field_update(p, n);
         break;
     }
-    case N_img: {
+    case N_img: case N_svg: {
         extra *x = extra_of(p, n);
         if (x)
             x->img = (image *)pool_clear(p->mem, sizeof(image));
@@ -257,6 +257,8 @@ static void node_free(page *p, node *n)
         pool_put(p->mem, n->attributes);
         pool_put(p->mem, n->names);
         if (n->x) {
+            if (n->x->img && n->name == N_svg)
+                pool_put(p->mem, (char *)n->x->img->src);
             pool_put(p->mem, n->x->img);
             if (n->x->f)
                 field_clear(p, n->x->f);
@@ -343,7 +345,7 @@ static void arrive(page *p, node *top, bool in)
             p->edited = NULL;
         if (n->name == N_style || n->name == N_link)
             element_sheets(p, n);
-        else if (n->name == N_img && in)
+        else if ((n->name == N_img || n->name == N_svg) && in)
             p->pictures_new = true;
         else if (n->name == N_base && in && !p->base && attribute_get(n, N_href))
             p->base = keep(p, attribute_get(n, N_href), (uint32_t)strlen(attribute_get(n, N_href)));
@@ -389,6 +391,8 @@ void node_insert(page *p, node *parent, node *n, node *before)
         n->flags |= F_RESTYLE;
     }
     touch(p, parent);
+    if (p->drawings)
+        drawing_stale(p, parent);
     if (p->js) {
         js_children(p, parent, n, NULL, before);
         if (parent->flags & F_IN)
@@ -418,6 +422,8 @@ void node_remove(page *p, node *n)
         restyle_around(p, parent->first ? parent->first : parent);
     }
     touch(p, parent);
+    if (p->drawings)
+        drawing_stale(p, parent);
     if (p->js) {
         js_children(p, parent, NULL, n, next);
         js_unlink(p, n);
@@ -558,6 +564,8 @@ static void attribute_changed(page *p, node *n, name what)
         n->x->img->pic = NULL;
         p->pictures_new = true;
     }
+    if (p->drawings)
+        drawing_stale(p, n);
     if (n->flags & F_IN) {
         if (n->name == N_link)
             element_sheets(p, n);
@@ -792,18 +800,6 @@ static void attributes_take(parser *r, node *n, bool only_new)
     }
 }
 
-/* An outline is long, and nothing draws it: scripts only want to find the element */
-static void outline_drop(page *p, node *n)
-{
-    static const char *const names[] = { "d", "points" };
-    for (int i = 0; i < 2; i++) {
-        const name what = name_find(p, names[i], (uint32_t)strlen(names[i]));
-        const char *t = what ? attribute_get(n, what) : NULL;
-        if (t && strlen(t) > 40)
-            attribute_set(p, n, what, "");
-    }
-}
-
 static bool in_drawing(const parser *r)
 {
     if (r->drawing)
@@ -875,8 +871,6 @@ static void start_tag(parser *r, name tag)
         const bool closed = net->html_attribute(r->html, "/") != NULL;
         end_text(r);
         node *n = enter(r, tag, true);
-        if (n)
-            outline_drop(p, n);
         if (n && closed && r->now == n)
             close_to(r, around(n));
         r->raw = n && !closed && (tag == N_style || tag == N_script);
@@ -1024,17 +1018,13 @@ static void start_tag(parser *r, name tag)
         break;
     }
     case N_svg:
-        if (p->scripts_on) {
-            p->drawings = true;
-            if (net->html_attribute(r->html, "/"))
-                close_to(r, around(n));
-            break;
-        }
-        /* fall through */
+        p->drawings = true;
+        if (net->html_attribute(r->html, "/"))
+            close_to(r, around(n));
+        break;
     case N_iframe: case N_object: case N_audio: case N_video: case N_applet:
     case N_noembed: case N_noframes:
-        /* What is in them is for those who can do nothing with them, or a
-         * drawing: it is not shown here */
+        /* What is in them is for those who can do nothing with them */
         net->html_skip(r->html);
         r->now = around(n);
         r->depth--;
@@ -1587,6 +1577,190 @@ const char *image_address(const node *n) { return n->x->img->src ? n->x->img->sr
 picture *image_picture(const node *n) { return n->x->img->pic; }
 field *node_field(node *n) { return n->x ? n->x->f : NULL; }
 
+/* ---- drawings in the page: <svg> ---- */
+
+void drawing_stale(page *p, node *n)
+{
+    node *top = NULL;
+    for (; n; n = n->parent)
+        if (is(n, N_svg))
+            top = n;
+    if (!top || !top->x || !top->x->img || !top->x->img->src)
+        return;
+    pool_put(p->mem, (char *)top->x->img->src);
+    top->x->img->src = NULL;
+    p->pictures_new = true;
+}
+
+typedef struct drawing {
+    writer w;
+    const node *top;
+    node *more[24];             /* what it uses from elsewhere in the page */
+    int count;
+    bool open, styled;
+} drawing;
+
+/* "#id": is it somewhere else in the page? */
+static void drawing_uses(drawing *d, const char *id)
+{
+    page *p = d->w.p;
+    const uint32_t len = until(id, "\"')& ");
+    const name what = name_find(p, id, len);
+    node *n = what ? node_by_id(p, what) : NULL;
+    if (!len)
+        return;
+    d->open = d->open || !n;
+    for (const node *m = n; m; m = m->parent)
+        if (m == d->top)
+            return;
+    for (int i = 0; i < d->count; i++)
+        if (d->more[i] == n)
+            return;
+    if (n && d->count < (int)(sizeof(d->more) / sizeof(d->more[0])))
+        d->more[d->count++] = n;
+}
+
+static void drawing_paint(writer *w, const char *what, COLORREF c)
+{
+    static const char digits[] = "0123456789abcdef";
+    write_text(w, what, (uint32_t)strlen(what));
+    if (c == PAINT_NOTHING) {
+        write_text(w, ":none;", 6);
+    } else if (c == PAINT_TEXT) {
+        write_text(w, ":currentColor;", 14);
+    } else {
+        char t[11] = ":#";
+        const uint32_t v = (uint32_t)GetRValue(c) << 24 | GetGValue(c) << 16 | GetBValue(c) << 8 | (255 - (c >> 24));
+        for (int i = 0; i < 8; i++)
+            t[2 + i] = digits[v >> (28 - 4 * i) & 15];
+        t[10] = ';';
+        write_text(w, t, 11);
+    }
+}
+
+/* What the styles of the page say about something in it; of n itself: also
+ * what comes from around the drawing */
+static void drawing_style(drawing *d, node *n)
+{
+    page *p = d->w.p;
+    const char *own = attribute_get(n, N_style);
+    if (style_fills(p) || (own && find_text(own, "var("))) {
+        d->styled = true;
+        style_force(p, n);
+        const box *b = box_of(p, n);
+        const trim *t = trim_of(p, b);
+        COLORREF fill = t->fill, stroke = t->stroke;
+        int width = t->stroke_width;
+        for (const node *m = n->parent; n == d->top && m; m = m->parent) {
+            const trim *up = m->type == ELEMENT ? trim_of(p, box_of(p, m)) : t;
+            fill = fill == PAINT_UNSET ? up->fill : fill;
+            stroke = stroke == PAINT_UNSET ? up->stroke : stroke;
+            width = width < 0 ? up->stroke_width : width;
+        }
+        write_text(&d->w, " style=\"", 8);
+        if (own)
+            write_escaped(&d->w, own, (uint32_t)strlen(own), true);
+        write_text(&d->w, ";", 1);
+        if (fill != PAINT_UNSET)
+            drawing_paint(&d->w, "fill", fill);
+        if (stroke != PAINT_UNSET)
+            drawing_paint(&d->w, "stroke", stroke);
+        if (width >= 0) {
+            char number[40];
+            wsprintf(number, "stroke-width:%d.%02d;", width / 100, width % 100);
+            write_text(&d->w, number, (uint32_t)strlen(number));
+        }
+        if (b->display == D_NONE && n != d->top)
+            write_text(&d->w, "display:none;", 13);
+        if (n != d->top && n->parent && style_of(p, n)->colour != style_of(p, n->parent)->colour)
+            drawing_paint(&d->w, "color", style_of(p, n)->colour);
+        write_text(&d->w, "\"", 1);
+    } else if (own) {
+        write_text(&d->w, " style=\"", 8);
+        write_escaped(&d->w, own, (uint32_t)strlen(own), true);
+        write_text(&d->w, "\"", 1);
+    }
+}
+
+static void drawing_write(drawing *d, node *n, int depth)
+{
+    static const char *const silent[] = { "title", "desc", "metadata", "script", "style", "text", "foreignobject" };
+    static const char *const needless[] = { "class", "style", "role", "focusable", "tabindex", "version", "title",
+                                            "xmlns", "enable-background" };
+    page *p = d->w.p;
+    const char *const own = name_text(p, n->name);
+    for (unsigned i = 0; i < sizeof(silent) / sizeof(silent[0]); i++)
+        if (same_text(own, silent[i]))
+            return;
+    if (depth > 40 || d->w.used > 400000)
+        return;
+    write_text(&d->w, "<", 1);
+    write_name(&d->w, n->name);
+    bool view = false;
+    for (int i = 0; i < n->attribute_count; i++)
+        view = view || same_text(name_text(p, n->attributes[i].name), "viewbox");
+    for (int i = 0; i < n->attribute_count; i++) {
+        const char *what = name_text(p, n->attributes[i].name), *v = n->attributes[i].value;
+        bool skip = !strncmp(what, "aria-", 5) || !strncmp(what, "data-", 5) || !strncmp(what, "on", 2) ||
+                    !strncmp(what, "xmlns:", 6) ||
+                    (n == d->top && view && (same_text(what, "width") || same_text(what, "height")));
+        for (unsigned k = 0; k < sizeof(needless) / sizeof(needless[0]) && !skip; k++)
+            skip = same_text(what, needless[k]);
+        if (skip)
+            continue;
+        write_text(&d->w, " ", 1);
+        write_text(&d->w, what, (uint32_t)strlen(what));
+        write_text(&d->w, "=\"", 2);
+        write_escaped(&d->w, v, (uint32_t)strlen(v), true);
+        write_text(&d->w, "\"", 1);
+        if (*v == '#' && (same_text(what, "href") || same_text(what, "xlink:href")))
+            drawing_uses(d, v + 1);
+        else if (!strncmp(v, "url(", 4))
+            drawing_uses(d, v + until(v, "#") + (strchr(v, '#') != NULL));
+    }
+    drawing_style(d, n);
+    write_text(&d->w, ">", 1);
+    for (node *c = n->first; c; c = c->next)
+        if (c->type == ELEMENT)
+            drawing_write(d, c, depth + 1);
+    if (n == d->top && d->count) {
+        write_text(&d->w, "<defs>", 6);
+        for (int i = 0; i < d->count; i++)      /* these may use others */
+            drawing_write(d, d->more[i], depth + 1);
+        write_text(&d->w, "</defs>", 7);
+    }
+    write_text(&d->w, "</", 2);
+    write_name(&d->w, n->name);
+    write_text(&d->w, ">", 1);
+}
+
+/* "svg:" and its text, made when it is asked for */
+static const char *drawing_source(page *p, node *n)
+{
+    image *i = n->x->img;
+    if (i->src && i->open && i->made != p->changes)
+        drawing_stale(p, n);
+    if (i->src)
+        return i->src;
+    drawing *d = (drawing *)pool_clear(p->mem, sizeof(drawing));
+    if (!d)
+        return NULL;
+    d->w.p = p;
+    d->top = n;
+    write_text(&d->w, "svg:", 4);
+    drawing_write(d, n, 0);
+    if (d->w.failed) {
+        pool_put(p->mem, d->w.text);
+        d->w.text = NULL;
+    }
+    i->src = d->w.text;
+    i->open = d->open;
+    i->styled = d->styled;
+    i->made = p->changes;
+    pool_put(p->mem, d);
+    return i->src;
+}
+
 /* data: is a small picture that stands there until a script has put another */
 static const char *image_source(page *p, const node *n)
 {
@@ -1613,11 +1787,20 @@ static const char *image_source(page *p, const node *n)
 
 node *page_images(page *p, node *after)
 {
-    for (node *n = next_node(p->root, after ? after : p->root); n; n = next_node(p->root, n)) {
-        if (n->type != ELEMENT || !n->x || !n->x->img)
+    if (!after)
+        style_page(p);                  /* what is not shown needs none */
+    for (node *n = after ? after : p->root; n; ) {
+        const bool closed = n->type == ELEMENT && (n->name == N_svg || box_of(p, n)->display == D_NONE);
+        n = closed ? next_beyond(p->root, n) : next_node(p->root, n);
+        if (!n)
+            break;
+        if (n->type != ELEMENT || !n->x || !n->x->img || box_of(p, n)->display == D_NONE)
             continue;
-        n->x->img->src = image_source(p, n);
-        if (n->x->img->src && box_of(p, n)->display != D_NONE)
+        if (n->name == N_svg)
+            drawing_source(p, n);
+        else
+            n->x->img->src = image_source(p, n);
+        if (n->x->img->src)
             return n;
     }
     return NULL;
@@ -1635,8 +1818,8 @@ void image_set(page *p, node *n, picture *pic)
     if (n->x->img->pic == pic)
         return;
     n->x->img->pic = pic;
-    n->x->img->told = false;
-    if (pic->state != PIC_WAITS)
+    n->x->img->told = n->name == N_svg;
+    if (n->name != N_svg && pic->state != PIC_WAITS)
         image_ready(p, n);
 }
 
@@ -1653,19 +1836,18 @@ void image_ready(page *p, const node *n)
 {
     const box *b = box_of(p, n);
     if (b->width.px <= 0 || b->width.pct || b->height.px <= 0 || b->height.pct)
-        touch(p, n->parent);
+        touch(p, (node *)n);
 }
 
 int image_y(const node *n) { return n->py; }
 
 /* What it asks for by itself, in pixels; layout.c does the rest */
-void image_size(page *p, const node *n, int *w, int *h)
+void image_size(page *p, const node *n, int *w, int *h, int *fit)
 {
     const box *b = box_of(p, n);
+    *fit = trim_of(p, b)->object_fit;
     *w = b->width.px > 0 && !b->width.pct ? b->width.px : 0;
     *h = b->height.px > 0 && !b->height.pct ? b->height.px : 0;
-    if (!*w && b->max_w.px > 0 && !b->max_w.pct && !*h)
-        *w = 0;
 }
 
 COLORREF image_under(page *p, const node *n) { return style_of(p, n)->back; }

@@ -21,7 +21,7 @@
 enum {
     K_WORD, K_LENGTH, K_COLOUR, K_NUMBER, K_STRING, K_THICK, K_SIDES, K_PAIR, K_BORDER, K_BACK,
     K_CLIP, K_FLEX, K_FLOW, K_FONT, K_FAMILY, K_SIZE, K_WEIGHT, K_GAP, K_TEMPLATE, K_AREA, K_LINE,
-    K_LIST, K_OVER, K_PLACE, K_LINES, K_VALIGN, K_MOVE
+    K_LIST, K_OVER, K_PLACE, K_LINES, K_VALIGN, K_MOVE, K_XY, K_FIT, K_PAINT, K_RATIO
 };
 
 enum {
@@ -159,6 +159,7 @@ struct rules {
     bool brothers;              /* a selector looks at what is beside an element */
     bool has;                   /* or at what is in it */
     bool view;                  /* a length depends on the window */
+    bool fills;                 /* there is a fill or a stroke: something in a drawing may have it */
     int view_w, view_h;
     sheet *browser;             /* that of the browser itself */
     variables *variables;
@@ -555,6 +556,8 @@ static bool read_colour(const char *t, uint32_t *to)
     return false;
 }
 
+bool colour_alpha(const char *t, uint32_t *to) { return read_colour(t, to); }
+
 /* An attribute's: "ff0000" is one, too */
 COLORREF colour_read(const char *t)
 {
@@ -648,8 +651,41 @@ static bool is_calc(const char *t)
            starts(t, "env(") || starts(t, "-webkit-calc(");
 }
 
+/* Which words it takes instead of a length: a wrong one must not hide a right
+ * declaration before it */
+enum { SAYS_AUTO = 1, SAYS_NONE = 2, SAYS_NORMAL = 4, SAYS_CONTENT = 8, NO_MINUS = 16 };
+
+static int words_of(int property)
+{
+    switch (property) {
+    case P_width: case P_height: case P_min_width: case P_min_height: case P_flex_basis:
+        return SAYS_AUTO | SAYS_CONTENT | NO_MINUS;
+    case P_max_width: case P_max_height:
+        return SAYS_NONE | SAYS_CONTENT | NO_MINUS;
+    case P_background_width: case P_background_height:
+        return SAYS_AUTO | NO_MINUS;
+    case P_column_gap: case P_row_gap: case P_grid_column_gap: case P_grid_row_gap:
+        return SAYS_NORMAL | NO_MINUS;
+    case P_line_height:
+        return SAYS_NORMAL | NO_MINUS;
+    case P_letter_spacing:
+        return SAYS_NORMAL;
+    case P_padding_top: case P_padding_right: case P_padding_bottom: case P_padding_left: case P_padding_block_start:
+    case P_padding_block_end: case P_padding_inline_start: case P_padding_inline_end: case P_border_spacing:
+    case P_border_top_left_radius: case P_border_top_right_radius: case P_border_bottom_left_radius:
+    case P_border_bottom_right_radius:
+        return NO_MINUS;
+    case P_text_indent: case P_background_position_x: case P_background_position_y: case P_object_position_x:
+    case P_object_position_y:
+        return 0;
+    default:
+        return SAYS_AUTO;               /* margins, left, top ... */
+    }
+}
+
 static bool put_length(page *p, piece **from, int property, const char *t, uint32_t len)
 {
+    const int words = words_of(property);
     int32_t v;
     uint16_t unit;
     if (is_calc(t)) {
@@ -657,15 +693,18 @@ static bool put_length(page *p, piece **from, int property, const char *t, uint3
         return true;
     }
     if (read_length(t, &v, &unit)) {
-        if (unit == U_NONE && v && property != P_line_height)
+        if ((unit == U_NONE && v && property != P_line_height) || (v < 0 && words & NO_MINUS))
             return false;
         put(p, (uint8_t)property, unit == U_NONE && property == P_line_height ? V_NUMBER : V_LENGTH,
             unit == U_NONE ? U_PX : unit, v);
         return true;
     }
-    if (word_is(t, "auto") || word_is(t, "none") || word_is(t, "normal") || starts(t, "min-content") ||
-        starts(t, "max-content") || starts(t, "fit-content") || word_is(t, "content")) {
-        put(p, (uint8_t)property, V_AUTO, 0, 0);
+    if ((words & SAYS_AUTO && word_is(t, "auto")) || (words & SAYS_NONE && word_is(t, "none")) ||
+        (words & SAYS_NORMAL && word_is(t, "normal")) ||
+        (words & SAYS_CONTENT && (find_text(t, "-content") || word_is(t, "content") || starts(t, "stretch") ||
+                                  starts(t, "-webkit-fill") || starts(t, "-moz-available")))) {
+        put(p, (uint8_t)property, V_AUTO, 0, property != P_width ? 0 : starts(t, "max-c") ? FITS_LONGEST :
+            starts(t, "min-c") ? FITS_SHORTEST : find_text(t, "fit-content") ? FITS_FREE : FITS_NOT);
         return true;
     }
     return false;
@@ -740,7 +779,9 @@ static void sides_of(int property, uint8_t to[4])
         { P_border_style, { P_border_top_style, P_border_right_style, P_border_bottom_style,
                             P_border_left_style } },
         { P_border_width, { P_border_top_width, P_border_right_width, P_border_bottom_width,
-                            P_border_left_width } }
+                            P_border_left_width } },
+        { P_border_radius, { P_border_top_left_radius, P_border_top_right_radius,       /* the corners */
+                             P_border_bottom_right_radius, P_border_bottom_left_radius } }
     };
     for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); i++)
         if (known[i].of == property)
@@ -820,7 +861,8 @@ static int weight_of(const char *t)
         return 1;
     if (word_is(t, "normal") || word_is(t, "lighter"))
         return 0;
-    return read_number(t, &v) && v >= 1000 ? v >= 600000 : -1;
+    t = read_number(t, &v);
+    return t && !in_name(*t) && *t != '%' && *t != '.' && v >= 1000 ? v >= 600000 : -1;     /* 12px is a size */
 }
 
 static bool put_font(page *p, piece **from, const char *t)
@@ -912,9 +954,10 @@ static bool is_inherited(int property)
 {
     switch (property) {
     case P_color: case P_font_size: case P_font_family: case P_font_style: case P_font_weight:
-    case P_line_height: case P_text_align: case P_text_indent: case P_text_transform:
+    case P_line_height: case P_text_align: case P_text_indent: case P_text_transform: case P_letter_spacing:
     case P_white_space: case P_visibility: case P_list_style_type: case P_border_spacing:
-    case P_border_collapse: case P_cursor: case P_text_fill_color:
+    case P_border_collapse: case P_cursor: case P_text_fill_color: case P_pointer_events: case P_fill:
+    case P_stroke: case P_stroke_width:
         return true;
     default:
         return false;
@@ -930,7 +973,10 @@ static int longhands(int property, uint8_t to[12])
         P_border_top_color, P_border_right_color, P_border_bottom_color, P_border_left_color
     };
     static const struct { uint8_t of, n, to[5]; } known[] = {
-        { P_background, 1, { P_background_color } },
+        { P_background, 2, { P_background_color, P_background_image } }, { P_mask, 1, { P_mask_image } },
+        { P_background_position, 2, { P_background_position_x, P_background_position_y } },
+        { P_object_position, 2, { P_object_position_x, P_object_position_y } },
+        { P_background_size, 3, { P_background_size, P_background_width, P_background_height } },
         { P_flex, 3, { P_flex_grow, P_flex_shrink, P_flex_basis } },
         { P_flex_flow, 2, { P_flex_direction, P_flex_wrap } },
         { P_font, 5, { P_font_size, P_font_weight, P_font_style, P_line_height, P_font_family } },
@@ -953,6 +999,375 @@ static int longhands(int property, uint8_t to[12])
         }
     to[0] = (uint8_t)property;
     return 1;
+}
+
+/* ---- pictures and gradients behind something ---- */
+
+bool is_gradient(const char *t)
+{
+    t += starts(t, "-webkit-") ? 8 : starts(t, "-moz-") ? 5 : 0;
+    t += starts(t, "repeating-") ? 10 : 0;
+    return starts(t, "linear-gradient(") || starts(t, "radial-gradient(");
+}
+
+/* The address in url("..."), also in image-set(url(...) 1x, ...); 0: none. In
+ * a sheet it counts from there. */
+static name address_of(page *p, const char *t)
+{
+    const char *in = find_text(t, "url("), *end;
+    const uint32_t all = (uint32_t)(beyond(t + until(t, "(")) - t);
+    if (in && in < t + all)
+        in += 4;
+    else
+        in = t + until(t, "(") + 1;
+    in = skip(in);
+    const char quote = *in == '"' || *in == '\'' ? *in++ : 0;
+    for (end = in; *end && (quote ? *end != quote : *end != ')'); end++)
+        end += *end == '\\' && end[1];
+    while (!quote && end > in && blank(end[-1]))
+        end--;
+    if (end == in || *in == '#')
+        return 0;
+    char *own = (char *)pool_get(p->mem, (uint32_t)(end - in) + 1 + DOS_NET_URL_SIZE);
+    if (!own)
+        return 0;
+    uint32_t n = 0;
+    for (; in < end; in++) {
+        if (*in == '\\' && in[1] && hex(in[1]) < 0)
+            in++;                       /* the letter after it, as it is */
+        if (*in != '\n' && *in != '\r')
+            own[n++] = *in;
+    }
+    own[n] = 0;
+    char *whole = own + n + 1;
+    const bool away = p->css_from && starts(p->css_from, "http") && !starts(own, "data:") &&
+                      net->url_join(whole, p->css_from, own);
+    const char *const address = away ? whole : own;
+    const name to = name_get(p, address, (uint32_t)strlen(address));
+    pool_put(p->mem, own);
+    return to;
+}
+
+/* Where along one side: a word, a length, or a length from a side */
+static bool put_spot(page *p, piece **from, int property, const char *side, const char *by, uint32_t len)
+{
+    const int at = !side || word_is(side, "left") || word_is(side, "top") ? 0 : word_is(side, "center") ? 50 : 100;
+    char text[60];
+    if (!by) {
+        put(p, (uint8_t)property, V_LENGTH, U_PCT, at * 1000);
+        return true;
+    }
+    if (at != 100)
+        return put_length(p, from, property, by, len);
+    if (len > 30)
+        return false;
+    memcpy(text, "calc(100% - ", 12);
+    memcpy(text + 12, by, len);
+    text[12 + len] = ')';
+    put_words(p, from, (uint8_t)property, V_CALC, text, len + 13);
+    return true;
+}
+
+static bool put_position(page *p, piece **from, int x, int y, const char *const word[], const uint32_t len[], int n)
+{
+    const char *side[2] = { NULL, NULL }, *by[2] = { NULL, NULL };
+    uint32_t by_len[2] = { 0, 0 };
+    bool set[2] = { false, false };
+    int last = -1, center = 0;
+    for (int i = 0; i < n; i++) {
+        const int which = word_is(word[i], "left") || word_is(word[i], "right") ? 0 :
+                          word_is(word[i], "top") || word_is(word[i], "bottom") ? 1 : -1;
+        if (which >= 0) {
+            side[which] = word[i];
+            set[which] = true;
+            last = which;
+        } else if (word_is(word[i], "center")) {
+            center++;
+            last = -1;
+        } else {
+            const int to = n > 2 && last >= 0 ? last : set[0] || i ? 1 : 0;
+            by[to] = word[i];
+            by_len[to] = len[i];
+            set[to] = true;
+            last = -1;
+        }
+    }
+    for (int i = 0; i < 2; i++)
+        if (!put_spot(p, from, i ? y : x, set[i] ? side[i] : "center", by[i], by_len[i]))
+            return false;
+    return true;
+}
+
+static bool put_fit(page *p, piece **from, const char *const word[], const uint32_t len[], int n)
+{
+    const int fit = !n ? BACK_AUTO : word_is(word[0], "cover") ? BACK_COVER : word_is(word[0], "contain") ?
+                    BACK_CONTAIN : BACK_SIZE;
+    put(p, P_background_size, V_WORD, 0, fit);
+    if (fit != BACK_SIZE)
+        return true;
+    if (!put_length(p, from, P_background_width, word[0], len[0]))
+        return false;
+    if (n > 1)
+        return put_length(p, from, P_background_height, word[1], len[1]);
+    put(p, P_background_height, V_AUTO, 0, 0);
+    return true;
+}
+
+typedef struct layer { const char *image, *spot[4], *size[2]; uint32_t spot_len[4], size_len[2]; int spots, sizes, repeat; } layer;
+
+/* background, background-image, mask, mask-image. Of several layers the first
+ * picture counts; a gradient before it is a veil of its first colour. */
+static bool put_back(page *p, piece **from, int property, const char *t)
+{
+    layer kept = { .repeat = -1 };
+    const char *colour = NULL, *word;
+    uint32_t len, veil = 0;
+    bool url = false, wrong = false;
+    while (*t) {
+        layer l = { .repeat = -1 };
+        bool slash = false, is_url = false;
+        while (*(t = next_word(t, &word, &len)) || len) {
+            if (*word == ',')
+                break;
+            if (*word == '/') {
+                slash = true;
+                continue;
+            }
+            const int repeat = find_word(properties[P_background_repeat].words, word);
+            if (starts(word, "url(") || find_text(word, "image-set(") == word || starts(word, "-webkit-image-set(")) {
+                l.image = word;
+                is_url = true;
+            } else if (find_text(word, "gradient(") && word[until(word, "( ,")] == '(' && until(word, "(") < 40) {
+                l.image = word;
+            } else if (repeat >= 0) {
+                l.repeat = l.repeat < 0 ? repeat : (l.repeat & 1) | (repeat & 2);
+            } else if (word_is(word, "cover") || word_is(word, "contain") ||
+                       (slash && (word_is(word, "auto") || strchr("0123456789.+-", *word) || is_calc(word)))) {
+                if (l.sizes < 2) {
+                    l.size[l.sizes] = word;
+                    l.size_len[l.sizes++] = len;
+                }
+            } else if (word_is(word, "left") || word_is(word, "right") || word_is(word, "top") ||
+                       word_is(word, "bottom") || word_is(word, "center") || strchr("0123456789.+-", *word) ||
+                       is_calc(word)) {
+                if (l.spots < 4) {
+                    l.spot[l.spots] = word;
+                    l.spot_len[l.spots++] = len;
+                }
+            } else if (word_is(word, "none") || word_is(word, "fixed") || word_is(word, "scroll") ||
+                       word_is(word, "local") || word_is(word, "text") || find_text(word, "-box")) {
+                continue;
+            } else {
+                wrong = wrong || colour;
+                colour = word;
+            }
+        }
+        if (l.image && !url && (is_url || !kept.image)) {
+            uint32_t c;
+            if (is_url && kept.image && colour_in(kept.image + until(kept.image, "(") + 1, &c) &&
+                c != NO_COLOUR && c >> 24)
+                veil = c;
+            kept = l;
+            url = is_url;
+        }
+    }
+    const bool mask = property == P_mask || property == P_mask_image;
+    const uint32_t before = p->rules->used;
+    uint32_t c;
+    name image = 0;
+    if (kept.image && url)
+        image = address_of(p, kept.image);
+    else if (kept.image && !mask && is_gradient(kept.image))
+        image = name_get(p, kept.image, (uint32_t)(beyond(kept.image + until(kept.image, "(")) - kept.image));
+    else if (kept.image && !mask && colour_in(kept.image + until(kept.image, "(") + 1, &c))
+        put(p, P_background_color, V_COLOUR, 0, (int32_t)c);    /* of an unknown kind */
+    if (property == P_background && p->rules->used == before) {
+        if (!colour)
+            put(p, P_background_color, V_COLOUR, 0, (int32_t)NO_COLOUR);
+        else if (!put_colour(p, P_background_color, colour) || wrong)
+            return false;
+    } else if (colour && property != P_background) {
+        return false;
+    }
+    put(p, (uint8_t)(mask ? P_mask_image : P_background_image), V_NAME, (uint16_t)(veil >> 24), image);
+    if (veil && !mask)
+        put(p, P_background_image, V_COLOUR, 0, (int32_t)veil);
+    if (property == P_background && image) {
+        put(p, P_background_repeat, V_WORD, 0, kept.repeat < 0 ? 3 : kept.repeat);
+        if (kept.spots) {
+            put_position(p, from, P_background_position_x, P_background_position_y, kept.spot, kept.spot_len,
+                         kept.spots);
+        } else {
+            put_spot(p, from, P_background_position_x, NULL, NULL, 0);
+            put_spot(p, from, P_background_position_y, NULL, NULL, 0);
+        }
+        put_fit(p, from, kept.size, kept.size_len, kept.sizes);
+    }
+    return true;
+}
+
+/* linear-gradient(), radial-gradient() */
+bool gradient_read(const char *t, int w, int h, gradient *g)
+{
+    const char *const name_end = t + until(t, "("), *const end = beyond(name_end);
+    const bool old = *t == '-';         /* "top" is where it begins */
+    float turn = 180, size = 0, last = 0;
+    float x = (float)w / 2, y = (float)h / 2, toward_x = 0, toward_y = 0;
+    bool circle = false, closest = false, side = false;
+    memset(g, 0, sizeof(*g));
+    if (!*name_end || end <= name_end + 1)
+        return false;
+    g->radial = find_text(t, "radial") && find_text(t, "radial") < name_end;
+    t = name_end + 1;
+    for (bool first = true; t < end - 1; first = false) {
+        const char *word, *next;
+        uint32_t len, c;
+        int32_t v;
+        uint16_t unit;
+        next = next_word(t, &word, &len);
+        if (first && !starts(word, "light-dark(") && !read_colour(word, &c)) {
+            bool at = false;
+            int spot = 0;
+            for (; len && *word != ',' && word < end - 1; next = next_word(next, &word, &len)) {
+                if (word_is(word, "at")) {
+                    at = true;
+                } else if (word_is(word, "circle")) {
+                    circle = true;
+                } else if (starts(word, "closest")) {
+                    closest = true;
+                    side = find_text(word, "side") != NULL;
+                } else if (starts(word, "farthest")) {
+                    side = find_text(word, "side") && find_text(word, "side") < word + len;
+                } else if (word_is(word, "left") || word_is(word, "right") || word_is(word, "top") ||
+                           word_is(word, "bottom") || word_is(word, "center")) {
+                    if (word_is(word, "left"))
+                        x = 0, toward_x = -1;
+                    else if (word_is(word, "right"))
+                        x = (float)w, toward_x = 1;
+                    else if (word_is(word, "top"))
+                        y = 0, toward_y = -1;
+                    else if (word_is(word, "bottom"))
+                        y = (float)h, toward_y = 1;
+                    spot++;
+                } else if (read_length(word, &v, &unit)) {
+                    const float n = (float)v / 1000;
+                    const char *const letters = read_number(word, &v);
+                    if (at || (g->radial && old)) {
+                        const float all = (float)(spot ? h : w);
+                        *(spot ? &y : &x) = unit == U_PCT ? n * all / 100 : n;
+                        spot++;
+                    } else if (g->radial) {
+                        size = unit == U_PCT ? n * (float)w / 100 : n;
+                    } else if (starts(letters, "turn")) {
+                        turn = n * 360;
+                    } else {
+                        turn = starts(letters, "rad") ? n * 57.29578f : n;
+                    }
+                } else if (starts(word, "in") || word_is(word, "ellipse") || word_is(word, "to")) {
+                    continue;
+                } else {
+                    const char *const letters = read_number(word, &v);
+                    if (!letters)
+                        return false;
+                    turn = (float)v / 1000 * (starts(letters, "turn") ? 360 : starts(letters, "rad") ? 57.29578f : 1);
+                }
+            }
+            t = next;
+            continue;
+        }
+        /* A colour and one or two places */
+        if (!read_colour(word, &c) && !colour_in(word, &c))
+            return false;
+        float at = -1;
+        for (int places = 0; ; places++) {
+            next = next_word(next, &word, &len);
+            const bool more = len && *word != ',' && word < end - 1;
+            if (more && read_length(word, &v, &unit)) {
+                const float along = g->radial ? (float)w / 2 : (float)LARGER(w, h);
+                at = unit == U_PCT ? (float)v / 100000 : (float)v / 1000 / (along > 1 ? along : 1);
+            } else if (more) {
+                return false;
+            }
+            if ((more || !places) && g->count < (int)(sizeof(g->stop) / sizeof(g->stop[0]))) {
+                g->stop[g->count].at = at;
+                g->stop[g->count++].colour = c;
+            }
+            if (!more)
+                break;
+            if (!places)
+                g->count--;             /* the same once more, with its place */
+            if (g->count < (int)(sizeof(g->stop) / sizeof(g->stop[0]))) {
+                if (!places) {
+                    g->stop[g->count].at = at;
+                    g->stop[g->count++].colour = c;
+                }
+            }
+        }
+        t = next;
+    }
+    if (g->count < 1)
+        return false;
+    /* Those without a place stand in equal steps between the others */
+    if (g->stop[0].at < 0)
+        g->stop[0].at = 0;
+    if (g->stop[g->count - 1].at < 0)
+        g->stop[g->count - 1].at = 1;
+    for (int i = 1; i < g->count; i++) {
+        int k = i;
+        while (g->stop[k].at < 0)
+            k++;
+        for (int n = i; n < k; n++)
+            g->stop[n].at = g->stop[i - 1].at + (g->stop[k].at - g->stop[i - 1].at) * (float)(n - i + 1) / (float)(k - i + 1);
+    }
+    for (int i = 0; i < g->count; i++) {
+        if (g->stop[i].at < last)
+            g->stop[i].at = last;
+        last = g->stop[i].at;
+        if (g->stop[i].colour == NO_COLOUR)     /* the colour of the one beside it, and nothing of it */
+            g->stop[i].colour = 0xFF000000u | (g->count > 1 ? g->stop[i ? i - 1 : 1].colour & 0xFFFFFFu : 0);
+    }
+    if (g->radial) {
+        const float left = x, right = (float)w - x, up = y, down = (float)h - y;
+        float rx = closest == (left < right) ? left : right, ry = closest == (up < down) ? up : down;
+        if (size > 0) {
+            rx = ry = size;
+        } else if (circle) {
+            rx = side ? (closest == (rx < ry) ? rx : ry) : (float)sqrt((double)(rx * rx + ry * ry));
+            ry = rx;
+        } else if (!side) {
+            rx *= 1.4142136f;
+            ry *= 1.4142136f;
+        }
+        g->x = x;
+        g->y = y;
+        g->dx = 1 / (rx > 0.5f ? rx : 0.5f);
+        g->dy = 1 / (ry > 0.5f ? ry : 0.5f);
+        return true;
+    }
+    if (toward_x != 0 || toward_y != 0) {
+        if (toward_x != 0 && toward_y != 0) {   /* so that the other two corners have the same colour */
+            toward_x *= (float)h;
+            toward_y *= (float)w;
+        }
+        if (old) {
+            toward_x = -toward_x;
+            toward_y = -toward_y;
+        }
+    } else {
+        const double a = (double)(turn * 0.017453293f);
+        toward_x = (float)sin(a);
+        toward_y = -(float)cos(a);
+    }
+    const float long_ = (float)sqrt((double)(toward_x * toward_x + toward_y * toward_y));
+    toward_x /= long_;
+    toward_y /= long_;
+    float all = (toward_x < 0 ? -toward_x : toward_x) * (float)w + (toward_y < 0 ? -toward_y : toward_y) * (float)h;
+    all = all < 1 ? 1 : all;
+    g->x = (float)w / 2 - toward_x * all / 2;
+    g->y = (float)h / 2 - toward_y * all / 2;
+    g->dx = toward_x / all;
+    g->dy = toward_y / all;
+    return true;
 }
 
 /* A declaration, or several, at the end of the list. False: it is wrong. */
@@ -999,9 +1414,48 @@ static bool value_read(page *p, piece **from, int property, const char *t)
         return put_colour(p, property, t);
     case K_NUMBER: {
         int32_t v;
-        if (!read_number(t, &v))
+        const char *const unit = read_number(t, &v);
+        if (!unit)
             return false;
-        put(p, (uint8_t)property, V_NUMBER, 0, v);
+        if (property == P_stroke_width)
+            p->rules->fills = true;
+        put(p, (uint8_t)property, V_NUMBER, 0, property == P_opacity && *unit == '%' ? v / 100 : v);
+        return true;
+    }
+    case K_XY: case K_FIT:
+        for (int i = 0; i < n; i++)
+            if (*word[i] == ',' || *word[i] == '/')
+                n = i;
+        if (!n)
+            return false;
+        if (properties[property].kind == K_FIT)
+            return put_fit(p, from, word, len, n);
+        if (property == P_background_position)
+            return put_position(p, from, P_background_position_x, P_background_position_y, word, len, n);
+        if (property == P_object_position)
+            return put_position(p, from, P_object_position_x, P_object_position_y, word, len, n);
+        return in_name(*t) && !(*t >= '0' && *t <= '9') && *t != '-' && !is_calc(t) ?
+               put_spot(p, from, property, word[0], n > 1 ? word[1] : NULL, n > 1 ? len[1] : 0) :
+               put_length(p, from, property, word[0], len[0]);
+    case K_PAINT:
+        p->rules->fills = true;
+        if (word_is(t, "none"))
+            c = PAINT_NOTHING;
+        else if (word_is(t, "currentcolor") || word_is(t, "context-fill"))
+            c = PAINT_TEXT;
+        else if (!read_colour(t, &c))
+            return false;
+        put(p, (uint8_t)property, V_COLOUR, 0, (int32_t)(c == NO_COLOUR ? PAINT_NOTHING : c));
+        return true;
+    case K_RATIO: {
+        int32_t a = 0, b = 1000;
+        for (int i = 0; i < n; i++)
+            if (read_number(word[i], &a)) {
+                if (i + 2 < n && *word[i + 1] == '/' && !read_number(word[i + 2], &b))
+                    return false;
+                break;
+            }
+        put(p, (uint8_t)property, V_NUMBER, 0, a > 0 && b > 0 ? clamp((int)((int64_t)a * 1000 / b), 65535) : 0);
         return true;
     }
     case K_STRING:
@@ -1012,6 +1466,9 @@ static bool value_read(page *p, piece **from, int property, const char *t)
         uint8_t to[4];
         bool ok = true;
         sides_of(property, to);
+        for (int i = 1; i < n; i++)     /* border-radius: a b / c d */
+            if (*word[i] == '/')
+                n = i;
         const uint32_t before = p->rules->used;
         for (int i = 0; i < 4; i++) {
             const int k = which[n - 1][i];
@@ -1035,20 +1492,11 @@ static bool value_read(page *p, piece **from, int property, const char *t)
     case K_BORDER:
         return put_border(p, from, property, t);
     case K_BACK: {
-        const char *image = find_text(t, "gradient(");
-        if (image) {
-            if (!colour_in(image + 9, &c))
-                return property == P_background;
-            put(p, P_background_color, V_COLOUR, 0, (int32_t)c);
-            return true;
-        }
-        if (property != P_background)
-            return true;
-        for (const char *at = t; *(at = next_word(at, &word[0], &len[0])) || len[0]; )
-            if (!starts(word[0], "url(") && put_colour(p, P_background_color, word[0]))
-                return true;
-        put(p, P_background_color, V_COLOUR, 0, (int32_t)NO_COLOUR);
-        return true;
+        const uint32_t before = p->rules->used;
+        const bool good = put_back(p, from, property, t);
+        if (!good)
+            p->rules->used = before;
+        return good;
     }
     case K_CLIP: {
         bool nothing = false;
@@ -1142,10 +1590,10 @@ static bool value_read(page *p, piece **from, int property, const char *t)
     }
     case K_PLACE: {
         const int k = n > 1 ? 1 : 0;
-        if (property == P_place_items && word_is(word[k], "center"))
-            put_words_of(p, P_justify_content, word[k]);        /* near enough in a grid */
-        return property == P_place_content ? put_words_of(p, P_justify_content, word[k]) :
-               put_words_of(p, property == P_place_items ? P_align_items : P_align_self, word[0]);
+        if (property == P_place_content)
+            return put_words_of(p, P_justify_content, word[k]);
+        put_words_of(p, property == P_place_items ? P_justify_items : P_justify_self, word[k]);
+        return put_words_of(p, property == P_place_items ? P_align_items : P_align_self, word[0]);
     }
     case K_LINES: {
         int v = 0;
@@ -2385,8 +2833,21 @@ void element_sheets(page *p, node *n)
 sheet *page_sheet(page *p)
 {
     for (sheet *s = p->sheets; s; s = s->next)
-        if (s->state == SHEET_WAITS && s->url && (!s->media || media_fits(p, s->media)))
+        if (s->state == SHEET_WAITS && s->url &&
+            (!s->media || media_fits(p, s->media) ||
+             (p->scripts_on && s->n && attribute_get(s->n, N_onload))))     /* which sets another medium */
             return s;
+    return NULL;
+}
+
+node *sheet_tell(page *p, bool *good)
+{
+    for (sheet *s = p->sheets; s; s = s->next)
+        if (s->n && !s->of && !s->told && s->state != SHEET_WAITS && s->n->name == N_link) {
+            s->told = true;
+            *good = s->state == SHEET_READY;
+            return s->n;
+        }
     return NULL;
 }
 
@@ -2402,7 +2863,9 @@ void sheet_ready(page *p, sheet *s, const char *text, uint32_t len, const char *
     char *own = text ? keep(p, text, len) : NULL;
     if (!own)
         return;
+    p->css_from = s->full;
     sheet_read(p, s, own);
+    p->css_from = NULL;
     pool_put(p->mem, own);
     sheet_changed(p);
 }
@@ -2439,7 +2902,7 @@ static const char browser_text[] =
     "figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,header,hgroup,hr,legend,main,menu,nav,ol,optgroup,"
     "p,pre,search,section,summary,ul,frameset,plaintext,xmp{display:block}"
     "head,script,style,title,meta,link,base,template,param,source,track,datalist,area,map>area,"
-    "noembed,noframes,rp,option,optgroup,svg,canvas,audio,video,object,embed{display:none}"
+    "noembed,noframes,rp,option,optgroup,canvas,audio,video,object,embed{display:none}svg{overflow:hidden}"
     "body{margin:8px}"
     "p,dl{margin:1em 0}ul,ol,menu,dir{margin:1em 0;padding-left:32px}ul ul,ul ol,ol ul,ol ol{margin:0}"
     "blockquote,figure{margin:1em 32px}dd{margin-left:32px}pre,xmp,plaintext,listing{margin:1em 0;"
@@ -2457,6 +2920,7 @@ static const char browser_text[] =
     "a:link{color:#0000ee;text-decoration:underline;cursor:pointer}"
     "q::before{content:open-quote}q::after{content:close-quote}"
     "hr{border:1px inset;margin:.5em 0;color:gray}fieldset{border:1px solid silver;padding:6px 10px;margin:0 2px}"
+    "legend{width:fit-content;padding:0 2px}"
     "table{display:table;border-spacing:2px;text-indent:0;box-sizing:border-box}caption{display:table-caption;"
     "text-align:center}tr{display:table-row;vertical-align:inherit}thead,tbody,tfoot{display:table-row-group;"
     "vertical-align:middle}col,colgroup{display:table-column}td,th{display:table-cell;padding:1px;"
@@ -2473,7 +2937,7 @@ static const char browser_text[] =
     "progress,meter{display:inline-block}label{cursor:default}summary{cursor:pointer}"
     "details:not([open])>:not(summary){display:none}dialog:not([open]),[hidden]{display:none}"
     "dialog{position:absolute;left:0;right:0;width:fit-content;margin:auto;padding:1em;border:2px solid;"
-    "background:#fff}[aria-hidden=true]>svg{display:none}";
+    "background:#fff}";
 
 typedef struct hit { const rule *r; uint64_t key; } hit;
 
@@ -2584,6 +3048,9 @@ typedef struct look {
     uint32_t border[4];
     uint32_t colour, back, fill;
     bool has_fill, text_only;   /* background-clip: text */
+    bool moving;                /* it has an animation */
+    int opacity;                /* 0..255 */
+    trim t;
     name content;
 } look;
 
@@ -2595,7 +3062,8 @@ static const char *variable(const look *k, name what)
     for (uint32_t i = r->own_count; i--; )
         if (r->own[i].name == what)
             return r->own[i].text;
-    for (const variables *v = k->up->own; v; v = v->outer)
+    /* Those of the element itself since variables_make(), before it what is around it */
+    for (const variables *v = k->s.own; v; v = v->outer)
         for (uint32_t from = 0, end = v->count; from < end; ) {
             const uint32_t at = (from + end) / 2;
             if (v->v[at].name == what)
@@ -2899,6 +3367,8 @@ static length length_of(look *k, const declaration *d)
     if (kind == V_LENGTH && d->unit == U_PCT) {
         to.px = 0;
         to.pct = fit16(d->v / 10);
+    } else if (kind == V_AUTO) {
+        to.pct = (int16_t)d->v;
     } else if (kind == V_LENGTH) {
         to.px = fit16(rounded(in_pixels(k, d->v, d->unit, k->s.em)));
     } else if (kind == V_CALC) {
@@ -2930,8 +3400,18 @@ static void move_read(look *k, const char *t)
 {
     const length none = { 0, 0 };
     k->b.move_x = k->b.move_y = none;
+    k->t.turn = 0;
     while (*(t = skip(t))) {
         const char *in = t + until(t, "("), *end = beyond(in);
+        int32_t v;
+        if (*in && starts(t, "rotate") && (low(t[6]) == 'z' || t[6] == '(')) {
+            const char *const unit = read_number(skip(in + 1), &v);
+            const float turn = !unit ? 0 : (float)v / 1000 * (starts(unit, "turn") ? 360 : starts(unit, "rad") ?
+                               57.29578f : starts(unit, "grad") ? 0.9f : 1);
+            k->t.turn = (int16_t)((k->t.turn + (int)(turn < 0 ? turn - 0.5f : turn + 0.5f)) % 360);
+            t = end;
+            continue;
+        }
         sum a = { 0, 0, true }, b = a;
         const char *next = *in ? calc_sum(k, in + 1, &a, k->s.em, 0) : NULL;
         const bool second = next && *(next = skip(next)) == ',' && calc_sum(k, next + 1, &b, k->s.em, 0);
@@ -2944,6 +3424,12 @@ static void move_read(look *k, const char *t)
                 k->b.move_x = x;
             if (second && low(t[9]) != 'y')
                 k->b.move_y = y;
+            if (k->t.turn) {            /* it goes the other way, too */
+                const double a = k->t.turn * 0.0174532925;
+                const float dx = (float)k->b.move_x.px, dy = (float)k->b.move_y.px;
+                k->b.move_x.px = fit16(rounded(dx * (float)cos(a) - dy * (float)sin(a)));
+                k->b.move_y.px = fit16(rounded(dx * (float)sin(a) + dy * (float)cos(a)));
+            }
         } else if (next && starts(t, "scale") && !a.px) {
             k->b.clipped = 1;
         }
@@ -2951,14 +3437,18 @@ static void move_read(look *k, const char *t)
     }
 }
 
-static const style first_style = { NULL, RGB(0, 0, 0), RGB(255, 255, 255), 16, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const style first_style = { NULL, RGB(0, 0, 0), RGB(255, 255, 255), 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0 };
 #define NOTHING { AUTO, 0 }
 #define ZERO    { 0, 0 }
 static const box first_box = {
     D_INLINE, 0, 0, 0, 0, 0, 0, 0, NOTHING, NOTHING, NOTHING, NOTHING, NOTHING, NOTHING,
     { ZERO, ZERO, ZERO, ZERO }, { ZERO, ZERO, ZERO, ZERO }, { NOTHING, NOTHING, NOTHING, NOTHING },
-    { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, NO_COLOUR, 0, 0, 0, 0, 0, 0, 100, NOTHING, ZERO, ZERO, ZERO, ZERO,
-    0, 0, 0, 0, 0, 0
+    { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, NO_COLOUR, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, NOTHING, ZERO, ZERO, ZERO, ZERO,
+    0, 0, 0, 0, 0, 0, 0
+};
+static const trim first_trim = {
+    0, 0, ZERO, ZERO, ZERO, ZERO, 0, PAINT_UNSET, PAINT_UNSET, -1, 0, BACK_AUTO, 3, FIT_NONE, 0, { 0, 0, 0, 0 },
+    0, 50, 50
 };
 
 /* The properties that others depend on */
@@ -2970,6 +3460,22 @@ static bool early(int property)
 static uint32_t colour_of(const declaration *d, uint32_t current)
 {
     return (d->kind & ~V_IMPORTANT) == V_COLOUR ? (uint32_t)d->v : current;
+}
+
+/* Per cent, 0..100; pixels: at one side or the other */
+static uint8_t part_of(look *k, const declaration *d)
+{
+    const length v = length_of(k, d);
+    return (uint8_t)(v.px == AUTO ? 50 : v.pct > 0 ? SMALLER(v.pct / 100, 100) : 0);
+}
+
+/* Of a corner: pixels, 200 or less, or 200 + per cent of the box */
+static uint8_t radius_of(look *k, const declaration *d)
+{
+    const length v = length_of(k, d);
+    if (v.px == AUTO)
+        return 0;
+    return (uint8_t)(v.pct > 0 ? 200 + SMALLER(v.pct / 100, 50) : clamp(v.px, 200));
 }
 
 static void set_from(look *k, int property, const style *s, const box *b);
@@ -3017,6 +3523,12 @@ static void apply_one(look *k, const declaration *d)
         k->fill = colour_of(d, CURRENT);
         k->has_fill = kind == V_COLOUR;
         break;
+    case P_letter_spacing: {
+        /* Less than 3/4 of a pixel is not seen */
+        const int64_t apart = kind == V_LENGTH && d->unit != U_PCT ? in_pixels(k, v, d->unit, s->em) : 0;
+        s->apart = (int8_t)(apart < 0 ? -SMALLER((250 - apart) / 1000, 20) : SMALLER((250 + apart) / 1000, 100));
+        break;
+    }
     case P_line_height:
         if (kind == V_AUTO)
             s->line = 0;
@@ -3120,6 +3632,10 @@ static void apply_one(look *k, const declaration *d)
     case P_flex_shrink: b->shrink = (uint16_t)clamp(v / 10, 60000); break;
     case P_flex_basis: b->basis = length_of(k, d); break;
     case P_justify_content: b->justify = (uint8_t)v; break;
+    case P_justify_items: b->items_x = (uint8_t)v; break;
+    case P_text_overflow: b->dots = (uint8_t)v; break;
+    case P_line_clamp: b->most_lines = (uint8_t)(kind == V_NUMBER ? LARGER(0, SMALLER(v / 1000, 200)) : 0); break;
+    case P_justify_self: b->self_x = (uint8_t)v; break;
     case P_align_items: b->items = (uint8_t)v; break;
     case P_align_self: b->self = (uint8_t)v; break;
     case P_column_gap: case P_grid_column_gap: b->gap_x = no_less(length_of(k, d)); break;
@@ -3132,6 +3648,35 @@ static void apply_one(look *k, const declaration *d)
     case P_grid_row: case P_grid_row_start: b->row = (name)v; break;
     case P_content: k->content = (name)v; break;
     case P_transform: move_read(k, d->t); break;
+    case P_opacity: k->opacity = clamp(v * 255 / 1000, 255); break;
+    case P_animation: case P_animation_name: k->moving = v != 0; break;
+    case P_pointer_events: s->on = (uint8_t)((s->on & ~ON_NOTHING) | (v ? ON_NOTHING : 0)); break;
+    case P_background_image:
+        if (kind == V_COLOUR) {
+            k->t.veil = (COLORREF)v;
+        } else {
+            k->t.image = (name)v;
+            k->t.veil = 0;
+        }
+        break;
+    case P_mask_image: k->t.mask = (name)v; break;
+    case P_background_size: k->t.back_fit = (uint8_t)v; break;
+    case P_background_width: k->t.back_w = no_less(length_of(k, d)); break;
+    case P_background_height: k->t.back_h = no_less(length_of(k, d)); break;
+    case P_background_position_x: k->t.back_x = length_of(k, d); break;
+    case P_background_position_y: k->t.back_y = length_of(k, d); break;
+    case P_background_repeat: k->t.repeat = (uint8_t)v; break;
+    case P_border_top_left_radius: k->t.radius[0] = radius_of(k, d); break;
+    case P_border_top_right_radius: k->t.radius[1] = radius_of(k, d); break;
+    case P_border_bottom_right_radius: k->t.radius[2] = radius_of(k, d); break;
+    case P_border_bottom_left_radius: k->t.radius[3] = radius_of(k, d); break;
+    case P_object_fit: k->t.object_fit = (uint8_t)v; break;
+    case P_object_position_x: k->t.object_x = part_of(k, d); break;
+    case P_object_position_y: k->t.object_y = part_of(k, d); break;
+    case P_aspect_ratio: k->t.ratio = (uint16_t)v; break;
+    case P_fill: k->t.fill = (COLORREF)v; break;
+    case P_stroke: k->t.stroke = (COLORREF)v; break;
+    case P_stroke_width: k->t.stroke_width = (int16_t)clamp(v / 10, 32000); break;
     default: break;
     }
 #undef SET_FLAG
@@ -3142,6 +3687,7 @@ static void set_from(look *k, int property, const style *s, const box *b)
 {
     style *to = &k->s;
     box *own = &k->b;
+    const trim *const t = b == &first_box ? &first_trim : trim_of(k->p, b);
 #define FLAGS(which) (to->flags = (uint8_t)((to->flags & ~(which)) | (s->flags & (which))))
 #define FONT(which) (to->font = (uint8_t)((to->font & ~(which)) | (s->font & (which))))
     switch (property) {
@@ -3152,6 +3698,7 @@ static void set_from(look *k, int property, const style *s, const box *b)
     case P_color: k->colour = s->colour; break;
     case P_text_fill_color: k->has_fill = false; break;
     case P_line_height: to->line = s->line; break;
+    case P_letter_spacing: to->apart = s->apart; break;
     case P_text_align: to->align = s->align; FLAGS(S_BLOCKS); break;
     case P_text_indent: to->indent = s->indent; break;
     case P_text_transform: to->letters = s->letters; break;
@@ -3208,19 +3755,45 @@ static void set_from(look *k, int property, const style *s, const box *b)
     case P_border_left_color: k->border[LEFT] = b == &first_box ? CURRENT : b->border_colour[LEFT]; break;
     case P_background_color: k->back = b->back; break;
     case P_background_clip: k->text_only = false; break;
+    case P_background_image: k->t.image = t->image; k->t.veil = t->veil; break;
+    case P_mask_image: k->t.mask = t->mask; break;
+    case P_background_size: k->t.back_fit = t->back_fit; break;
+    case P_background_width: k->t.back_w = t->back_w; break;
+    case P_background_height: k->t.back_h = t->back_h; break;
+    case P_background_position_x: k->t.back_x = t->back_x; break;
+    case P_background_position_y: k->t.back_y = t->back_y; break;
+    case P_background_repeat: k->t.repeat = t->repeat; break;
+    case P_border_top_left_radius: k->t.radius[0] = t->radius[0]; break;
+    case P_border_top_right_radius: k->t.radius[1] = t->radius[1]; break;
+    case P_border_bottom_right_radius: k->t.radius[2] = t->radius[2]; break;
+    case P_border_bottom_left_radius: k->t.radius[3] = t->radius[3]; break;
+    case P_object_fit: k->t.object_fit = t->object_fit; break;
+    case P_object_position_x: k->t.object_x = t->object_x; break;
+    case P_object_position_y: k->t.object_y = t->object_y; break;
+    case P_aspect_ratio: k->t.ratio = t->ratio; break;
+    case P_fill: k->t.fill = t->fill; break;
+    case P_stroke: k->t.stroke = t->stroke; break;
+    case P_stroke_width: k->t.stroke_width = t->stroke_width; break;
+    case P_opacity: k->opacity = 255; break;
+    case P_animation: case P_animation_name: k->moving = false; break;
+    case P_pointer_events: to->on = (uint8_t)((to->on & ~ON_NOTHING) | (s->on & ON_NOTHING)); break;
     case P_flex_direction: own->flex = (uint8_t)((own->flex & FLEX_WRAP) | (b->flex & ~FLEX_WRAP)); break;
     case P_flex_wrap: own->flex = (uint8_t)((own->flex & ~FLEX_WRAP) | (b->flex & FLEX_WRAP)); break;
     case P_flex_grow: own->grow = b->grow; break;
     case P_flex_shrink: own->shrink = b->shrink; break;
     case P_flex_basis: own->basis = b->basis; break;
     case P_justify_content: own->justify = b->justify; break;
+    case P_justify_items: own->items_x = b->items_x; break;
+    case P_text_overflow: own->dots = b->dots; break;
+    case P_line_clamp: own->most_lines = b->most_lines; break;
+    case P_justify_self: own->self_x = b->self_x; break;
     case P_align_items: own->items = b->items; break;
     case P_align_self: own->self = b->self; break;
     case P_column_gap: own->gap_x = b->gap_x; break;
     case P_row_gap: own->gap_y = b->gap_y; break;
     case P_order: own->order = b->order; break;
     case P_z_index: own->z = b->z; break;
-    case P_transform: own->move_x = b->move_x; own->move_y = b->move_y; break;
+    case P_transform: own->move_x = b->move_x; own->move_y = b->move_y; k->t.turn = t->turn; break;
     case P_grid_template_columns: own->columns = b->columns; break;
     case P_grid_template_areas: own->areas = b->areas; break;
     case P_grid_column: own->column = b->column; break;
@@ -3334,6 +3907,9 @@ static void hints(look *k, bool first)
         return;
     }
     if (n->attribute_count) {
+        if ((t = attribute_get(n, N_background)) != NULL && *t &&
+            (n->name == N_body || n->name == N_table || n->name == N_td || n->name == N_th || n->name == N_tr))
+            k->t.image = name_get(k->p, t, (uint32_t)strlen(t));
         const char *align = attribute_get(n, N_align);
         const int a = align ? find_word(aligns, skip(align)) : -1;
         switch (n->name) {
@@ -3367,6 +3943,10 @@ static void hints(look *k, bool first)
                 border_all(k, attribute_pixels(t, 1), BORDER_OUT);
             if ((t = attribute_get(n, N_cellspacing)) != NULL)
                 s->spacing = (int16_t)attribute_pixels(t, 2);
+            break;
+        case N_svg: case N_canvas: case N_video:
+            b->width = attribute_length(attribute_get(n, N_width));
+            b->height = attribute_length(attribute_get(n, N_height));
             break;
         case N_td: case N_th:
             b->width = attribute_length(attribute_get(n, N_width));
@@ -3492,10 +4072,18 @@ static uint16_t box_number(page *p, const box *b)
     return record(p, (void **)&p->boxes, &p->box_count, &p->box_room, &p->box_hash, b, sizeof(box));
 }
 
+static uint16_t trim_number(page *p, const trim *t)
+{
+    return record(p, (void **)&p->trims, &p->trim_count, &p->trim_room, &p->trim_hash, t, sizeof(trim));
+}
+
 /* Nothing looks like anything: the numbers 0 are those of an empty page */
 static void looks_reset(page *p)
 {
-    p->style_count = p->box_count = 0;
+    p->style_count = p->box_count = p->trim_count = 0;
+    if (p->trim_hash)
+        memset(p->trim_hash, 0, p->trim_room * 2 * sizeof(uint16_t));
+    trim_number(p, &first_trim);
     if (p->style_hash)
         memset(p->style_hash, 0, p->style_room * 2 * sizeof(uint16_t));
     if (p->box_hash)
@@ -3547,8 +4135,30 @@ static void look_end(look *k)
     const COLORREF text = blend(k->colour, 0xFFFFFF);
     if (k->back == CURRENT)
         k->back = text;
+    if (k->t.image && k->text_only)
+        k->t.image = 0;
+    if (!k->moving)                     /* it would not end where it does */
+        s->seen = (uint8_t)(s->seen * k->opacity / 255);
     b->back = k->back == NO_COLOUR ? NO_COLOUR : blend(k->back, behind);
     s->back = b->back == NO_COLOUR ? behind : b->back;
+    if (b->back != NO_COLOUR) {
+        /* What is behind is a picture, or not known: that is seen through it */
+        const int through = 255 - (int)(255 - (k->back >> 24)) * k->opacity / 255;
+        if (through > 8 && (s->on & ON_PICTURE || b->position == POS_ABSOLUTE || b->position == POS_FIXED)) {
+            k->t.see = (uint8_t)through;
+            b->back = k->back & 0xFFFFFFu;
+        } else {
+            s->on &= (uint8_t)~ON_PICTURE;
+        }
+    }
+    if (k->t.image) {
+        uint32_t c;
+        const char *const t = name_text(k->p, k->t.image);
+        if (!is_gradient(t))
+            s->on |= ON_PICTURE;
+        else if (colour_in(t + until(t, "(") + 1, &c) && c != NO_COLOUR)
+            s->back = blend(c, s->back);
+    }
     s->colour = k->colour == NO_COLOUR ? s->back : blend(k->colour, s->back);
     b->border_kind = 0;
     for (int i = 0; i < 4; i++) {
@@ -3560,11 +4170,6 @@ static void look_end(look *k)
                               c == NO_COLOUR ? s->back : blend(c, behind);
     }
     s->font = (uint8_t)((s->font & ~15) | font_index(s->em));
-    /* A veil over all of the page would hide it: colours do not mix here */
-    if (b->position == POS_FIXED && k->back != NO_COLOUR && k->back >> 24 >= 32) {
-        b->back = NO_COLOUR;
-        s->back = behind;
-    }
     if (b->position == POS_ABSOLUTE || b->position == POS_FIXED)
         b->floats = 0;
     if (b->display != D_NONE && b->display != D_CONTENTS) {
@@ -3580,6 +4185,7 @@ static void look_end(look *k)
         s->align = ALIGN_NONE;
         s->flags &= (uint8_t)~S_BLOCKS;
     }
+    b->trim = memcmp(&k->t, &first_trim, sizeof(trim)) ? trim_number(k->p, &k->t) : 0;
 }
 
 /* ::before, ::after: a node like the others with a text in it */
@@ -3676,6 +4282,8 @@ static void look_begin(look *k, page *p, node *n, const style *up, const box *up
     k->b = first_box;
     k->colour = up->colour;
     k->back = NO_COLOUR;
+    k->opacity = 255;
+    k->t = first_trim;
     for (int i = 0; i < 4; i++) {
         k->border[i] = CURRENT;
         k->b.border[i] = 3;
@@ -3789,6 +4397,12 @@ static void style_node(page *p, node *n)
             pseudo_make(&k, which == 1 ? &n->x->before : &n->x->after);
         }
     }
+    if (n->type == ELEMENT && n->x && n->x->img) {
+        if (n->x->img->styled)
+            drawing_stale(p, n);
+        if (n->box != box_was)
+            p->pictures_new = true;     /* it may not have been shown before */
+    }
     if (n->style != style_was || n->box != box_was)
         for (node *m = n; m; m = m->parent)
             if (m->type == ELEMENT && m->x)
@@ -3817,6 +4431,8 @@ void restyle_around(page *p, node *n)
         restyle(p, n->parent);
 }
 
+bool style_fills(const page *p) { return p->rules->fills; }
+
 bool style_cares(page *p, name what)
 {
     switch (what) {
@@ -3824,7 +4440,7 @@ bool style_cares(page *p, name what)
     case N_bgcolor: case N_color: case N_size: case N_face: case N_border: case N_cellpadding:
     case N_cellspacing: case N_nowrap: case N_hidden: case N_href: case N_type: case N_open:
     case N_hspace: case N_vspace: case N_clear: case N_text: case N_link: case N_disabled:
-    case N_checked: case N_selected: case N_noshade:
+    case N_checked: case N_selected: case N_noshade: case N_background:
         return true;
     default:
         return (p->rules->attributes[what >> 5 & 7] & 1u << (what & 31)) != 0;
@@ -3852,14 +4468,15 @@ void style_page(page *p)
         rules_build(p);
     r->view_w = p->view;
     r->view_h = p->view_h;
-    if (p->style_count > 30000 || p->box_count > 30000)
+    if (p->style_count > 30000 || p->box_count > 30000 || p->trim_count > 30000)
         p->root->flags |= F_RESTYLE;
     if (p->root->flags & F_RESTYLE)
         looks_reset(p);
     for (node *n = p->root; n; ) {
         if (n->flags & F_RESTYLE)
             style_node(p, n);
-        const bool below = (n->flags & F_BELOW) && box_of(p, n)->display != D_NONE;
+        /* What is in a drawing is asked for when its text is made: style_force() */
+        const bool below = (n->flags & F_BELOW) && box_of(p, n)->display != D_NONE && !is(n, N_svg);
         if (n->flags & F_BELOW)
             n->flags &= (uint8_t)~F_BELOW;
         n = below && n->first ? n->first : next_beyond(p->root, n);
@@ -3932,7 +4549,7 @@ bool property_text(page *p, node *n, const char *what, char *to, uint32_t size)
         look k;
         memset(&k, 0, sizeof(k));
         k.p = p;
-        k.up = s;
+        k.s.own = s->own;
         const char *v = variable(&k, name_find(p, what, (uint32_t)strlen(what)));
         if (v)
             snprintf(to, size, "%s", v);
@@ -3971,6 +4588,22 @@ bool property_text(page *p, node *n, const char *what, char *to, uint32_t size)
         return true;
     case P_color: colour_text(s->colour, to, size); return true;
     case P_background_color: colour_text(b->back, to, size); return true;
+    case P_background_image: {
+        const char *const t = name_text(p, trim_of(p, b)->image);
+        if (!trim_of(p, b)->image)
+            snprintf(to, size, "none");
+        else
+            snprintf(to, size, is_gradient(t) ? "%s" : "url(\"%s\")", t);
+        return true;
+    }
+    case P_opacity: {                   /* its own, not what is left of it */
+        const int up = n->parent ? style_of(p, n->parent)->seen : 255, v = up ? s->seen * 100 / up : 100;
+        snprintf(to, size, v >= 100 ? "1" : v < 1 ? "0" : "0.%02d", v);
+        return true;
+    }
+    case P_pointer_events: snprintf(to, size, "%s", s->on & ON_NOTHING ? "none" : "auto"); return true;
+    case P_object_fit: word_text(P_object_fit, trim_of(p, b)->object_fit, to, size); return true;
+    case P_animation_name: snprintf(to, size, "none"); return true;
     case P_border_top_color: colour_text(b->border_colour[TOP], to, size); return true;
     case P_width:
         if (b->display == D_INLINE || b->display == D_NONE)

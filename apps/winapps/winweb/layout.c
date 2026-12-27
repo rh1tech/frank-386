@@ -25,10 +25,13 @@
 typedef struct face {
     HFONT font;
     int height, ascent;
+    int apart;                  /* more than its own between two letters; `width` has it, too */
     int16_t width[256];
 } face;
 
 static face *faces[FONTS];
+static struct { face *f; uint8_t font; } spaced[6];     /* the last ones with `apart` */
+static unsigned spaced_next;
 static face plain_face;         /* if there is no memory for another */
 static int text_size = FONT_MEDIUM;
 static uint32_t generation = 1; /* of the fonts */
@@ -62,6 +65,7 @@ static void face_measure(face *f)
     SelectObject(measuring, old);
     f->height = tm.tmHeight;
     f->ascent = tm.tmAscent;
+    f->apart = 0;
 }
 
 static const face *face_of(int font)
@@ -93,8 +97,36 @@ static const face *face_of(int font)
     return f;
 }
 
+/* That of a style, with the space between its letters */
+static const face *face_with(const style *s)
+{
+    const face *const plain = face_of(s->font);
+    const unsigned count = sizeof(spaced) / sizeof(spaced[0]);
+    if (!s->apart)
+        return plain;
+    for (unsigned i = 0; i < count; i++)
+        if (spaced[i].f && spaced[i].font == s->font && spaced[i].f->apart == s->apart)
+            return spaced[i].f;
+    const unsigned to = spaced_next++ % count;
+    if (!spaced[to].f)
+        spaced[to].f = (face *)malloc(sizeof(face));
+    face *f = spaced[to].f;
+    if (!f)
+        return plain;
+    *f = *plain;
+    f->apart = s->apart;
+    spaced[to].font = s->font;
+    for (int i = 0; i < 256; i++)
+        f->width[i] = (int16_t)LARGER(1, f->width[i] + s->apart);
+    return f;
+}
+
 void page_fonts_free(void)
 {
+    for (unsigned i = 0; i < sizeof(spaced) / sizeof(spaced[0]); i++) {
+        free(spaced[i].f);
+        spaced[i].f = NULL;
+    }
     for (int i = 0; i < FONTS; i++)
         if (faces[i]) {
             DeleteObject(faces[i]->font);
@@ -127,7 +159,7 @@ static int text_width(const face *f, const char *t, uint32_t len)
     return w;
 }
 
-static const face *face_for(const page *p, const node *n) { return face_of(style_of(p, n)->font); }
+static const face *face_for(const page *p, const node *n) { return face_with(style_of(p, n)); }
 
 /* The height of a line with it */
 static int line_of(const style *s, const face *c)
@@ -212,17 +244,35 @@ static bool only_blanks(page *p, node *n)
     return true;
 }
 
-/* A link or a button in which there is only a drawing: what a program that
+/* There is something of it to look at: a colour, a picture. That of a button
+ * may be the browser's own. */
+static bool shows(const page *p, const node *n)
+{
+    const box *b = box_of(p, n);
+    const trim *t = trim_of(p, b);
+    if (t->image || t->mask)
+        return true;
+    for (int i = 0; i < 2; i++) {
+        const node *q = !n->x ? NULL : i ? n->x->after : n->x->before;
+        if (q && shows(p, q))
+            return true;
+    }
+    return n->name != N_a && n->name != N_button &&
+           ((b->back != NO_COLOUR && b->back != style_of(p, n->parent)->back) || b->border[TOP] || b->border[BOTTOM] ||
+            b->border[LEFT] || b->border[RIGHT]);
+}
+
+/* A link or a button in which there is nothing to see: what a program that
  * reads aloud would say */
 static void label_of(page *p, node *n)
 {
     const char *t = NULL;
     if ((n->name != N_a || !attribute_get(n, N_href)) && n->name != N_button)
         return;
-    bool bare = true;
+    bool bare = !shows(p, n);
     for (node *c = n->first; c && bare; ) {
         const bool gone = c->type == ELEMENT && (box_of(p, c)->display == D_NONE || box_of(p, c)->clipped);
-        if (c->type == TEXT ? !only_blanks(p, c) : c->type == ELEMENT && !gone && is_replaced(c))
+        if (c->type == TEXT ? !only_blanks(p, c) : c->type == ELEMENT && !gone && (is_replaced(c) || shows(p, c)))
             bare = false;
         if (gone && !t && c->name == N_svg)
             t = attribute_get(c, N_aria_label);
@@ -284,34 +334,100 @@ static int option_count(const field *f)
     return n;
 }
 
-/* Of what is inside, as it comes. avail: for per cent; < 0 not known. */
-static void own_size(page *p, node *n, int avail, int *w, int *h)
+static uint32_t blanks_at(const char *t)
+{
+    uint32_t n = 0;
+    while (blank(t[n]) || t[n] == ',')
+        n++;
+    return n;
+}
+
+static float number_read(const char *t)
+{
+    float v = 0, part = 1;
+    const bool minus = *t == '-';
+    for (t += minus; *t >= '0' && *t <= '9'; t++)
+        v = v * 10 + (float)(*t - '0');
+    if (*t == '.')
+        for (t++; *t >= '0' && *t <= '9'; t++)
+            v += (float)(*t - '0') * (part /= 10);
+    return minus ? -v : v;
+}
+
+/* The size that a picture has by itself, 0: none; width / height, 0: any */
+static float natural(page *p, const node *n, int *w, int *h)
+{
+    const trim *t = trim_of(p, box_of(p, n));
+    const picture *pic = n->x->img->pic && n->x->img->pic->state == PIC_GOOD ? n->x->img->pic : NULL;
+    float ratio = 0;
+    *w = *h = 0;
+    if (n->name == N_svg) {
+        const name view = name_find(p, "viewbox", 7), other = name_find(p, "viewBox", 7);
+        const char *v = view ? attribute_get(n, view) : NULL;
+        float size[2] = { 0, 0 };
+        v = v || !other ? v : attribute_get(n, other);
+        for (int i = 0; v && *v && i < 4; i++) {
+            v += blanks_at(v);
+            if (i > 1)
+                size[i - 2] = number_read(v);
+            v += until(v, " ,\t\r\n");
+        }
+        if (size[0] > 0 && size[1] > 0) {
+            ratio = size[0] / size[1];
+        } else {
+            *w = 300;
+            *h = 150;
+        }
+    } else if (pic) {
+        *w = pic->w;
+        *h = pic->h;
+        ratio = pic->w && pic->h ? (float)pic->w / (float)pic->h : pic->ratio;
+        if (!pic->w && !pic->h && ratio == 0) {
+            *w = 300;
+            *h = 150;
+        }
+    }
+    return t->ratio ? (float)t->ratio / 1000 : ratio;
+}
+
+static int by_ratio(int v, float ratio) { return LARGER(1, (int)((float)v * ratio + 0.5f)); }
+
+/* Of what is inside, as it comes. avail: for per cent, high: for those of the
+ * height; < 0 not known. */
+static void own_size(page *p, node *n, int avail, int high, int *w, int *h)
 {
     const face *c = face_for(p, n);
     const box *b = box_of(p, n);
     char text[200];
     if (is_image(n)) {
-        const picture *pic = n->x->img->pic && n->x->img->pic->state == PIC_GOOD ? n->x->img->pic : NULL;
         const int edges_w = b->whole ? edge(b, LEFT, avail) + edge(b, RIGHT, avail) : 0,
                   edges_h = b->whole ? edge(b, TOP, avail) + edge(b, BOTTOM, avail) : 0;
-        *w = b->width.px == AUTO || (b->width.pct && avail < 0) ? 0 : length_px(b->width, avail, 0) - edges_w;
-        *h = b->height.px == AUTO || b->height.pct ? 0 : b->height.px - edges_h;
-        *w = LARGER(*w, 0);
-        *h = LARGER(*h, 0);
-        if (pic && !*w && !*h) {
-            *w = pic->w;
-            *h = pic->h;
-        } else if (pic && !*h) {
-            *h = LARGER(1, (int)((int64_t)*w * pic->h / pic->w));
-        } else if (pic && !*w) {
-            *w = LARGER(1, (int)((int64_t)*h * pic->w / pic->h));
+        const bool has_w = b->width.px != AUTO && (!b->width.pct || avail >= 0),
+                   has_h = b->height.px != AUTO && (!b->height.pct || high >= 0);
+        int own_w, own_h;
+        const float ratio = natural(p, n, &own_w, &own_h);
+        *w = has_w ? LARGER(0, length_px(b->width, avail, 0) - edges_w) : 0;
+        *h = has_h ? LARGER(0, length_px(b->height, high, 0) - edges_h) : 0;
+        if ((has_w && !*w) || (has_h && !*h)) {
+            *w = *h = 0;
+            return;
         }
-        if (!*w || !*h) {
+        if (!has_w && !has_h) {
+            *w = own_w ? own_w : own_h && ratio > 0 ? by_ratio(own_h, ratio) : ratio > 0 && avail > 0 ? avail : 0;
+            *h = own_h && !trim_of(p, b)->ratio ? own_h : *w && ratio > 0 ? by_ratio(*w, 1 / ratio) : own_h;
+        } else if (!has_h) {
+            *h = ratio > 0 ? by_ratio(*w, 1 / ratio) : own_h;
+        } else if (!has_w) {
+            *w = ratio > 0 ? by_ratio(*h, ratio) : own_w;
+        }
+        if ((!*w || !*h) && n->name != N_svg) {
             const uint32_t len = label_text(image_text(n), text, sizeof(text));
             const int wide = len ? text_width(c, text, len) + 8 : 0;
-            const bool bad = n->x->img->pic && n->x->img->pic->state == PIC_BAD;
-            *w = *w ? *w : wide ? wide : bad || !n->x->img->src ? 0 : 20;
-            *h = *h ? *h : *w ? c->height + 4 : 0;
+            const bool bad = !n->x->img->src || (n->x->img->pic && n->x->img->pic->state == PIC_BAD);
+            if (bad && !wide)           /* nobody misses it */
+                return;
+            *w = *w ? *w : wide ? wide : 20;
+            *h = *h ? *h : c->height + 4;
             if (avail >= 0)
                 *w = SMALLER(*w, avail);
         }
@@ -319,14 +435,15 @@ static void own_size(page *p, node *n, int avail, int *w, int *h)
         int most = b->max_w.px == AUTO || (b->max_w.pct && avail < 0) ? avail : length_px(b->max_w, avail, 0);
         if (avail >= 0)
             most = SMALLER(most, avail);
-        const int high = b->max_h.px == AUTO || b->max_h.pct ? -1 : b->max_h.px;
+        const int most_h = b->max_h.px == AUTO || b->max_h.pct ? -1 : b->max_h.px;
+        const bool fits = trim_of(p, b)->object_fit != 0;       /* it keeps its shape in any size */
         if (most > 0 && *w > most) {
-            *h = LARGER(1, (int)((int64_t)*h * most / *w));
+            *h = has_h && fits ? *h : LARGER(1, (int)((int64_t)*h * most / *w));
             *w = most;
         }
-        if (high > 0 && *h > high) {
-            *w = LARGER(1, (int)((int64_t)*w * high / *h));
-            *h = high;
+        if (most_h > 0 && *h > most_h) {
+            *w = has_w && fits ? *w : LARGER(1, (int)((int64_t)*w * most_h / *h));
+            *h = most_h;
         }
         return;
     }
@@ -409,7 +526,7 @@ static void run_word(run *r, int w, bool breaks)
 static void run_text(run *r, node *n)
 {
     const style *s = style_of(r->p, n);
-    const face *c = face_of(s->font);
+    const face *c = face_with(s);
     const char *t = shown_text(r->p, n), *const end = t + n->shown_len;
     const bool keeps = s->space == SPACE_PRE || s->space == SPACE_PRE_WRAP;
     if (s->em < 2)
@@ -435,9 +552,35 @@ static void run_text(run *r, node *n)
 }
 
 static void run_node(run *r, node *n);
+static void table_sizes(page *p, node *t, int depth, int *min, int *max);
+
+/* Only cells or rows are in it, but it is no table: then what is in it is one */
+static bool is_tabular(page *p, const node *n)
+{
+    bool any = false;
+    for (node *c = n->first; c; c = c->next) {
+        if (c->type == TEXT ? only_blanks(p, c) : c->type != ELEMENT)
+            continue;
+        const box *b = box_of(p, c);
+        if (c->type == ELEMENT && (b->display == D_NONE || b->clipped || is_out(b)))
+            continue;
+        if (c->type == TEXT || b->floats || (b->display != D_CELL && b->display != D_ROW && b->display != D_ROWS))
+            return false;
+        any = true;
+    }
+    return any;
+}
 
 static void run_children(run *r, node *n)
 {
+    if (is_tabular(r->p, n)) {
+        int min, max;
+        run_break(r);
+        table_sizes(r->p, n, r->depth, &min, &max);
+        r->min = LARGER(r->min, min);
+        r->max = LARGER(r->max, max + r->floats);
+        return;
+    }
     for (node *c = child_first(n); c; c = child_next(n, c))
         run_node(r, c);
 }
@@ -487,7 +630,7 @@ static void run_node(run *r, node *n)
         return;
     }
     if (b->display == D_INLINE || b->display == D_INLINE_BLOCK || b->display == D_INLINE_FLEX ||
-        b->display == D_INLINE_GRID || b->display == D_INLINE_TABLE) {
+        b->display == D_INLINE_GRID || b->display == D_INLINE_TABLE || b->display == D_CELL) {
         const style *s = style_of(p, n->parent);
         const bool breaks = s->space != SPACE_NOWRAP && s->space != SPACE_PRE;
         run_word(r, max, breaks);
@@ -503,8 +646,6 @@ static void run_node(run *r, node *n)
     r->min = LARGER(r->min, min);
     r->max = LARGER(r->max, max + r->floats);
 }
-
-static void table_sizes(page *p, node *t, int depth, int *min, int *max);
 
 /* The number of columns of a grid; min: and its sizes, with count items, the
  * widest of them so wide.
@@ -606,7 +747,7 @@ static void sizes_of(page *p, node *n, int depth, int *min, int *max)
     const int w = b->width.pct ? -1 : asked(b, b->width, 0, edges);
     if (is_replaced(n)) {
         int h;
-        own_size(p, n, -1, max, &h);
+        own_size(p, n, -1, -1, max, &h);
         *max = w >= 0 && !is_image(n) ? w : *max + edges;
         *min = b->width.pct || b->max_w.pct ? SMALLER(*max, 16 + edges) : *max;
     } else if (w >= 0 && b->display != D_TABLE && b->display != D_INLINE_TABLE && b->display != D_CELL) {
@@ -880,7 +1021,7 @@ static void extent(const page *p, const place *at, int *up, int *down)
         return;
     }
     const style *s = style_of(p, at->n);
-    const face *c = face_of(s->font);
+    const face *c = face_with(s);
     const int line = line_of(s, c), raise = s->flags & S_SUP ? c->ascent / 3 : s->flags & S_SUB ? -c->ascent / 4 : 0;
     const int half = s->flags & (S_SUP | S_SUB) ? 0 : (line - c->height) / 2;
     *up = c->ascent + raise + half;
@@ -946,7 +1087,7 @@ static void put_mark(flow *f)
     page *p = f->p;
     node *n = f->item;
     const style *s = style_of(p, n);
-    const face *c = face_of(s->font);
+    const face *c = face_with(s);
     f->item = NULL;
     if (s->list == LIST_NONE || s->em < 2)
         return;
@@ -1283,7 +1424,7 @@ static void put_long(flow *f, node *n, const face *c, const char *t, const char 
 static void put_text(flow *f, node *n)
 {
     const style *s = style_of(f->p, n);
-    const face *c = face_of(s->font);
+    const face *c = face_with(s);
     const char *t = shown_text(f->p, n), *const end = t + n->shown_len;
     const bool keeps = s->space == SPACE_PRE || s->space == SPACE_PRE_WRAP,
                wraps = s->space != SPACE_PRE && s->space != SPACE_NOWRAP;
@@ -1333,9 +1474,12 @@ static void put_text(flow *f, node *n)
 
 /* ------------------------------------------------------------- the elements */
 
+/* fit-content and the like: as wide as what is in it, though it is no float */
+static bool is_fitted(const box *b) { return b->width.px == AUTO && b->width.pct; }
+
 /* The width of a box that takes no more than it needs. around: for per cent;
- * room: what there is for it. */
-static int fit_width(work *k, node *n, int around, int free)
+ * free: what there is for it; high: the height around it, or -1. */
+static int fit_width(work *k, node *n, int around, int free, int high)
 {
     page *p = k->p;
     const box *b = box_of(p, n);
@@ -1343,13 +1487,17 @@ static int fit_width(work *k, node *n, int around, int free)
     int w = asked(b, b->width, around, edges), min, max;
     if (is_replaced(n) && (w < 0 || is_image(n))) {
         int h;
-        own_size(p, n, LARGER(0, (is_image(n) ? around : free) - edges), &w, &h);
+        own_size(p, n, LARGER(0, (is_image(n) ? around : free) - edges), high, &w, &h);
+        if (is_image(n) && !w)
+            return 0;
         w += edges;
         return is_image(n) ? w : limit(b, b->min_w, b->max_w, w, around, edges);
     }
     if (w < 0 || b->display == D_TABLE || b->display == D_INLINE_TABLE) {
         sizes_of(p, n, k->depth, &min, &max);
-        w = LARGER(w, w >= 0 ? min : LARGER(min, SMALLER(free, max)));
+        const int fits = b->width.px == AUTO ? b->width.pct : FITS_NOT;
+        w = LARGER(w, w >= 0 || fits == FITS_SHORTEST ? min : fits == FITS_LONGEST ? max :
+                   LARGER(min, SMALLER(free, max)));
     }
     return limit(b, b->min_w, b->max_w, w, around, edges);
 }
@@ -1364,7 +1512,7 @@ static void put_box(flow *f, node *n)
               right = length_px(b->margin[RIGHT], around, 0), top = length_px(b->margin[TOP], around, 0),
               bottom = length_px(b->margin[BOTTOM], around, 0);
     const bool breaks = s->space != SPACE_NOWRAP && s->space != SPACE_PRE;
-    const int w = fit_width(f->k, n, around, around - left - right);
+    const int w = fit_width(f->k, n, around, around - left - right, f->high);
     int base;
     if (is_image(n) && !w)
         return;
@@ -1378,7 +1526,7 @@ static void put_box(flow *f, node *n)
         return;
     const int h = box_place(f->k, n, x + left, top, w, -1, f->high, &base);
     place *own = &p->places[at];
-    const face *c = face_of(s->font);
+    const face *c = face_with(s);
     own->len = p->count - at - 1;
     own->h = LARGER(0, top + h + bottom);
     own->y = b->valign == V_TOP ? c->ascent : b->valign == V_MIDDLE ? own->h / 2 + c->ascent / 3 :
@@ -1412,7 +1560,7 @@ static void place_float(flow *f, node *n)
     const int ml = length_px(b->margin[LEFT], around, 0), mr = length_px(b->margin[RIGHT], around, 0),
               mt = length_px(b->margin[TOP], around, 0), mb = length_px(b->margin[BOTTOM], around, 0);
     const bool at_left = b->floats == ALIGN_LEFT;
-    const int w = fit_width(f->k, n, around, around - ml - mr), all = w + ml + mr;
+    const int w = fit_width(f->k, n, around, around - ml - mr, f->high), all = w + ml + mr;
     int y = f->started ? f->y : f->y + f->plus + f->minus, left, right;
     if (f->started && f->p->count > f->line && all > line_right(f) - f->x - (f->space ? f->space_w : 0)) {
         if (f->waits < 8)
@@ -1514,7 +1662,7 @@ static void place_absolutes(work *k, uint32_t from, const RECT *r, bool page_its
         if (w < 0 && has_l && has_r && !is_replaced(e.n) && b->display != D_TABLE)
             w = LARGER(limit(b, b->min_w, b->max_w, free, cw, edges), edges);
         else
-            w = fit_width(k, e.n, cw, LARGER(free, 0));
+            w = fit_width(k, e.n, cw, LARGER(free, 0), ch);
         if (has_l && has_r && (b->margin[LEFT].px == AUTO || b->margin[RIGHT].px == AUTO) && w < cw - l - rr)
             x = in.left + l + (b->margin[LEFT].px != AUTO ? ml : b->margin[RIGHT].px != AUTO ?
                                cw - l - rr - w - mr : (cw - l - rr - w) / 2);
@@ -1554,6 +1702,9 @@ static void move_away(work *k, node *n, uint32_t first, int around, int high)
 
 static bool has_back(const page *p, const node *n, const box *b)
 {
+    const trim *t = trim_of(p, b);
+    if (t->image || t->mask)
+        return true;
     if (n == p->html || n == p->body)   /* the page has it already */
         return b->back != NO_COLOUR && b->back != page_back(p);
     return b->back != NO_COLOUR || b->border[TOP] || b->border[RIGHT] || b->border[BOTTOM] || b->border[LEFT] ||
@@ -1573,6 +1724,8 @@ static bool is_own(const page *p, const node *n, const box *b)
            b->display == D_ROOT || is_replaced(n) || n->name == N_button || n->name == N_fieldset;
 }
 
+static void put_item_mark(flow *f, int top, int base);
+
 static void block(flow *f, node *n)
 {
     page *p = f->p;
@@ -1583,7 +1736,8 @@ static void block(flow *f, node *n)
     const int around = f->right - f->left;
     int ml = length_px(b->margin[LEFT], around, 0);
     const int mr = length_px(b->margin[RIGHT], around, 0), l = edge(b, LEFT, around), r = edge(b, RIGHT, around);
-    const bool own = is_own(p, n, b), table = b->display == D_TABLE, fits = table || is_replaced(n);
+    const bool own = is_own(p, n, b), table = b->display == D_TABLE,
+               fits = table || is_replaced(n) || is_fitted(b);
     int w = asked(b, b->width, around, l + r);
     const uint32_t first = p->count;
     margin_add(f, length_px(b->margin[TOP], around, 0));
@@ -1603,7 +1757,7 @@ static void block(flow *f, node *n)
     }
     const int free = right - left;
     if (fits)
-        w = fit_width(f->k, n, around, free - ml - mr);
+        w = fit_width(f->k, n, around, free - ml - mr, f->high);
     else if (w < 0)
         w = LARGER(free - ml - mr, l + r);
     if (!fits)
@@ -1619,12 +1773,7 @@ static void block(flow *f, node *n)
         int base;
         commit(f);
         const int top = f->y, h = box_place(f->k, n, x, top, w, -1, f->high, &base);
-        if (f->item) {
-            const uint32_t before = p->count;
-            put_mark(f);
-            if (p->count > before)
-                p->places[before].y += top + (base >= 0 ? base : face_for(p, f->block)->ascent);
-        }
+        put_item_mark(f, top, base);
         f->y = top + h;
         if (base >= 0) {
             f->base = top + base;
@@ -1799,6 +1948,7 @@ static void child(flow *f, node *n)
         put_box(f, n);
         break;
     case D_INLINE_BLOCK: case D_INLINE_FLEX: case D_INLINE_GRID: case D_INLINE_TABLE:
+    case D_CELL:                        /* with something else beside it */
         put_box(f, n);
         break;
     case D_CONTENTS:
@@ -1812,8 +1962,43 @@ static void child(flow *f, node *n)
     }
 }
 
+static int table_place(work *k, node *t, int x, int y, int w, int least, int *base);
+
+/* The mark of a list item before a box of its own; base: where the box has its text */
+static void put_item_mark(flow *f, int top, int base)
+{
+    page *p = f->p;
+    const uint32_t before = p->count;
+    if (!f->item)
+        return;
+    put_mark(f);
+    if (p->count > before)
+        p->places[before].y += top + (base >= 0 ? base : face_for(p, f->block)->ascent);
+}
+
+static void __attribute__((noinline)) cells(flow *f, node *n)
+{
+    int min, max, left, right, base;
+    end_line(f);
+    commit(f);
+    table_sizes(f->p, n, f->k->depth, &min, &max);
+    sides(f, f->y, 1, &left, &right);
+    const int top = f->y;
+    f->y += table_place(f->k, n, left, top, LARGER(min, SMALLER(max, right - left)), 0, &base);
+    put_item_mark(f, top, base);
+    if (base >= 0) {
+        f->base = top + base;
+        f->first_base = f->first_base < 0 ? f->base : f->first_base;
+    }
+    f->line = f->p->count;
+}
+
 static void children(flow *f, node *n)
 {
+    if (is_tabular(f->p, n)) {
+        cells(f, n);
+        return;
+    }
     for (node *c = child_first(n); c; c = child_next(n, c))
         child(f, c);
 }
@@ -2042,10 +2227,10 @@ static int flex_column(work *k, node *n, items *of, int x, int y, int w, int hig
         if (text)
             o->cross = LARGER(free, 1);
         else if (put == PUT_STRETCH && !(o->autos & (1 << LEFT | 1 << RIGHT)) && c->width.px == AUTO &&
-                 !is_replaced(o->n))
+                 !c->width.pct && !is_replaced(o->n))
             o->cross = limit(c, c->min_w, c->max_w, LARGER(free, 0), w, edge(c, LEFT, w) + edge(c, RIGHT, w));
         else
-            o->cross = fit_width(k, o->n, w, LARGER(free, 0));
+            o->cross = fit_width(k, o->n, w, LARGER(free, 0), -1);
         o->main = -1;
         grow += o->grow;
         autos += ((o->autos >> TOP) & 1) + ((o->autos >> BOTTOM) & 1);
@@ -2165,7 +2350,7 @@ static int flex_place(work *k, node *n, int x, int y, int w, int high, int least
         if (basis >= 0)
             o->main = basis;
         else if (is_replaced(o->n))
-            o->main = fit_width(k, o->n, w, w);
+            o->main = fit_width(k, o->n, w, w, -1);
         else if (own >= 0)
             o->main = own;
         o->least = low >= 0 ? low : overflow_of(p, o->n, c) ? edges : own >= 0 ? SMALLER(min, own) :
@@ -2263,6 +2448,18 @@ static bool grid_find(page *p, uint8_t **busy, int *rows, int columns, item *o, 
     return true;
 }
 
+/* What it wants of its column; what can be scrolled takes any width */
+static void grid_item_sizes(work *k, node *n, int w, int *min, int *max)
+{
+    page *p = k->p;
+    const box *c = box_of(p, n);
+    sizes_of(p, n, k->depth, min, max);
+    if (n->type == ELEMENT && c->width.px == AUTO && overflow_of(p, n, c)) {
+        const int edges = edge(c, LEFT, w) + edge(c, RIGHT, w);
+        *min = SMALLER(*min, LARGER(asked(c, c->min_w, w, edges), edges));
+    }
+}
+
 static int grid_place(work *k, node *n, int x, int y, int w, int high, int least, int *base)
 {
     page *p = k->p;
@@ -2326,9 +2523,34 @@ static int grid_place(work *k, node *n, int x, int y, int w, int high, int least
         int min, max;
         if (o->cols > 1 || t[o->col].kind == TRACK_FIXED)
             continue;
-        sizes_of(p, o->n, k->depth, &min, &max);
+        grid_item_sizes(k, o->n, w, &min, &max);
         t[o->col].min = LARGER(t[o->col].min, min + sides_w);
         t[o->col].max = LARGER(t[o->col].max, max + sides_w);
+    }
+    for (int i = 0; i < of.count; i++) {        /* over several: what those lack */
+        item *o = &of.all[i];
+        const int end = SMALLER(o->col + o->cols, columns);
+        int min, max, open = 0;
+        for (int c = o->col; c < end && o->cols > 1; c++)
+            open = t[c].kind == TRACK_SHARE ? -MAX_COLUMNS : open + (t[c].kind == TRACK_AUTO);
+        if (open <= 0)
+            continue;
+        grid_item_sizes(k, o->n, w, &min, &max);
+        min += o->margin[LEFT] + o->margin[RIGHT] - (o->cols - 1) * gap;
+        max += o->margin[LEFT] + o->margin[RIGHT] - (o->cols - 1) * gap;
+        for (int c = o->col; c < end; c++) {
+            min -= t[c].kind == TRACK_FIXED ? t[c].size : t[c].min;
+            max -= t[c].kind == TRACK_FIXED ? t[c].size : t[c].max;
+        }
+        for (int c = o->col; c < end; c++)
+            if (t[c].kind == TRACK_AUTO) {
+                const int a = LARGER(min, 0) / open, z = LARGER(max, 0) / open;
+                t[c].min += a;
+                t[c].max += z;
+                min -= a;
+                max -= z;
+                open--;
+            }
     }
     for (int i = 0; i < columns; i++) {
         track *o = &t[i];
@@ -2403,15 +2625,18 @@ static int grid_place(work *k, node *n, int x, int y, int w, int high, int least
                     width += t[c].size;
             const box *c = box_of(p, o->n);
             const int free = LARGER(width - o->margin[LEFT] - o->margin[RIGHT], 0);
+            const int put = o->n->type == ELEMENT && c->self_x != PUT_AUTO ? c->self_x : b->items_x;
             o->main = free;
-            if (o->n->type == ELEMENT && (c->width.px != AUTO || o->autos & (1 << LEFT | 1 << RIGHT) ||
-                                          is_replaced(o->n)))
-                o->main = fit_width(k, o->n, width, free);
+            if (o->n->type == ELEMENT && (c->width.px != AUTO || is_fitted(c) || o->autos & (1 << LEFT | 1 << RIGHT) ||
+                                          is_replaced(o->n) || (put != PUT_AUTO && put != PUT_STRETCH)))
+                o->main = fit_width(k, o->n, width, free, -1);
             else if (o->n->type == ELEMENT)
                 o->main = limit(c, c->min_w, c->max_w, free, width, edge(c, LEFT, width) + edge(c, RIGHT, width));
             o->at = left + o->margin[LEFT];
             if (free > o->main)
-                o->at += o->autos & 1 << LEFT ? o->autos & 1 << RIGHT ? (free - o->main) / 2 : free - o->main : 0;
+                o->at += o->autos & 1 << LEFT ? o->autos & 1 << RIGHT ? (free - o->main) / 2 : free - o->main :
+                         o->autos & 1 << RIGHT ? 0 : put == PUT_CENTER ? (free - o->main) / 2 :
+                         put == PUT_END ? free - o->main : 0;
             const item one = *o;                /* those of the row next to each other */
             of.all[i] = of.all[count];
             of.all[count] = one;
@@ -2633,10 +2858,20 @@ static void table_measure(page *p, node *t, column *c, int count, int depth, int
                 if (cell->x->cols == span)
                     spread(&c[cell->x->col], span, spacing, cell->x->min, cell->x->max);
     *min = *max = 2 * outside + (count - 1) * spacing;
+    int percent = 0, others = 0, want = 0;
     for (i = 0; i < count; i++) {
         *min += c[i].min;
         *max += c[i].max;
+        percent += c[i].percent;
+        if (c[i].percent)               /* so wide that this column has room in its part */
+            want = LARGER(want, (int)SMALLER((int64_t)c[i].max * 10000 / c[i].percent, WIDEST));
+        else
+            others += c[i].max;
     }
+    if (percent && others)
+        want = percent >= 10000 ? WIDEST :
+               LARGER(want, (int)SMALLER((int64_t)others * 10000 / (10000 - percent), WIDEST));
+    *max = LARGER(*max, want + 2 * outside + (count - 1) * spacing);
 }
 
 static void table_sizes(page *p, node *t, int depth, int *min, int *max)
@@ -2792,18 +3027,20 @@ static int table_place(work *k, node *t, int x, int y, int w, int least, int *ba
             m->bottom = top + h;
             if (base && *base < 0 && own >= 0)
                 *base = top + own - top_of_all;
+            const int asks = top + asked_height(p, cell);
             if (m->rows > 1 && opened < count) {
                 c[opened].open = cell;
                 c[opened++].rows = m->rows;
             } else {
-                bottom = LARGER(bottom, m->bottom);
+                bottom = LARGER(bottom, LARGER(m->bottom, asks));
             }
         }
         /* Those from above that end here */
         const bool more = next_row(p, t, row) != NULL;
         for (int i = 0; i < opened; i++)
             if (c[i].rows == 1 || !more)
-                bottom = LARGER(bottom, c[i].open->x->bottom);
+                bottom = LARGER(bottom, LARGER(c[i].open->x->bottom,
+                                               c[i].open->x->top + asked_height(p, c[i].open)));
         for (node *cell = NULL; (cell = next_cell(p, row, cell)) != NULL; )
             if (cell->x->rows <= 1)
                 cell_finish(k, cell, bottom);
@@ -2844,6 +3081,52 @@ static int table_place(work *k, node *t, int x, int y, int w, int least, int *ba
 
 /* n with its edges at x, y, w wide; h: as high, or -1: as it comes. high: the
  * height around it, for per cent. How high it has become; base: of its text. */
+static void put_dots(page *p, place *at, int right)
+{
+    const face *c = face_for(p, at->n);
+    const int dots = 3 * c->width['.'];
+    int w = text_width(c, at->text, at->len);
+    while (at->len && at->x + w + dots > right)
+        w -= c->width[(uint8_t)at->text[--at->len]];
+    while (at->len && at->text[at->len - 1] == ' ')
+        w -= c->width[(uint8_t)at->text[--at->len]];
+    at->w = w + dots;
+    at->extra = 1;
+}
+
+/* text-overflow and line-clamp: what of the block's own text is not shown, and
+ * "..." where it ends. The height of what remains. */
+static int shorten(page *p, node *n, uint32_t from, int y, int right, int h)
+{
+    const box *b = box_of(p, n);
+    int lines = 0, low = y;             /* where the line begins that comes next */
+    place *last = NULL;
+    for (uint32_t i = from; i < p->count; i = beyond_place(p, i)) {
+        place *at = &p->places[i];
+        if (at->kind != P_TEXT)
+            continue;
+        const node *up = at->n->parent;
+        while (up && up != n && box_of(p, up)->display == D_INLINE)
+            up = up->parent;
+        const style *s = style_of(p, at->n);
+        const face *c = face_with(s);
+        const int half = (line_of(s, c) - c->height) / 2;
+        if (at->y - half >= low) {
+            if (b->most_lines && lines == b->most_lines) {
+                if (last)
+                    put_dots(p, last, right);
+                return SMALLER(h, low - y);
+            }
+            lines++;
+        }
+        low = LARGER(low, at->y + c->height + half);
+        if (up == n && b->dots && at->x + at->w > right && at->x < right)
+            put_dots(p, at, right);
+        last = at;
+    }
+    return h;
+}
+
 static int box_place(work *k, node *n, int x, int y, int w, int h, int high, int *base)
 {
     page *p = k->p;
@@ -2855,6 +3138,9 @@ static int box_place(work *k, node *n, int x, int y, int w, int h, int high, int
     const int l = edge(b, LEFT, w), r = edge(b, RIGHT, w), t = edge(b, TOP, w), d = edge(b, BOTTOM, w);
     const int cx = x + l, cy = y + t, cw = LARGER(w - l - r, 0), overflow = overflow_of(p, n, b);
     int want = h >= 0 ? h : is_image(n) ? -1 : asked(b, b->height, high, t + d);
+    const bool shaped = want < 0 && trim_of(p, b)->ratio && !is_replaced(n);      /* aspect-ratio */
+    if (shaped)
+        want = b->whole ? w * 1000 / trim_of(p, b)->ratio : cw * 1000 / trim_of(p, b)->ratio + t + d;
     const int least = h >= 0 ? 0 : LARGER(0, limit(b, b->min_h, b->max_h, 0, high, t + d) - t - d);
     const bool back = has_back(p, n, b) && place_add(p, P_BACK, n, x, y, w, 0) != NULL;
     const bool table = b->display == D_TABLE || b->display == D_INLINE_TABLE, field = !is_image(n) && is_replaced(n);
@@ -2863,18 +3149,18 @@ static int box_place(work *k, node *n, int x, int y, int w, int h, int high, int
     if (k->depth > nest) {
         c = 0;
     } else if (is_image(n)) {
-        const picture *pic = n->x->img->pic && n->x->img->pic->state == PIC_GOOD ? n->x->img->pic : NULL;
-        int iw;
-        own_size(p, n, cw, &iw, &c);
+        int iw, own_w, own_h;
+        const float ratio = natural(p, n, &own_w, &own_h);
+        own_size(p, n, cw, high, &iw, &c);
         if (h >= 0)
             c = LARGER(0, h - t - d);
-        else if (pic && iw < cw && b->height.px == AUTO)
-            c = LARGER(1, (int)((int64_t)cw * pic->h / pic->w));
+        else if (ratio > 0 && iw && iw < cw && b->height.px == AUTO)
+            c = by_ratio(cw, 1 / ratio);
         if (cw && c)
             place_add(p, P_IMAGE, n, cx, cy, cw, c);
     } else if (field) {
         int fw;
-        own_size(p, n, cw, &fw, &c);
+        own_size(p, n, cw, high, &fw, &c);
     } else if (table) {
         c = table_place(k, n, cx, cy, cw, want >= 0 ? want - t - d : least, &own);
     } else if (b->display == D_FLEX || b->display == D_INLINE_FLEX) {
@@ -2885,9 +3171,13 @@ static int box_place(work *k, node *n, int x, int y, int w, int h, int high, int
                        want >= 0 ? want - t - d : least, &own);
     } else {
         c = flow_place(k, n, cx, cy, cw, want >= 0 ? want - t - d : -1, &own);
+        if (overflow == FLOW_HIDDEN && (b->dots || b->most_lines))
+            c = shorten(p, n, first + back, cy, cx + cw, c);
     }
     k->depth--;
-    int total = want >= 0 ? want : c + t + d;
+    /* A cell is as high as its row; how high that is at least, table_place() knows */
+    int total = shaped && overflow == FLOW_VISIBLE ? LARGER(want, c + t + d) :
+                want >= 0 && b->display != D_CELL ? want : c + t + d;
     if (h < 0 && !is_image(n))
         total = limit(b, b->min_h, b->max_h, total, high, t + d);
     if (table || overflow == FLOW_SCROLL)
@@ -2932,6 +3222,8 @@ static int box_place(work *k, node *n, int x, int y, int w, int h, int high, int
     return total;
 }
 
+static void backs_find(page *p);
+
 /* ---------------------------------------------------------------- the page */
 
 /* An image, whose place depends on the page, may have another now */
@@ -2971,6 +3263,7 @@ void page_layout(page *p, HDC dc, int width, int height)
     place_absolutes(&k, 0, &all, true);
     pool_put(p->mem, k.queue);
 
+    backs_find(p);
     const uint32_t bands = p->count / BAND + 1;
     band *more = (band *)pool_resize(p->mem, p->bands, bands * sizeof(band));
     if (more)
@@ -3017,6 +3310,19 @@ void node_rect(page *p, const node *n, RECT *r)
     r->top = n->py;
     r->right = n->px + LARGER(n->pw, 0);
     r->bottom = n->py + n->ph;
+    /* An inline element that has only boxes in it */
+    for (const node *c = n->pw < 0 ? next_node(n, n) : NULL; c; ) {
+        const box *b = c->type == ELEMENT ? box_of(p, c) : NULL;
+        const bool skips = b && (b->display == D_NONE || is_out(b)), counts = b && !skips && c->pw > 0;
+        if (counts) {
+            const RECT box = { c->px, c->py, c->px + c->pw, c->py + c->ph };
+            if (r->right == r->left)
+                *r = box;
+            else
+                UnionRect(r, r, &box);
+        }
+        c = counts || skips ? next_beyond(n, c) : next_node(n, c);
+    }
 }
 
 /* ----------------------------------------------------------------- drawing */
@@ -3026,7 +3332,7 @@ static void fill(HDC dc, int x, int y, int w, int h, COLORREF c)
     const RECT r = { x, y, x + w, y + h };
     if (w <= 0 || h <= 0)
         return;
-    SetBkColor(dc, c);
+    SetBkColor(dc, colours_solid(c));
     ExtTextOut(dc, x, y, ETO_OPAQUE, &r, NULL, 0, NULL);
 }
 
@@ -3043,6 +3349,15 @@ static void frame(HDC dc, int x, int y, int w, int h, COLORREF light, COLORREF d
 #define BLACK   RGB(0, 0, 0)
 #define WHITE   RGB(255, 255, 255)
 
+static void text_out(HDC dc, const face *f, int x, int y, const char *t, uint32_t len)
+{
+    if (f->apart)
+        SetTextCharacterExtra(dc, f->apart);
+    TextOut(dc, x, y, t, (int)len);
+    if (f->apart)
+        SetTextCharacterExtra(dc, 0);
+}
+
 /* No longer than the width, and nothing outside of it */
 static void put_label(HDC dc, const face *f, const char *t, int x, int y, int w, COLORREF c)
 {
@@ -3052,7 +3367,7 @@ static void put_label(HDC dc, const face *f, const char *t, int x, int y, int w,
         used += f->width[(uint8_t)t[n++]];
     SetTextColor(dc, c);
     SelectObject(dc, f->font);
-    TextOut(dc, x, y, t, (int)n);
+    text_out(dc, f, x, y, t, n);
 }
 
 /* The box around it is drawn already */
@@ -3060,7 +3375,7 @@ static void draw_field(page *p, HDC dc, const place *at, int x, int y)
 {
     field *f = at->n->x ? at->n->x->f : NULL;
     const style *s = &p->styles[at->style];
-    const face *c = face_of(s->font);
+    const face *c = face_with(s);
     const int w = at->w, h = at->h, line = y + (h - c->height) / 2;
     if (!f)
         return;
@@ -3146,7 +3461,7 @@ static void draw_field(page *p, HDC dc, const place *at, int x, int y)
 static void draw_link(const page *p, HDC dc, const place *at, int x, int y)
 {
     char text[200];
-    const face *c = face_of(p->styles[at->style].font);
+    const face *c = face_with(&p->styles[at->style]);
     const uint32_t len = label_text(image_text(at->n), text, sizeof(text));
     const int line = y + (at->h - c->height) / 2;
     if (!len)
@@ -3165,19 +3480,293 @@ static COLORREF shade(COLORREF c, bool light)
     return to;
 }
 
-static void draw_box(const page *p, HDC dc, const place *at, int x, int y)
+/* part of 255 of `to`, the rest is `from` */
+static COLORREF mixed(COLORREF from, COLORREF to, int part)
+{
+    COLORREF c = 0;
+    for (int i = 0; i < 24; i += 8) {
+        const int a = (int)(from >> i & 255), b = (int)(to >> i & 255);
+        c |= (COLORREF)(a + ((b - a) * part + (b < a ? -127 : 127)) / 255) << i;
+    }
+    return c;
+}
+
+/* The colour of its text, with its opacity */
+static COLORREF ink(const style *s) { return s->seen > 250 ? s->colour : mixed(s->back, s->colour, s->seen); }
+
+/* ---- rounded corners ---- */
+
+typedef struct corners { int x[4], y[4]; bool any; } corners;       /* the radii; from the top left by the clock */
+
+static void corners_of(const trim *t, int w, int h, corners *c)
+{
+    c->any = false;
+    for (int i = 0; i < 4; i++) {
+        const int r = t->radius[i];
+        c->x[i] = r > 200 ? w * (r - 200) / 100 : SMALLER(r, w / 2);
+        c->y[i] = r > 200 ? h * (r - 200) / 100 : SMALLER(r, h / 2);
+        if (r <= 200)
+            c->x[i] = c->y[i] = SMALLER(c->x[i], c->y[i]);
+        if (c->x[i] < 1 || c->y[i] < 1)
+            c->x[i] = c->y[i] = 0;
+        c->any = c->any || c->x[i];
+    }
+}
+
+/* How far from the side the shape begins at the height v (of the row's upper
+ * edge), in 1/16 of a pixel */
+static int inset(const corners *c, int h, int v, bool right)
+{
+    const int above = right ? 1 : 0, below = right ? 2 : 3;
+    const int i = v < c->y[above] ? above : v > h - c->y[below] ? below : -1;
+    if (i < 0)
+        return 0;
+    const float u = (float)(i == above ? c->y[i] - v : v - h + c->y[i]) / (float)c->y[i];
+    return (int)((float)c->x[i] * 16 * (1 - (float)sqrt((double)(1 - u * u))) + 0.5f);
+}
+
+/* One side of a row: the pixels of the edge, and the first one that is all
+ * inside. from, to: 1/16; turn: 1 from the left, -1 from the right. */
+static int smooth_edge(HDC dc, int x, int y, int turn, int from, int to, COLORREF c, COLORREF under, bool mix)
+{
+    const int low = SMALLER(from, to), high = LARGER(from, to);
+    int i = low >> 4;
+    for (; i * 16 < high; i++) {
+        const int part = high - low < 16 ? 255 * (16 - ((low + high) / 2 - i * 16)) / 16 :
+                         255 * (i * 16 + 8 - low) / (high - low);
+        if (part > (mix ? 12 : 127))
+            fill(dc, x + (turn > 0 ? i : -i - 1), y, 1, 1, mix && part < 243 ? mixed(under, c, SMALLER(part, 255)) : c);
+    }
+    return i;
+}
+
+/* The shape in one colour; thick: only its edge, so wide; 0 all of it */
+static void round_fill(HDC dc, int x, int y, int w, int h, const corners *c, int thick, COLORREF colour,
+                       COLORREF under, bool mix)
+{
+    const int top = LARGER(LARGER(c->y[0], c->y[1]), thick), low = LARGER(LARGER(c->y[2], c->y[3]), thick);
+    corners in = *c;
+    for (int i = 0; i < 4; i++) {
+        in.x[i] = LARGER(0, c->x[i] - thick);
+        in.y[i] = LARGER(0, c->y[i] - thick);
+        if (!in.x[i] || !in.y[i])
+            in.x[i] = in.y[i] = 0;
+    }
+    for (int row = 0; row < h; row++) {
+        if (row == top && row < h - low) {      /* the straight part at once */
+            const int n = h - low - row;
+            fill(dc, x, y + row, thick ? thick : w, n, colour);
+            if (thick)
+                fill(dc, x + w - thick, y + row, thick, n, colour);
+            row += n - 1;
+            continue;
+        }
+        const int l = smooth_edge(dc, x, y + row, 1, inset(c, h, row, false), inset(c, h, row + 1, false), colour,
+                                  under, mix);
+        const int r = smooth_edge(dc, x + w, y + row, -1, inset(c, h, row, true), inset(c, h, row + 1, true), colour,
+                                  under, mix);
+        if (!thick || row < thick || row >= h - thick) {
+            fill(dc, x + l, y + row, w - l - r, 1, colour);
+            continue;
+        }
+        const int v = row - thick, il = thick + LARGER(inset(&in, h - 2 * thick, v, false),
+                                                       inset(&in, h - 2 * thick, v + 1, false)) / 16,
+                  ir = thick + LARGER(inset(&in, h - 2 * thick, v, true), inset(&in, h - 2 * thick, v + 1, true)) / 16;
+        if (il + ir >= w) {
+            fill(dc, x + l, y + row, w - l - r, 1, colour);
+        } else {
+            fill(dc, x + l, y + row, LARGER(il, l + 1) - l, 1, colour);
+            fill(dc, x + w - LARGER(ir, r + 1), y + row, LARGER(ir, r + 1) - r, 1, colour);
+        }
+    }
+}
+
+/* What is outside of the shape, over a picture */
+static void round_cut(HDC dc, int x, int y, int w, int h, const corners *c, COLORREF under)
+{
+    for (int row = 0; row < h; row++) {
+        if (row == LARGER(c->y[0], c->y[1]))
+            row = LARGER(row, h - LARGER(c->y[2], c->y[3]));
+        if (row >= h)
+            break;
+        const int l = (inset(c, h, row, false) + inset(c, h, row + 1, false) + 16) / 32,
+                  r = (inset(c, h, row, true) + inset(c, h, row + 1, true) + 16) / 32;
+        fill(dc, x, y + row, l, 1, under);
+        fill(dc, x + w - r, y + row, r, 1, under);
+    }
+}
+
+/* ---- pictures behind something ---- */
+
+static backdrop *back_find(page *p, name image)
+{
+    for (uint32_t i = 0; i < p->back_count; i++)
+        if (p->backs[i].image == image)
+            return &p->backs[i];
+    return NULL;
+}
+
+/* The size of the picture in a box of w x h */
+static void back_size(const trim *t, const picture *q, int w, int h, int *to_w, int *to_h)
+{
+    float ratio = q->w && q->h ? (float)q->w / (float)q->h : q->ratio;
+    int a = q->w, b = q->h, fit = t->back_fit;
+    if (!a && !b) {
+        a = w;
+        b = h;
+        fit = fit == BACK_AUTO && ratio > 0 ? BACK_CONTAIN : fit;
+    } else if (!a || !b) {
+        a = a ? a : ratio > 0 ? by_ratio(b, ratio) : w;
+        b = b ? b : ratio > 0 ? by_ratio(a, 1 / ratio) : h;
+    }
+    ratio = ratio > 0 ? ratio : (float)a / (float)b;
+    if (fit == BACK_COVER || fit == BACK_CONTAIN) {
+        const bool wide = (float)h * ratio > (float)w;      /* as high as the box, it is wider */
+        a = wide == (fit == BACK_COVER) ? by_ratio(h, ratio) : w;
+        b = wide == (fit == BACK_COVER) ? h : by_ratio(w, 1 / ratio);
+    } else if (fit == BACK_SIZE) {
+        const int x = length_px(t->back_w, w, -1), y = length_px(t->back_h, h, -1);
+        a = x >= 0 ? x : y >= 0 ? by_ratio(y, ratio) : a;
+        b = y >= 0 ? y : x >= 0 ? by_ratio(x, 1 / ratio) : b;
+    }
+    *to_w = a;
+    *to_h = b;
+}
+
+static void draw_back(page *p, HDC dc, const node *n, const trim *t, const RECT *area, const RECT *clip)
+{
+    const style *s = style_of(p, n);
+    const int w = area->right - area->left, h = area->bottom - area->top;
+    const char *const text = name_text(p, t->image);
+    RECT seen;
+    gradient g;
+    int tw, th;
+    if (!IntersectRect(&seen, area, clip))
+        return;
+    if (!t->mask && is_gradient(text)) {
+        if (gradient_read(text, w, h, &g))
+            gradient_draw(dc, &g, area, &seen);
+        return;
+    }
+    const backdrop *b = back_find(p, t->mask ? t->mask : t->image);
+    picture *const q = b ? b->pic : NULL;
+    if (!q || q->state != PIC_GOOD || (t->mask && !q->text))
+        return;
+    back_size(t, q, w, h, &tw, &th);
+    if (tw <= 0 || th <= 0)
+        return;
+    const COLORREF back = n->parent ? style_of(p, n->parent)->back : s->back;
+    if (t->mask) {                      /* in the middle, whatever it says */
+        const int fit = SMALLER(tw, w);
+        th = LARGER(1, (int)((int64_t)th * fit / tw));
+        picture_draw(dc, q, area->left + (w - fit) / 2, area->top + (h - th) / 2, fit, th,
+                     box_of(p, n)->back | PICTURE_TINT, back);
+        return;
+    }
+    const int x = area->left + length_px(t->back_x, 0, 0) + share(t->back_x.pct, w - tw),
+              y = area->top + length_px(t->back_y, 0, 0) + share(t->back_y.pct, h - th);
+    const int saved = SaveDC(dc);
+    IntersectClipRect(dc, area->left, area->top, area->right, area->bottom);
+    if (t->repeat)
+        picture_tile(dc, q, &seen, x, y, tw, th, t->repeat & 1, t->repeat & 2, s->colour, back);
+    else
+        picture_draw(dc, q, x, y, tw, th, s->colour, back);
+    RestoreDC(dc, saved);
+    if (t->veil)
+        veil_draw(dc, t->veil, area, &seen);
+}
+
+static void turned_fill(HDC dc, const RECT *all, int turn, int x, int y, int w, int h, COLORREF c)
+{
+    const float a = (float)turn * 0.0174532925f, s = (float)sin((double)a), k = (float)cos((double)a);
+    const float mx = (float)(all->left + all->right) / 2, my = (float)(all->top + all->bottom) / 2;
+    POINT at[4];
+    if (w <= 0 || h <= 0)
+        return;
+    for (int i = 0; i < 4; i++) {
+        const float dx = (float)(x + (i == 1 || i == 2 ? w : 0)) - mx, dy = (float)(y + (i > 1 ? h : 0)) - my;
+        const float to_x = mx + dx * k - dy * s, to_y = my + dx * s + dy * k;
+        at[i].x = (int)(to_x + (to_x < 0 ? -0.5f : 0.5f));
+        at[i].y = (int)(to_y + (to_y < 0 ? -0.5f : 0.5f));
+    }
+    const HBRUSH brush = CreateSolidBrush(colours_solid(c));
+    const HGDIOBJ pen_was = SelectObject(dc, GetStockObject(NULL_PEN)), brush_was = SelectObject(dc, brush);
+    Polygon(dc, at, 4);
+    SelectObject(dc, brush_was);
+    SelectObject(dc, pen_was);
+    DeleteObject(brush);
+}
+
+/* Lines and corners that are turned: crosses and arrows are made of them */
+static void draw_turned(HDC dc, const box *b, const RECT *r, int turn)
+{
+    const int w = r->right - r->left, h = r->bottom - r->top;
+    if (b->back != NO_COLOUR)
+        turned_fill(dc, r, turn, r->left, r->top, w, h, b->back);
+    turned_fill(dc, r, turn, r->left, r->top, w, b->border[TOP], b->border_colour[TOP]);
+    turned_fill(dc, r, turn, r->left, r->bottom - b->border[BOTTOM], w, b->border[BOTTOM], b->border_colour[BOTTOM]);
+    turned_fill(dc, r, turn, r->left, r->top, b->border[LEFT], h, b->border_colour[LEFT]);
+    turned_fill(dc, r, turn, r->right - b->border[RIGHT], r->top, b->border[RIGHT], h, b->border_colour[RIGHT]);
+}
+
+static void draw_box(page *p, HDC dc, const place *at, int x, int y, const RECT *clip)
 {
     if (at->style >= p->box_count)
         return;
     const box *b = &p->boxes[at->style];
-    const int w = at->w, h = at->h, top = SMALLER((int)b->border[TOP], h), low = SMALLER((int)b->border[BOTTOM], h - top);
+    const trim *t = trim_of(p, b);
+    const int w = at->w, h = at->h, top = SMALLER((int)b->border[TOP], h),
+              low = SMALLER((int)b->border[BOTTOM], h - top);
     const bool raised = b->border_kind >= BORDER_OUT;
-    if (b->back != NO_COLOUR)
-        fill(dc, x, y, w, h, b->back);
+    const style *up = at->n->parent ? style_of(p, at->n->parent) : style_of(p, at->n);
+    const bool known = !(up->on & ON_PICTURE);  /* the colour behind it is */
+    const RECT area = { x, y, x + w, y + h };
+    corners round;
+    if (t->turn && !t->image && !t->mask && ((w <= 64 && h <= 64) || !at->n->first)) {
+        draw_turned(dc, b, &area, t->turn);
+        return;
+    }
+    corners_of(t, w, h, &round);
     COLORREF c[4];
-    for (int i = 0; i < 4; i++)
+    bool even = b->border[TOP] > 0 && !raised;          /* the border is the same all around */
+    for (int i = 0; i < 4; i++) {
         c[i] = raised ? shade(b->border_colour[i], (i == TOP || i == LEFT) == (b->border_kind == BORDER_OUT)) :
                b->border_colour[i];
+        even = even && b->border[i] == b->border[TOP] && c[i] == c[TOP];
+    }
+    const int thick = round.any && even && top + low < h ? top : 0;
+    if (b->back != NO_COLOUR && !t->mask) {
+        if (t->see) {
+            RECT seen;
+            if (IntersectRect(&seen, &area, clip))
+                veil_draw(dc, (uint32_t)t->see << 24 | b->back, &area, &seen);
+        } else if (!round.any) {
+            fill(dc, x, y, w, h, b->back);
+        } else if (thick) {
+            corners in;
+            round_fill(dc, x, y, w, h, &round, 0, c[TOP], up->back, known);
+            for (int i = 0; i < 4; i++) {
+                in.x[i] = LARGER(0, round.x[i] - thick);
+                in.y[i] = LARGER(0, round.y[i] - thick);
+            }
+            round_fill(dc, x + thick, y + thick, w - 2 * thick, h - 2 * thick, &in, 0, b->back, c[TOP], true);
+        } else {
+            round_fill(dc, x, y, w, h, &round, 0, b->back, up->back, known);
+        }
+    }
+    if (t->image || t->mask) {
+        const bool whole = at->n == p->html || at->n == p->body;
+        const RECT in = { x + (whole ? 0 : b->border[LEFT]), y + (whole ? 0 : top),
+                          x + w - (whole ? 0 : b->border[RIGHT]), y + h - (whole ? 0 : low) };
+        draw_back(p, dc, at->n, t, &in, clip);
+        if (round.any && known && !t->mask)
+            round_cut(dc, x, y, w, h, &round, up->back);
+    }
+    if (thick) {
+        if (b->back == NO_COLOUR || t->see || t->image)
+            round_fill(dc, x, y, w, h, &round, thick, c[TOP], up->back, known);
+        return;
+    }
     fill(dc, x, y, w, top, c[TOP]);
     fill(dc, x, y + h - low, w, low, c[BOTTOM]);
     for (int i = 0; i < b->border[LEFT] && i < w; i++) {        /* they meet at an angle */
@@ -3190,24 +3779,144 @@ static void draw_box(const page *p, HDC dc, const place *at, int x, int y)
     }
 }
 
-static void draw_image(const page *p, HDC dc, const place *at, int x, int y)
+static void draw_image(page *p, HDC dc, const place *at, int x, int y)
 {
     const image *m = at->n->x ? at->n->x->img : NULL;
     const style *s = &p->styles[at->style];
+    const trim *t = trim_of(p, box_of(p, at->n));
     char text[200];
     if (!m)
         return;
     if (m->pic && m->pic->state == PIC_GOOD) {
-        picture_draw(dc, m->pic, x, y, at->w, at->h);
+        int w = at->w, h = at->h, saved = 0;
+        corners round;
+        if (t->object_fit && at->n->name != N_svg) {
+            int own_w, own_h;
+            natural(p, at->n, &own_w, &own_h);
+            const float ratio = own_w && own_h ? (float)own_w / (float)own_h : m->pic->ratio;
+            if (ratio > 0) {
+                const bool wide = (float)h * ratio > (float)w;
+                w = wide == (t->object_fit == FIT_COVER) ? by_ratio(at->h, ratio) : at->w;
+                h = wide == (t->object_fit == FIT_COVER) ? at->h : by_ratio(at->w, 1 / ratio);
+                saved = SaveDC(dc);
+                IntersectClipRect(dc, x, y, x + at->w, y + at->h);
+            }
+        }
+        picture_draw(dc, m->pic, x + (at->w - w) * t->object_x / 100, y + (at->h - h) * t->object_y / 100, w, h,
+                     s->colour,
+                     s->back | (s->on & ON_PICTURE ? 0 : (uint32_t)(255 - s->seen) << 24));
+        if (saved)
+            RestoreDC(dc, saved);
+        corners_of(t, at->w, at->h, &round);
+        if (round.any && !(s->on & ON_PICTURE))
+            round_cut(dc, x, y, at->w, at->h, &round, at->n->parent ? style_of(p, at->n->parent)->back : s->back);
         return;
     }
-    if (at->w < 6 || at->h < 6)
+    if (at->w < 6 || at->h < 6 || at->n->name == N_svg)
         return;
     frame(dc, x, y, at->w, at->h, LIGHT, LIGHT);
-    const face *c = face_of(s->font);
+    const face *c = face_with(s);
     if (label_text(image_text(at->n), text, sizeof(text)) && at->h >= c->height)
         put_label(dc, c, text, x + 4, y + (at->h > c->height + 8 ? 4 : (at->h - c->height) / 2),
-                  at->w - 6, s->colour);
+                  at->w - 6, ink(s));
+}
+
+/* What the last layout has with a picture behind it */
+static void backs_find(page *p)
+{
+    for (uint32_t i = 0; i < p->back_count; i++)
+        p->backs[i].here = false;
+    for (uint32_t i = 0; i < p->count; i++) {
+        place *at = &p->places[i];
+        if (at->kind != P_BACK || at->style >= p->box_count)
+            continue;
+        const trim *t = trim_of(p, &p->boxes[at->style]);
+        const name image = t->mask ? t->mask : t->image;
+        if (image && (at->n == p->html || at->n == p->body)) {      /* it is behind all of the page */
+            at->x = at->y = 0;
+            at->w = LARGER(p->root->pw, p->view);
+            at->h = LARGER(p->height, p->view_h);
+        }
+        if (!image || is_gradient(name_text(p, image)))
+            continue;
+        backdrop *b = back_find(p, image);
+        if (!b) {
+            if (p->back_count == p->back_room) {
+                const uint32_t room = p->back_room ? p->back_room * 2 : 16;
+                backdrop *more = (backdrop *)pool_resize(p->mem, p->backs, room * sizeof(backdrop));
+                if (!more)
+                    return;
+                p->backs = more;
+                p->back_room = room;
+            }
+            b = &p->backs[p->back_count++];
+            memset(b, 0, sizeof(*b));
+            b->image = image;
+            p->pictures_new = true;
+        }
+        int w = 0, h = 0;
+        if (t->back_fit == BACK_COVER || t->back_fit == BACK_CONTAIN) {
+            w = at->w;
+            h = at->h;
+        } else if (t->back_fit == BACK_SIZE) {
+            w = length_px(t->back_w, at->w, 0);
+            h = length_px(t->back_h, at->h, 0);
+        }
+        const uint8_t fit = t->back_fit == BACK_COVER ? FIT_COVER :
+                            t->back_fit == BACK_CONTAIN ? FIT_CONTAIN : FIT_NONE;
+        if (!b->here) {
+            b->here = true;
+            b->under = at->n->parent && p->boxes[at->style].back == NO_COLOUR ? style_of(p, at->n->parent)->back :
+                       p->boxes[at->style].back == NO_COLOUR ? page_back(p) : p->boxes[at->style].back;
+            b->fit = fit;
+            b->w = w;
+            b->h = h;
+            b->y = at->y;
+        } else {                        /* for several places: the largest of them */
+            const bool any = !b->w && !b->h;
+            b->fit = b->fit == fit ? fit : FIT_COVER;
+            b->w = any || (!w && !h) ? 0 : LARGER(b->w, w);
+            b->h = any || (!w && !h) ? 0 : LARGER(b->h, h);
+            b->y = SMALLER(b->y, at->y);
+        }
+    }
+}
+
+int page_backs(const page *p) { return (int)p->back_count; }
+
+const char *back_address(const page *p, int i, int *w, int *h, int *fit, COLORREF *under)
+{
+    const backdrop *b = &p->backs[i];
+    *under = b->under;
+    *w = b->w;
+    *h = b->h;
+    *fit = b->fit;
+    return b->here ? name_text(p, b->image) : NULL;
+}
+
+picture *back_picture(const page *p, int i, int *y)
+{
+    *y = p->backs[i].y;
+    return p->backs[i].here ? p->backs[i].pic : NULL;
+}
+
+void back_set(page *p, int i, picture *pic) { p->backs[i].pic = pic; }
+
+bool back_place(const page *p, int i, uint32_t *from, RECT *r)
+{
+    for (; *from < p->count; ++*from) {
+        const place *at = &p->places[*from];
+        if (at->kind != P_BACK || at->style >= p->box_count)
+            continue;
+        const trim *t = trim_of(p, &p->boxes[at->style]);
+        if ((t->mask ? t->mask : t->image) != p->backs[i].image)
+            continue;
+        const RECT all = { at->x, at->y, at->x + at->w, at->y + at->h };
+        *r = all;
+        ++*from;
+        return true;
+    }
+    return false;
 }
 
 static node *link_of(const node *n)
@@ -3234,20 +3943,78 @@ static node *active_node(const place *at)
 
 static bool is_hidden(const page *p, const place *at)
 {
-    return at->kind == P_GONE || at->kind == P_BOX || style_of(p, at->n)->flags & S_HIDDEN;
+    return at->kind == P_GONE || at->kind == P_BOX || style_of(p, at->n)->flags & S_HIDDEN ||
+           (p->scripts_on && style_of(p, at->n)->seen < 12);
+}
+
+typedef struct wish { COLORREF colour; uint32_t weight; } wish;
+
+static void wish_add(wish *w, int room, COLORREF c, int size)
+{
+    const int miss = colours_miss(c);
+    int k = 0;
+    if (miss < 3 || size <= 0)
+        return;
+    while (k < room && w[k].weight && w[k].colour != c)
+        k++;
+    if (k == room)
+        return;
+    w[k].colour = c;
+    w[k].weight += (uint32_t)SMALLER(size, 1000000) / 64 * (uint32_t)miss / 4 + 1;
+    w[k].weight = SMALLER(w[k].weight, 0x3FFFFFFFu);
+}
+
+int page_colours(const page *p, COLORREF *to, int most)
+{
+    enum { ROOM = 96 };
+    wish *w = (wish *)calloc(ROOM, sizeof(wish));
+    int n = 0;
+    if (!w)
+        return 0;
+    wish_add(w, ROOM, page_back(p), 1000000);
+    for (uint32_t i = 0; i < p->count; i++) {
+        const place *at = &p->places[i];
+        if (is_hidden(p, at))
+            continue;
+        if (at->kind == P_BACK && at->style < p->box_count) {
+            const box *b = &p->boxes[at->style];
+            if (b->back != NO_COLOUR && !trim_of(p, b)->mask)
+                wish_add(w, ROOM, b->back, at->w * SMALLER(at->h, 1000));
+            for (int k = 0; k < 4; k++)
+                if (b->border[k])
+                    wish_add(w, ROOM, b->border_colour[k], b->border[k] * (k == LEFT || k == RIGHT ? at->h : at->w));
+        } else if (at->kind == P_TEXT && at->len) {
+            wish_add(w, ROOM, ink(&p->styles[at->style]), at->w * at->h / 2);
+        }
+    }
+    for (; n < most; n++) {
+        wish *best = w;
+        for (int k = 1; k < ROOM; k++)
+            best = w[k].weight > best->weight ? &w[k] : best;
+        if (!best->weight)
+            break;
+        to[n] = best->colour;
+        best->weight = 0;
+        best->colour = NO_COLOUR;
+    }
+    free(w);
+    return n;
 }
 
 static void draw_text(const page *p, HDC dc, const place *at, int x, int y)
 {
     const style *s = &p->styles[at->style];
-    const face *c = face_of(s->font);
-    SetTextColor(dc, s->colour);
+    const face *c = face_with(s);
+    const COLORREF colour = ink(s);
+    SetTextColor(dc, colour);
     SelectObject(dc, c->font);
-    TextOut(dc, x, y, at->text, (int)at->len);
+    text_out(dc, c, x, y, at->text, at->len);
+    if (at->extra)
+        text_out(dc, c, x + text_width(c, at->text, at->len), y, "...", 3);
     if (s->flags & S_UNDERLINE)
-        fill(dc, x, y + c->ascent + 1, at->w, c->height > 24 ? 2 : 1, s->colour);
+        fill(dc, x, y + c->ascent + 1, at->w, c->height > 24 ? 2 : 1, colour);
     if (s->flags & S_STRIKE)
-        fill(dc, x, y + c->ascent * 2 / 3, at->w, 1, s->colour);
+        fill(dc, x, y + c->ascent * 2 / 3, at->w, 1, colour);
     /* What the user has looked for */
     if (p->found_len && at->text < p->found + p->found_len && at->text + at->len > p->found) {
         const char *from = LARGER(at->text, p->found),
@@ -3257,7 +4024,7 @@ static void draw_text(const page *p, HDC dc, const place *at, int x, int y)
         fill(dc, fx, y, fw, c->height, RGB(0, 0, 128));
         SetTextColor(dc, WHITE);
         SelectObject(dc, c->font);
-        TextOut(dc, fx, y, from, (int)(to - from));
+        text_out(dc, c, fx, y, from, (uint32_t)(to - from));
     }
 }
 
@@ -3290,19 +4057,19 @@ void page_draw(page *p, HDC dc, const RECT *clip, int from_x, int from_y)
             break;
         case P_MARKER: {
             char text[16];
-            const face *c = face_of(p->styles[at->style].font);
+            const face *c = face_with(&p->styles[at->style]);
             const int wide = text_width(c, text, marker_text(p, at->n, text, sizeof(text)));
-            put_label(dc, c, text, x + at->w - wide, y, wide, p->styles[at->style].colour);
+            put_label(dc, c, text, x + at->w - wide, y, wide, ink(&p->styles[at->style]));
             break;
         }
         case P_BACK:
-            draw_box(p, dc, at, x, y);
+            draw_box(p, dc, at, x, y, clip);
             break;
         case P_LABEL:
             draw_link(p, dc, at, x, y);
             break;
         case P_BULLET: {
-            const COLORREF c = p->styles[at->style].colour;
+            const COLORREF c = ink(&p->styles[at->style]);
             if (at->extra == 2) {
                 fill(dc, x, y, 5, 5, c);
                 break;
@@ -3345,7 +4112,7 @@ static void target_of(const page *p, const place *at, target *t)
     if (t->at && t->at->type == ELEMENT && !t->at->name)       /* ::before */
         t->at = t->at->parent;
     t->link = link_of(at->n);
-    t->image = at->kind == P_IMAGE ? at->n : NULL;
+    t->image = at->kind == P_IMAGE && at->n->name != N_svg ? at->n : NULL;
     t->field = at->kind == P_FIELD || (t->image && t->image->x && t->image->x->f) ? at->n : NULL;
     for (node *n = t->at; n && !t->field; n = n->parent)
         if (is(n, N_button) && n->x && n->x->f)
@@ -3368,6 +4135,7 @@ bool page_at(page *p, int x, int y, target *t)
         const place *at = &p->places[i];
         const RECT *c = at->clip ? &p->clips[at->clip] : NULL;
         if (y < at->y || y >= at->y + at->h || x < at->x || x >= at->x + at->w || is_hidden(p, at) ||
+            style_of(p, at->n)->on & ON_NOTHING ||
             (c && (x < c->left || x >= c->right || y < c->top || y >= c->bottom)) || !at->n->parent)
             continue;
         target_of(p, at, t);
