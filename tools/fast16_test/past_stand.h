@@ -6,6 +6,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -91,8 +93,22 @@ static void past_stand_touch(void *at, uint32_t size)
     for (uint32_t k = 0; k < size; k += 4096u) (void)*((volatile uint8_t *)at + k);
     (void)*((volatile uint8_t *)at + size - 1u);
 }
+/* What F32P_BAD leads to: closed for all of the test. NO_TRAPS: as on a board
+ * whose MPU has no room for that. */
+#define F32P_TRAPS() (!getenv("NO_TRAPS"))
+uint32_t f32p_trap(uint32_t pc, uint32_t address);
+static unsigned long past_stand_traps;
+static bool past_stand_trap(mcontext_t *m, uint32_t address)
+{
+    const uint32_t to = f32p_trap((uint32_t)m->arm_pc, address);
+    if (!to) return false;
+    m->arm_pc = to & ~1u;
+    past_stand_traps++;
+    return true;
+}
 static void *past_stand_memory(uint32_t size)           /* at 0x11000000 */
 {
+    if (mmap((void *)0x4FFFE000u, 0x80004000u, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) return MAP_FAILED;
     const int file = (int)syscall(SYS_memfd_create, "ram", 0u);
     past_stand_size = size;
     if (file < 0 || ftruncate(file, size)) return MAP_FAILED;

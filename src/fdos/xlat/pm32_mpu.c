@@ -14,10 +14,12 @@
 #define CPUID      REG32(0xd0000000u)
 #define VTOR       REG32(0xe000ed08u)
 #define SHPR_MEM   REG8 (0xe000ed18u)
+#define SHPR_BUS   REG8 (0xe000ed19u)
 #define SHCSR      REG32(0xe000ed24u)
 #define CFSR       REG32(0xe000ed28u)
 #define HFSR       REG32(0xe000ed2cu)
 #define MMFAR      REG32(0xe000ed34u)
+#define BFAR       REG32(0xe000ed38u)
 #define MPU_TYPE   REG32(0xe000ed90u)
 #define MPU_CTRL   REG32(0xe000ed94u)
 #define MPU_RNR    REG32(0xe000ed98u)
@@ -25,6 +27,7 @@
 #define MPU_RLAR   REG32(0xe000eda0u)
 #define MPU_MAIR(i) REG32(0xe000edc0u+4u*((i)>>2))
 #define MEM_FAULT 0x82u /* DACCVIOL + MMARVALID, no stacking/fetch fault */
+#define BUS_FAULT 0x8200u /* PRECISERR + BFARVALID */
 #define HF_FORCED (1u<<30)
 #define ATTR_CODE 0xaau  /* Normal, inner/outer WT, read allocate */
 #define HW_UNUSED 0xffu
@@ -88,7 +91,7 @@ void pm32_mpu_record(unsigned kind,uint32_t cycles,uint32_t bytes)
     t->cycles+=cycles;
 }
 #endif
-static uint32_t next_token, previous_mem, previous_hard;
+static uint32_t next_token, previous_mem, previous_hard, previous_bus;
 static uint8_t attr, available, initialized; /* 0 new, 1 usable, 2 refused */
 static uint32_t reserved_lo[PM32_MPU_SLOTS],reserved_hi[PM32_MPU_SLOTS];
 static unsigned reserved_count;
@@ -170,16 +173,79 @@ void pm32_mpu_move(unsigned hole,uint32_t lo,uint32_t hi)
     unlock(irq);
 }
 
+/* ---- traps: a trace of fast32p goes by its table of pages without a look at
+ * the word, and one that leads to no memory gives addresses where nothing is
+ * (F32P_BAD in fast16_jit.h). A load there is a precise bus fault by itself. A
+ * store would be an imprecise one, much later, so a region that is read-only
+ * makes it a fault of the MPU. pm32_mpu_traps() tries all of that first. ---- */
+#define TRAPS_LO 0x50800000u        /* behind the last device of the AHB */
+#define TRAPS_HI 0xd0000000u        /* the SIO */
+#define TRAPS_FROM 0x4fffe000u      /* the lowest address that f32p_trap() may know */
+static uint8_t traps;               /* 0 new, 1 on, 2 refused, 3 trying */
+static volatile bool try_hit, try_other;
+static volatile uint32_t try_at;
+extern const char mpu_try_load[], mpu_try_store[], mpu_try_end[], mpu_try_hit[];
+/* Where to go on after an access at pc to an address that leads nowhere, or 0 */
+__attribute__((weak)) uint32_t f32p_trap(uint32_t pc,uint32_t address) { (void)pc; (void)address; return 0; }
+
+/* One access. The addresses of the instructions are known to try_trap(). */
+__attribute__((naked,noinline,noclone)) static void try_access(uint32_t address,uint32_t store)
+{
+    __asm volatile(
+        "cbnz r1, 1f\n"
+        ".global mpu_try_load\n"
+        "mpu_try_load: ldr.w r2, [r0]\n"
+        "b 2f\n"
+        ".global mpu_try_store\n"
+        "1: movs r2, #0\n"
+        "mpu_try_store: str.w r2, [r0]\n"
+        "2: dsb sy\n"
+        "isb sy\n"
+        "nop\n"
+        "nop\n"
+        ".global mpu_try_end\n"
+        "mpu_try_end: nop\n"
+        ".global mpu_try_hit\n"
+        "mpu_try_hit: bx lr\n");
+}
+static uint32_t try_trap(uint32_t pc,uint32_t why)
+{
+    const uint32_t load=(uint32_t)(uintptr_t)mpu_try_load&~1u, store=(uint32_t)(uintptr_t)mpu_try_store&~1u;
+    if(pc<load || pc>((uint32_t)(uintptr_t)mpu_try_end&~1u)) return 0;
+    if((pc==load || pc==store) && (why==MEM_FAULT?MMFAR:why==BUS_FAULT?BFAR:0u)==try_at) try_hit=true;
+    else try_other=true;                /* too late: imprecise */
+    return (uint32_t)(uintptr_t)mpu_try_hit&~1u;
+}
+
 /* Called by the naked vector wrappers. Zero means resume the faulting
  * instruction; anything else is the original exception handler address.
  * HardFault is needed for a precise MPU data fault under PRIMASK or from
  * a handler with priority that prevents MemManage preemption. Never
  * swallow other fault classes or an unknown address. */
-__attribute__((used,noinline)) static uint32_t mpu_fault_dispatch(unsigned hard)
+enum { BY_MEMMANAGE, BY_HARDFAULT, BY_BUSFAULT };
+__attribute__((used,noinline)) static uint32_t mpu_fault_dispatch(unsigned by,uint32_t *frame,uint32_t exc_return)
 {
-    const uint32_t previous=hard?previous_hard:previous_mem;
-    if(CPUID!=0u || initialized!=1u || CFSR!=MEM_FAULT ||
-       (hard && HFSR!=HF_FORCED)) return previous;
+    const bool hard=by==BY_HARDFAULT;
+    const uint32_t previous=hard?previous_hard:by==BY_BUSFAULT?previous_bus:previous_mem;
+    if(CPUID!=0u || initialized!=1u || (hard && HFSR!=HF_FORCED)) return previous;
+    const uint32_t why=CFSR;
+    if((traps&1u) && !(exc_return&4u)) {    /* the frame is on this stack */
+        uint32_t to=0;
+        if(traps==3u) to=try_trap(frame[6],why);
+        else if(why==MEM_FAULT || why==BUS_FAULT) {
+            const uint32_t address=why==MEM_FAULT?MMFAR:BFAR;
+            if(address>=TRAPS_FROM) to=f32p_trap(frame[6],address);
+        }
+        if(to) {
+            frame[6]=to&~1u;
+            frame[7]&=~0x0600fc00u;         /* it is in no IT block */
+            CFSR=why;
+            if(hard) HFSR=HF_FORCED;
+            sync_mpu();
+            return 0;
+        }
+    }
+    if(why!=MEM_FAULT) return previous;
     const uint32_t address=MMFAR;
     for(unsigned i=0;i<holes;i++) {
         if(address<hole_lo[i] || address>=hole_hi[i]) continue;
@@ -215,14 +281,17 @@ __attribute__((used,noinline)) static uint32_t mpu_fault_dispatch(unsigned hard)
 }
 
 /* Preserve the original exception-return LR, stack frame and volatile
- * registers when delegating. Eight extra bytes keep AAPCS alignment. */
-#define FAULT_WRAPPER(name,hard) \
+ * registers when delegating. Eight extra bytes keep AAPCS alignment. The
+ * frame is above that if it is on this stack. */
+#define FAULT_WRAPPER(name,by) \
 __attribute__((naked,used)) static void name(void) \
 { \
     __asm volatile( \
         "sub sp, #8\n" \
         "stmdb sp!, {r0-r3,r12,lr}\n" \
-        "movs r0, #" #hard "\n" \
+        "movs r0, #" #by "\n" \
+        "add r1, sp, #32\n" \
+        "mov r2, lr\n" \
         "bl mpu_fault_dispatch\n" \
         "cmp r0, #0\n" \
         "beq 1f\n" \
@@ -235,6 +304,7 @@ __attribute__((naked,used)) static void name(void) \
 }
 FAULT_WRAPPER(mpu_memmanage,0)
 FAULT_WRAPPER(mpu_hardfault,1)
+FAULT_WRAPPER(mpu_busfault,2)
 
 /* Do not replace pre-existing MPU regions, including a possible stack
  * guard. Armv8-M does not permit overlapping enabled regions. Preserve
@@ -292,6 +362,62 @@ refuse:
     ++pm32_mpu_stats.unavailable;
     unlock(irq);
     return false;
+}
+
+/* Asked before traces of fast32p are made, once: is every access that leads
+ * nowhere an exception which knows its instruction? One region goes away for
+ * that; pm32_mpu_shut() still has as many as it can want. */
+bool pm32_mpu_traps(void)
+{
+    if(traps) return traps==1u;
+    if(CPUID!=0u || !init() || holes) return false;     /* (asked again) */
+    traps=2;
+    if(available<PM32_MPU_SLOTS) return false;          /* (two ranges past the cache need seven) */
+    for(unsigned i=0;i<reserved_count;i++)
+        if(reserved_lo[i]<TRAPS_HI && reserved_hi[i]>TRAPS_LO) return false;
+    const uint32_t irq=lock();
+    pm32_mpu_slot_t *const s=&pm32_mpu_slots[available-1u];
+    if(s->token) disable_slot(s);
+    available--;
+    const uint32_t old=MPU_RNR;
+    drain();
+    region(s->hw,TRAPS_LO,TRAPS_HI,5u);     /* privileged read only; XN */
+    MPU_RNR=old;
+    volatile uint32_t *const vectors=(volatile uint32_t *)(uintptr_t)VTOR;
+    /* (without the enable they came to the other one) */
+    previous_bus=SHCSR&(1u<<17)?vectors[5]:previous_hard;
+    vectors[5]=(uint32_t)(uintptr_t)mpu_busfault;
+    SHPR_BUS=0;
+    SHCSR|=1u<<17; /* BUSFAULTENA */
+    sync_mpu();
+    unlock(irq);
+
+    static const uint32_t at[]={ TRAPS_LO, 0x5ffffffcu, 0x60000000u, 0x607ff000u, 0x70000000u, 0x707ff000u,
+                                 0x80000000u, 0x90000000u, 0xa0000000u, 0xb0000000u, 0xc0000000u, 0xcfffeffcu };
+    bool good=true;
+    uint32_t basepri;
+    __asm volatile("mrs %0, basepri\n msr basepri, %1\n isb sy" : "=&r"(basepri) : "r"(0x10u) : "memory");
+    for(unsigned i=0;i<2u*sizeof(at)/sizeof(at[0]) && good;i++) {
+        try_hit=try_other=false;
+        try_at=at[i>>1];
+        traps=3;
+        __asm volatile("" ::: "memory");
+        try_access(at[i>>1],i&1u);
+        __asm volatile("" ::: "memory");
+        good=try_hit && !try_other;
+    }
+    traps=good?1u:2u;
+    __asm volatile("msr basepri, %0\n isb sy" :: "r"(basepri) : "memory");
+    if(!good) {
+        const uint32_t irq2=lock(), old2=MPU_RNR;
+        drain();
+        region(s->hw,0,0,0);
+        MPU_RNR=old2;
+        available++;
+        sync_mpu();
+        unlock(irq2);
+    }
+    return good;
 }
 
 bool pm32_mpu_shut(const uint32_t (*range)[2],unsigned n)

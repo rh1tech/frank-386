@@ -15,7 +15,19 @@
 #define JIT16_TRACES 256
 #endif
 #define JIT16_MAX 48u                   /* instructions of a trace, below a batch (f16j_refill) */
-#define JIT32_RUN 256                   /* instructions between two starts at the head of a loop, at most (f32j_refill) */
+#define JIT32_RUN 256                   /* instructions between two starts at the head of a loop, at most (f32j_refill); */
+#define JIT32P_RUN 1024                 /* with paging */
+/* fast32p's table of pages: a word is the host's address of offset 0 as that
+ * page has it, or from F32P_BAD on one that leads to no memory, whatever
+ * offset of the page is added. An access there is an exception (f32p_trap()),
+ * and the code of a trace needs no look at the word. */
+#define F32P_BAD        0x40000000
+#define F32P_UNKNOWN    0x60000000      /* nobody asked for the page yet */
+#define F32P_BY_C       0x70000000      /* C does the accesses */
+#define F32P_BELOW      0xCFFFE000      /* the first word: offsets from 80000000h to FFFh; */
+#define F32P_ABOVE      0x4FFFE000      /* the last one: from 7FF000h to 7FFFFFFFh */
+#define F32P_TRAP_FROM  0x4FFFE000      /* (up to 50800000h there are devices, of which a wild pointer can have one) */
+#define F32P_TRAP_TO    0xD0000000
 #define JIT16_HEAT (2 * JIT16_TRACES + (1 << JIT16_COUNT_BITS))
 
 #ifndef __ASSEMBLER__
@@ -26,6 +38,7 @@ typedef struct {
     uint32_t traces, insns, bytes;      /* translated since the start */
     uint32_t live;                      /* now */
     uint32_t flushes, killed, links, attempts, cold, evicted, compactions;
+    uint32_t trapped;                   /* exceptions: f32p_trap() */
 } jit16_stats_t;
 extern jit16_stats_t jit16_stats;
 
@@ -126,6 +139,8 @@ void *jit32_piece(uint32_t host, uint32_t offset, uint32_t size, uint32_t epoch)
 bool jit32_has_code(uint32_t physical, uint32_t size);          /* pages */
 bool jit32_near_code(uint32_t physical, uint32_t size);         /* only while fast32p is in its arena */
 uint32_t f32p_look(uint32_t offset);    /* fast32p.inl */
+extern bool f32p_traps;                 /* an access at F32P_BAD and more is an exception: */
+uint32_t f32p_trap(uint32_t pc, uint32_t address);              /* its handler asks where to go on */
 uint8_t *f32p_direct_edge(uint32_t offset, uint32_t size, bool store);
 uint32_t f32p_plain(uint32_t offset, bool *writable);
 bool f32p_known(uint32_t k, uint32_t plain, bool store);

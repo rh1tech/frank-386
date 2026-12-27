@@ -47,6 +47,7 @@
 #include "fast16_jit.h"
 #include "../fpu_state.h"
 #ifdef F32_PAGED
+#define F32_RUN JIT32P_RUN
 #define fast32_run fast32p_run
 #define fast32_cold fast32p_cold
 #define fast32_tables fast32p_tables
@@ -73,6 +74,8 @@
 #define f32j_fld80 f32pj_fld80
 #define f32j_fst64 f32pj_fst64
 #define f32j_fst80 f32pj_fst80
+#else
+#define F32_RUN JIT32_RUN
 #endif
 #define F32_TRACES FAST16_JIT
     .syntax unified
@@ -226,8 +229,12 @@ fast32_cold:
 .macro PLACE d, slow            /* \d + r0 is where the operand is */
     usat    \d, #11, r0, asr #12
     ldr     \d, [r11, \d, lsl #2]
-    cmp     \d, #1
-    bls.w   \slow
+#ifdef __ARM_ARCH_8M_MAIN__      /* (shorter: the table is in SRAM, above all of the memory it leads to) */
+    cmp     \d, r11
+#else
+    cmp     \d, #F32P_BAD
+#endif
+    bhs.w   \slow
 .endm
 .macro RD ld, name, d
     PLACE   \d, 91f
@@ -1714,6 +1721,14 @@ fast32p_sync:
     mov     r12, #0             /* (traces have the rounding of the x87) */
     vmsr    fpscr, r12
     ldr     r7, =fast32_tables
+#ifdef F32_PAGED                /* (it does not look where the code is for so long) */
+    subs    r1, r8, #JIT32_RUN
+    itttt   gt                  /* (r8 may be below 0) */
+    ldrgt   r2, [r7, #X_LEFT]
+    addgt   r1, r1, r2
+    strgt   r1, [r7, #X_LEFT]
+    movgt   r8, #JIT32_RUN
+#endif
     ldrd    r9, r10, [sp, #K_NZ]
     tst     r9, #8
     ittt    ne
@@ -1790,7 +1805,7 @@ fast32p_sync:
     ldrh    r3, [r1, r2, lsl #1]
     cmp     r3, #0xF000         /* (it never becomes FREE) */
     it      lo
-    addlo   r3, r3, #(JIT32_RUN / 64)
+    addlo   r3, r3, #(F32_RUN / 64)
     strh    r3, [r1, r2, lsl #1]
     ldrb    r3, [lr, #-9]
     add     r8, r8, r3
@@ -1800,9 +1815,9 @@ fast32p_sync:
     ldr     r2, [sp, #16 + K_CPU]
     ldrb    r0, [r2, #C_INTR]
     cbnz    r0, 2f
-1:  cmp     r1, #JIT32_RUN
+1:  cmp     r1, #F32_RUN
     ite     hi
-    movhi   r8, #JIT32_RUN
+    movhi   r8, #F32_RUN
     movls   r8, r1
     sub     r1, r1, r8
     str     r1, [r12, #X_LEFT]
@@ -2036,7 +2051,7 @@ fast32p_sync:
 #ifdef F32_PAGED
 /* These are rare, in flash. The registers of the trace are where jit32_access()
  * has them. */
-    FN      f32pj_look          /* the word r0 of the table is 0 or 1: the page of the register that USAT had */
+    FN      f32pj_look          /* the word r0 of the table is F32P_BAD or more: the page of the register that USAT had */
     ldr     pc, =.Ltrace_look + 1
     FN      f32j_slow           /* the access before the call: C does it, or: */
     push    {lr}
@@ -2063,13 +2078,15 @@ fast32p_sync:
     str     r12, [sp, #36]
     subs    r4, r4, #9          /* the IT before the access once more, */
     str     r4, [sp, #44]
-    cmp     r4, #1              /* with HI, and r12 as the table would have it */
+    cmn     r4, #0              /* with LO, and r12 as the table would have it */
     pop     {r0-r5, r7, r9, r10, r12, lr}
     pop     {pc}
 1:  ldr     pc, =.Ltrace_slow + 1
     .balign 4
 .Lsaved_at:                     /* as the C side has it */
     .byte   0, 1, 2, 3, 4, 5, 0, 6, 0, 7, 8, 0, 9, 0, 10, 0
+    FN      f32pj_trapped       /* an access of a trace that has no such check (f32p_trap()) */
+    ldr     pc, =.Ltrace_trapped + 1
     FN      f32pj_leave         /* the interpreter runs on with this instruction (site_t) */
     ldr     pc, =.Ltrace_leave + 1
     .ltorg
@@ -2091,6 +2108,16 @@ fast32p_sync:
     str     r0, [sp]
     pop     {r0-r5, r7, r9, r10, r12, lr}
     pop     {pc}
+.Ltrace_trapped:
+    push    {lr}
+    push    {r0-r5, r7, r9, r10, r12, lr}
+    ldr     r2, =jit32_trap
+    ldrd    r0, r1, [r2]
+    str     r0, [sp, #44]       /* (its site is right there) */
+    vpush   {s8-s15}
+    bl      jit32_trapped
+    vpop    {s8-s15}
+    b       .Ltrace_leaves
 .Ltrace_slow:                   /* (lr is on the stack already) */
     vpush   {s8-s15}
     vmrs    r4, fpscr

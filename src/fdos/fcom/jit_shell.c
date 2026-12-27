@@ -218,8 +218,9 @@ static void say_stats(const struct jit_shell *shell)
         say(shell, "fast32: PSRAM+flash %lu.%lu s, SRAM %lu.%lu+%lu.%lu s; %lu M, %lu+%lu M\n", S1(counted(96)), S1(counted(97)),
             S1(counted(98)), (unsigned long)counted(99), (unsigned long)counted(100), (unsigned long)counted(101));
     if (counted(55))
-        say(shell, "PSRAM and flash: %lu M accesses, %lu M not in the cache\n", (unsigned long)(counted(55) / 1000u),
-            (unsigned long)(counted(56) / 1000u));
+        say(shell, counted(113) ? "PSRAM and flash: %lu M accesses, %lu M not in the cache; page traps %lu\n" :
+                                  "PSRAM and flash: %lu M accesses, %lu M not in the cache; no page traps\n",
+            (unsigned long)(counted(55) / 1000u), (unsigned long)(counted(56) / 1000u), (unsigned long)counted(114));
 #if FAST16_JIT
     say(shell, "traces: %lu made, %lu now, %lu made room, %lu overwritten; VRAM %lu s, %lu times\n", (unsigned long)counted(14),
         (unsigned long)counted(15), (unsigned long)counted(48), (unsigned long)counted(49), (unsigned long)(counted(53) / 1000u),

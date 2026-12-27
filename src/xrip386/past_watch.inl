@@ -79,7 +79,7 @@ static __attribute__((noinline)) void f32p_watch_ends(struct past_watch *w)
     const uint32_t k = w->page, physical = PHYSICAL(w->word + (k << 12)), since = PAST_CLOCK() - f32p_round;
     const uint32_t time = since < 0x80000000u ? since : 0u;
     struct jit32_score *const score = jit32_scores();
-    if (f32p_pages[k] == 1u) f32p_pages[k] = w->word;
+    if (f32p_pages[k] == F32P_BY_C) f32p_pages[k] = w->word;
     w->page = 0;
     f32p_watching--;
     past_stats.timed += w->n;
@@ -111,9 +111,9 @@ static __attribute__((noinline)) void f32p_round_begins(void)
         for (uint32_t n = 0; n < F32P_PAGES / PAST_WATCHES; ++n) {
             const uint32_t k = (((uint32_t)f32p_next[place]++ + 27u * place) * PAST_WATCHES + place) & (F32P_PAGES - 1u);
             const uint32_t word = f32p_pages[k], at = word + (k << 12) - (uint32_t)(uintptr_t)fast_memory;
-            if (word <= 1u || (past_count ? at < PAST_ALIAS : !score || score[at >> 12].sum <= PAST_BAD)) continue;
+            if (word >= F32P_BAD || (past_count ? at < PAST_ALIAS : !score || score[at >> 12].sum <= PAST_BAD)) continue;
             f32p_watches[place] = (struct past_watch){ .word = word, .page = (uint16_t)k, .line = { 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu } };
-            f32p_pages[k] = 1u;
+            f32p_pages[k] = F32P_BY_C;
             f32p_watching++;
             break;
         }

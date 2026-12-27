@@ -28,6 +28,7 @@ extern const uint32_t fast32p_x87[8];
 #define F32P_CUT (fast32p_tables[-14])
 #define F32P_MEMORY (fast32p_tables[-30])
 #define F32P_FRAME ((const uint32_t *)(uintptr_t)fast32p_tables[-28])
+#include "fast16_jit.h"           /* F32P_BAD: its words */
 #define F32P_PAGES 2048u        /* (F32P_TABLE_BYTES) */
 #define F32P_TAIL 1024u         /* a batch of 64 instructions goes on for less than this */
 #if defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
@@ -54,8 +55,17 @@ void fast32p_lent(uint32_t by)
     lent_code = by;
     fast32p_tables[-47] = by;           /* X_LENT */
 }
+#ifndef F32P_TRAPS
+#if XLAT_MPU && defined(__ARM_ARCH_8M_MAIN__)
+bool pm32_mpu_traps(void);
+#define F32P_TRAPS() pm32_mpu_traps()
+#else
+#define F32P_TRAPS() false
+#endif
+#endif
 void fast32p_start(void)
 {
+    F16_JIT(f32p_traps = F32P_TRAPS();)
 #if F32_PAST_PAGES
     f32p_no_watches();
 #endif
@@ -114,7 +124,7 @@ static LENT_CODE void f32p_accessed(uint32_t linear)      /* by code; the page i
     }
 }
 
-/* Pages whose word is 1 for what is around them: the one behind them is
+/* Pages whose word is F32P_BY_C for what is around them: the one behind them is
  * elsewhere in memory, or a trace has code there (to read, then). What does
  * not cross their end goes there directly, by C. A word: the number in
  * physical memory << 16 | that of the page << 2 | 2: to write, too | 1. */
@@ -164,12 +174,12 @@ static uint8_t *F32_PAGED(f32p_entries)(uint32_t linear, struct f32p_entries *e)
 static void F32_PAGED(f32p_fill)(uint32_t offset)
 {
     const uint32_t k = offset >> 12;
-    if (k - 1u >= F32P_PAGES - 2u || f32p_pages[k] > 1u) return;
+    if (k - 1u >= F32P_PAGES - 2u || f32p_pages[k] < F32P_BAD) return;
 #if F32_PAST_PAGES
     if (f32p_watch(offset)) return;
 #endif
     static uint8_t looks;       /* what was not there (yet) may be now, and that needs no flush */
-    if (f32p_pages[k] && (++looks & 31u)) return;
+    if (f32p_pages[k] != F32P_UNKNOWN && (++looks & 31u)) return;
     const uint32_t linear = f32p_base + (offset & PAGE_MASK), first = linear & PAGE_MASK;
     const uint32_t pages = f32p_base & 0xFFFu ? 3u : 2u;                /* that an operand may be in */
     struct f32p_entries e[3];
@@ -197,7 +207,7 @@ static void F32_PAGED(f32p_fill)(uint32_t offset)
         }
     f32p_dirty |= 1u << (k >> 6);
     const uint32_t word = (uint32_t)(uintptr_t)host + (linear - first) - (offset & PAGE_MASK);
-    f32p_pages[k] = whole ? word : 1u;
+    f32p_pages[k] = whole ? word : F32P_BY_C;
 }
 
 /* Pieces of memory that code was in since the table was empty: all their
@@ -262,9 +272,9 @@ static LENT_CODE bool f32p_compare(void)
         const uint32_t from = (uint32_t)__builtin_ctz(parts) * 64u;
         for (uint32_t k = from; k < from + 64u; ++k) {
             const uint32_t word = f32p_pages[k], at = PHYSICAL(word + (k << 12));
-            if (word <= 1u) continue;
-            if (!(k == next && word == last) && !f32p_leads(&t, first + k, at)) { f32p_pages[k] = 0; continue; }
-            if (!f32p_leads(&t, first + k + 1u, at + 0x1000u)) { f32p_pages[k] = 0; continue; }
+            if (word >= F32P_BAD) continue;
+            if (!(k == next && word == last) && !f32p_leads(&t, first + k, at)) { f32p_pages[k] = F32P_UNKNOWN; continue; }
+            if (!f32p_leads(&t, first + k + 1u, at + 0x1000u)) { f32p_pages[k] = F32P_UNKNOWN; continue; }
             next = k + 1u;
             last = word;
         }
@@ -360,7 +370,7 @@ uint32_t F32_LENT(f32p_look)(uint32_t offset)     /* the word for its page */
     const struct past_watch *const w = f32p_watch(offset);
     if (w) return w->word;
 #endif
-    return offset >> 12 < F32P_PAGES ? f32p_pages[offset >> 12] : 1u;
+    return offset >> 12 < F32P_PAGES ? f32p_pages[offset >> 12] : F32P_BY_C;
 }
 uint8_t *f32p_direct_edge(uint32_t offset, uint32_t size, bool store) { return f32p_edge(offset, size, store); }
 /* The host's address of an offset less that; 0: it is no plain memory */
@@ -378,7 +388,7 @@ bool f32p_known(uint32_t k, uint32_t plain, bool store)
     const struct past_watch *const w = f32p_watch(k << 12);
     if (w) return w->word == plain;
 #endif
-    if (f32p_pages[k] > 1u) return f32p_pages[k] == plain;
+    if (f32p_pages[k] < F32P_BAD) return f32p_pages[k] == plain;
     if (!store)
         for (unsigned n = 0; n < 4u; ++n)
             if ((k << 12) - f32p_pieces[n].offset < f32p_pieces[n].size) return f32p_pieces[n].host - f32p_pieces[n].offset == plain;
@@ -413,7 +423,7 @@ void f32p_protect(uint32_t physical)
     if (f32p_watching) f32p_round_ends();
 #endif
     for (uint32_t k = 1; k < F32P_PAGES - 1u; ++k)
-        if (f32p_pages[k] > 1u && f32p_pages[k] + (k << 12) - host + 0x1FFFu < 0x2FFFu) f32p_pages[k] = 1u;
+        if (f32p_pages[k] < F32P_BAD && f32p_pages[k] + (k << 12) - host + 0x1FFFu < 0x2FFFu) f32p_pages[k] = F32P_BY_C;
     for (unsigned k = 0; k < F32P_EDGES; ++k)
         if (f32p_edges[k] >> 16 == physical >> 12) f32p_edges[k] &= ~2u;
     for (unsigned k = 0; k < TLB_SIZE; ++k)
@@ -488,7 +498,7 @@ static uint8_t *F32_LENT(f32p_direct_slow)(uint32_t linear, bool write)
 static inline __attribute__((always_inline)) uint8_t *f32p_direct(uint32_t linear, bool write)
 {
     const uint32_t offset = linear - f32p_base, k = offset >> 12;
-    if (f32p_running && k < F32P_PAGES && f32p_pages[k] > 1u) return (uint8_t *)(uintptr_t)(f32p_pages[k] + offset);
+    if (f32p_running && k < F32P_PAGES && f32p_pages[k] < F32P_BAD) return (uint8_t *)(uintptr_t)(f32p_pages[k] + offset);
     return LENT(f32p_direct_slow)(linear, write);
 }
 
@@ -615,6 +625,18 @@ uint32_t F32_CODE(f32_rep)(CPU *c, uint32_t opcode, uint32_t max)
     return n;
 }
 
+#if FAST16_JIT
+/* Is there memory at the offsets that lead to devices by F32P_BELOW? (The
+ * kernel of Windows is there, in a segment that is all of the 4 GB.) A trace
+ * would not ask before it writes to them. */
+static bool f32p_high;
+static bool F32_LENT(f32p_leads_high)(void)
+{
+    const uint32_t *const directory = cr0 & CR0_PG ? (const uint32_t *)(const void *)direct_frame(cr3 & PAGE_MASK) : NULL;
+    const uint32_t first = (f32p_base + 0x80000000u) >> 22;
+    return directory && ((directory[first] | directory[(first + 1u) & 0x3FFu] | directory[(first + 2u) & 0x3FFu]) & 1u);
+}
+#endif
 static uint32_t F32_PAGED(f32p_run)(uint32_t count, CPU *c, bool traces)
 {
     const uint32_t base = segment_base[regds];
@@ -635,15 +657,18 @@ static uint32_t F32_PAGED(f32p_run)(uint32_t count, CPU *c, bool traces)
             f32p_user = user;
             for (uint32_t k = 0; f32p_dirty; ++k, f32p_dirty >>= 1)
                 if (f32p_dirty & 1u)
-                    for (uint32_t *p = f32p_pages + 64u * k, *const end = p + 64; p != end; p += 4) p[0] = p[1] = p[2] = p[3] = 0;
-            f32p_pages[0] = f32p_pages[F32P_PAGES - 1u] = 1u;
+                    for (uint32_t *p = f32p_pages + 64u * k, *const end = p + 64; p != end; p += 4) p[0] = p[1] = p[2] = p[3] = F32P_UNKNOWN;
+            f32p_pages[0] = F32P_BELOW;
+            f32p_pages[F32P_PAGES - 1u] = F32P_ABOVE;
             for (unsigned k = 0; k < 4u; ++k) f32p_pieces[k].size = 0;
             for (unsigned k = 0; k < F32P_EDGES; ++k) f32p_edges[k] = 0;
         }
         F32P_CSIZE = 0;
         F16_JIT(f32p_epoch++;)
+        F16_JIT(f32p_high = f32p_traps && LENT(f32p_leads_high)();)
     }
 #if FAST16_JIT
+    traces = traces && !f32p_high;
     if (f32p_traces != traces || (F32P_TABLE && F32P_TABLE != (uint32_t)(uintptr_t)jit32_slots())) {    /* (F32P_TABLE comes with the code) */
         f32p_traces = traces;
         F32P_CSIZE = 0;

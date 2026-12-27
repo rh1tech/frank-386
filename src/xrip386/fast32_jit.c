@@ -82,7 +82,7 @@ extern void f32j_div(void), f32j_idiv(void), f32pj_div(void), f32pj_idiv(void);
 extern void f32j_in8(void), f32j_out8(void), f32j_out16(void), f32pj_in8(void), f32pj_out8(void), f32pj_out16(void);
 extern void f32j_vga8(void), f32j_vga16(void), f32j_vga32(void), f32j_miss(void), f32j_compared(void);
 extern void f32pj_refill(void), f32pj_link(void), f32pj_goto(void), f32pj_again(void), f32pj_step(void), f32pj_slow(void), f32pj_miss(void);
-extern void f32pj_look(void), f32pj_leave(void), f32pj_compared(void);
+extern void f32pj_look(void), f32pj_trapped(void), f32pj_leave(void), f32pj_compared(void);
 extern void f32j_fld64(void), f32j_fld80(void), f32j_fst64(void), f32j_fst80(void), f32pj_fld64(void), f32pj_fld80(void), f32pj_fst64(void), f32pj_fst80(void);
 static const struct helpers { void (*refill)(void), (*link)(void), (*go)(void), (*again)(void), (*step)(void), (*slow)(void), (*miss)(void), (*compared)(void), (*fld64)(void), (*fld80)(void), (*fst64)(void), (*fst80)(void), (*in8)(void), (*out8)(void), (*out16)(void), (*div)(void), (*idiv)(void); }
     flat_helpers = { f32j_refill, f32j_link, f32j_goto, f32j_again, f32j_step, f32j_slow, f32j_miss, f32j_compared, f32j_fld64, f32j_fld80, f32j_fst64, f32j_fst80, f32j_in8, f32j_out8, f32j_out16, f32j_div, f32j_idiv },
@@ -284,6 +284,8 @@ struct translation {
     uint8_t q;                  /* r6 is the host address of register q + q_d */
     int32_t q_d;
     uint8_t word_in[8];         /* the word of the table for room[] is in this register s, or 0 */
+    bool check_look;            /* the next look() needs its word checked: no trace's access follows it */
+    bool unchecked;             /* the next access is the first by a word nobody looked at */
     uint8_t looked[8], pinned;  /* where that was looked up; registers from s24 on that a loop needs */
     unsigned quiet_from;        /* the one that set the host's flags */
     bool sp_sure;               /* ESP is far from both ends of 64 KB, */
@@ -615,23 +617,48 @@ static bool is_mixed(uint32_t ip)
     return false;
 }
 
+/* The page of a look has no word, not for the first time: the next trace has another way there. */
+static void look_failed(uint32_t ret)
+{
+    const unsigned k = index_at(((ret & ~1u) - (uint32_t)(uintptr_t)arena) >> 2);
+    trace_t *const t = TRACE_AT(k);
+    if (!t->live || ++t->misses < 32u) return;
+    const uint32_t ip = site_at(ret)->ip;
+    if (!is_mixed(ip)) J->mixed[J->n_mixed++ % MIXED] = ip;
+    kill(k);
+}
 /* The register of the USAT before a call of f32pj_look() has an offset, and
  * r0 may have what goes back to lr: look(). r as jit32_access() has it. The word of the table, or 0 or 1: the trace ends. */
 static const uint8_t saved_at[16] = { 0, 1, 2, 3, 4, 5, 0, 6, 0, 7, 8, 0, 9, 0, 10, 0 };
 uint32_t __attribute__((used)) jit32_look(const uint32_t *r, uint32_t ret)
 {
     const uint16_t *const code = (const uint16_t *)(uintptr_t)(ret & ~1u);
-    const uint32_t word = LENT(f32p_look)(r[saved_at[code[code[-3] == MOV_R0_LR ? -9 : -8] & 15u]]);
-    if (f32p_watched(r[saved_at[code[code[-3] == MOV_R0_LR ? -9 : -8] & 15u]])) return 0;
-    if (word > 1u) return word;
-    const unsigned k = index_at(((ret & ~1u) - (uint32_t)(uintptr_t)arena) >> 2);
-    trace_t *const t = TRACE_AT(k);
-    if (t->live && ++t->misses >= 32u) {                /* the next one has another way there */
-        const uint32_t ip = site_at(ret)->ip;
-        if (!is_mixed(ip)) J->mixed[J->n_mixed++ % MIXED] = ip;
-        kill(k);
-    }
+    const uint32_t offset = r[saved_at[code[code[-3] == MOV_R0_LR ? -10 : -9] & 15u]], word = LENT(f32p_look)(offset);
+    if (f32p_watched(offset)) return 0;
+    if (word < F32P_BAD) return word;
+    look_failed(ret);
     return 0;
+}
+/* The same without a check: the access at pc was to an address that leads
+ * nowhere (F32P_BAD). In the handler of that exception; where it goes on: to
+ * f32pj_trapped(), and the trace ends at its site; or 0. */
+uint32_t jit32_trap[2];             /* pc, address */
+bool f32p_traps;
+uint32_t f32p_trap(uint32_t pc, uint32_t address)
+{
+    if (!paged || !jit32_running || pc - (uint32_t)(uintptr_t)arena >= arena_size ||
+        address - F32P_TRAP_FROM >= F32P_TRAP_TO - F32P_TRAP_FROM) return 0;
+    jit32_stats.trapped++;
+    jit32_trap[0] = pc;
+    jit32_trap[1] = address;
+    return (uint32_t)(uintptr_t)f32pj_trapped;
+}
+void __attribute__((used)) jit32_trapped(uint32_t pc, uint32_t address)
+{
+    if (address - F32P_UNKNOWN < (PAGES << 12) + 0x2000u) return;   /* the interpreter asks for that page */
+    address -= F32P_BY_C;                               /* (that may be behind the page of the look) */
+    if (address < (PAGES << 12) + 0x2000u && (f32p_watched(address) || f32p_watched(address - 0x1000u))) return;
+    look_failed(pc);
 }
 /* The access before ret, by C. True: it would fault, or the trace is gone. */
 static bool access_page(uint32_t *r, uint32_t ret, uint32_t address, uint32_t *v, uint32_t size, int load)
@@ -738,8 +765,8 @@ bool jit32_record_insn(uint32_t eip, const uint32_t gpr[8], const void *fpu)
     rec.slow[rec.n] = false;
     if (paged) {
         if (eip >> 12 >= PAGES - 1u) return false;
-        rec.slow[rec.n] = memory_operand(in) && in->op != PM32_LEA && LENT(f32p_look)(ea) <= 1u;
-        rec.slow_stack[rec.n] = LENT(f32p_look)(rec.sp[rec.n] - (in->op == PM32_PUSH || in->op == PM32_CALL || in->op == PM32_CALL_IND ? 4u : 0u)) <= 1u;
+        rec.slow[rec.n] = memory_operand(in) && in->op != PM32_LEA && LENT(f32p_look)(ea) >= F32P_BAD;
+        rec.slow_stack[rec.n] = LENT(f32p_look)(rec.sp[rec.n] - (in->op == PM32_PUSH || in->op == PM32_CALL || in->op == PM32_CALL_IND ? 4u : 0u)) >= F32P_BAD;
     }
     cover(eip, eip + in->len);
     rec.on = true;
@@ -962,6 +989,11 @@ enum { L8, L16, L32, L8S, L16S, S8, S16, S32 };
 
 static void encode(int kind, int t, const place_t *p)
 {
+    if (T.unchecked) {
+        T.unchecked = false;
+        flags_lost();                                   /* (jit32_leave() would not know them) */
+        site_before();
+    }
     static const uint16_t base[8] = { 0xF810, 0xF830, 0xF850, 0xF910, 0xF930, 0xF800, 0xF820, 0xF840 };
     static const uint8_t plain[8] = { LS_LDRB, LS_LDRH, LS_LDR, 0, 0, LS_STRB, LS_STRH, LS_STR };
     const bool sx = kind == L8S || kind == L16S;
@@ -1033,7 +1065,7 @@ static bool stays(unsigned g, int32_t *down, int32_t *up)
     const want_t *const w = &T.want[g];
     if (!w->where || w->clash || (T.low & T.went & 1u << g) || !(T.fixed >> g & 1u)) return false;
     if (T.by[g] > 0x1000 || T.by[g] < -0x1000) return false;
-    const int32_t all = T.by[g] * (int32_t)(JIT32_RUN / T.n - 1u), loose = T.low >> g & 1u ? 255 : 0;
+    const int32_t all = T.by[g] * (int32_t)((paged ? JIT32P_RUN : JIT32_RUN) / T.n - 1u), loose = T.low >> g & 1u ? 255 : 0;
     *down = (all < 0 ? -all : 0) + loose;
     *up = (all > 0 ? all : 0) + loose;
     return w->hi - w->lo + *down + *up < (paged ? PAGE_REACH : REACH - 0x100);
@@ -1156,15 +1188,17 @@ static unsigned favourite(void)
 }
 
 /* r0 = the word of the table for the offset in reg (not r0). Flags are lost;
- * lr is, unless T.lr_stays. */
+ * lr is, unless T.lr_stays. An access must follow that goes by it, or
+ * T.check_look be set: f32p_trap(). */
 static void look(int reg)
 {
     T.p = NOWHERE;
     arm_e32(E, (uint16_t)(0xF3A0u | (unsigned)reg), 0x300B);            /* USAT r0, #11, reg, ASR #12 */
     arm_e32(E, 0xF85B, 0x0020);                                         /* LDR r0, [r11, r0, LSL #2] */
-    arm_e16(E, 0x2801);                                                 /* CMP r0, #1 */
-    if (T.lr_stays) { arm_e16(E, 0xBF9C); arm_e16(E, MOV_R0_LR); }      /* ITT LS */
-    else arm_e16(E, 0xBF98);                                            /* IT LS */
+    if (f32p_traps && !T.check_look) { T.unchecked = true; return; }
+    cmp_imm(A_R0, F32P_BAD);
+    if (T.lr_stays) { arm_e16(E, 0xBF24); arm_e16(E, MOV_R0_LR); }      /* ITT HS */
+    else arm_e16(E, 0xBF28);                                            /* IT HS */
     call_out(f32pj_look, true);
     site_before();
 }
@@ -1272,7 +1306,9 @@ static void look_before(unsigned g, int32_t down, int32_t up, bool loose)
     const want_t *const w = &T.want[g];
     const int32_t lo = w->lo - down;
     if (lo) add_imm(A_R12, R(g), lo);
+    T.check_look = true;
     look(lo ? A_R12 : R(g));
+    T.check_look = false;
     T.room[g] = (room_t){ PAGE, loose, lo + down, lo + PAGE_REACH - up };
     T.looked[g] = 0;
     keep_word(g, true);
@@ -1404,9 +1440,9 @@ static void access_slow(int kind, int t, int reg)
     flags_lost();
     arm_e32(E, (uint16_t)(0xF3A0u | (unsigned)reg), 0x3C0B);            /* USAT r12, #11, reg, ASR #12 */
     arm_e32(E, 0xF85B, 0xC02C);                                         /* LDR r12, [r11, r12, LSL #2] */
-    cmp_imm(A_R12, 1);
+    cmp_imm(A_R12, F32P_BAD);
     const bool lost = kind >= S8 && t == A_LR;          /* by BL: r12 has it then */
-    arm_e16(E, lost ? 0xBF8E : 0xBF8C);         /* ITEE HI, ITE HI */
+    arm_e16(E, lost ? 0xBF32 : 0xBF34);         /* ITEE LO, ITE LO */
     arm_e32(E, (uint16_t)((kind == L8 ? 0xF810u : kind == L16 ? 0xF830u : kind == L32 ? 0xF850u : kind == L8S ? 0xF910u :
                            kind == L16S ? 0xF930u : kind == S8 ? 0xF800u : kind == S16 ? 0xF820u : 0xF840u) | A_R12),
             (uint16_t)(t << 12 | reg));
@@ -2575,7 +2611,9 @@ static void load_float(const pm32_insn_t *in, unsigned s)
 /* r0 = the host's address of an operand that has more than 32 bits */
 static void locate_long(const pm32_insn_t *in, unsigned size, bool store)
 {
+    T.check_look = true;                                /* (by a helper, often) */
     const place_t p = paged ? locate_page(in, size, store, false) : locate(in, store, true);
+    T.check_look = false;
     if (p.how == AT_HOST) {
         if (p.reg == A_R0 && !p.off) return;
         add_imm(A_R0, p.reg, p.off);
@@ -3119,6 +3157,7 @@ static void translate(unsigned before, const int32_t *down, const int32_t *up)
         const pm32_insn_t *const in = &rec.in[T.i];
         T.soft_read = false;
         translate_insn(in);
+        if (T.unchecked) T.failed = true;               /* (never) */
         /* A patch that this trace would not see must kill it. */
         for (unsigned k = 0; k < J->n_soft; ++k)
             if (J->soft[k] + 4u > in->ip && J->soft[k] < in->ip + in->len &&
