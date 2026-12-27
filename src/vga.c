@@ -842,6 +842,20 @@ uint32_t vga_can_lend(void)
     return (s->gr[VGA_GFX_MISC] & 0xDu) == 5u && s->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M && !s->bank_offset &&
            shown <= 0x10000u / 4u ? VGA_LENT_CHAINED : VGA_LENT_FROM;
 }
+#if defined(M2P2_HSTX_AUDIO)
+#include "hardware/structs/busctrl.h"
+/* Both cores have the same priority on the bus after a reset. With `first`
+ * core 1 is the one that waits when they want the same bank of SRAM: it has the
+ * time of a line to draw one. DMA is as core 0, never after it. Not when core 1
+ * reads what it shows from PSRAM (VBE): there it could be late. */
+static void core0_first(bool first)
+{
+    busctrl_hw->priority = first ? BUSCTRL_BUS_PRIORITY_PROC0_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS |
+                                   BUSCTRL_BUS_PRIORITY_DMA_W_BITS : 0u;
+}
+#else
+#define core0_first(first) ((void)0)
+#endif
 uint8_t *vga_lend(uint8_t *copy, uint32_t *size)
 {
     VGAState *const s = vga_lender;
@@ -853,6 +867,7 @@ uint8_t *vga_lend(uint8_t *copy, uint32_t *size)
     vga_near = from;
     vga_lent_accesses = 0;
     vga_direct_update(s);
+    core0_first(true);
     return s->vga_ram + from;
 }
 void vga_take_back(void)
@@ -862,6 +877,7 @@ void vga_take_back(void)
     dos_api_memcpy(s->vga_ram + vga_near, vga_far + vga_near, 0x40000u - vga_near);
     vga_near = 0x40000u;
     vga_direct_update(s);
+    core0_first(false);
 }
 #endif
 

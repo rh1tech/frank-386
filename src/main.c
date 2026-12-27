@@ -105,6 +105,7 @@ bool ega128_paging_flush(void);
 #include "disk.h"
 #include "gameport.h"
 #include "boot_watch.h"
+#include "sram9.h"
 #ifdef DIAG_ENABLED
 #include "diag.h"        /* on-device fault/hang catcher, gated by CMake */
 #endif
@@ -2957,6 +2958,19 @@ void __not_in_flash_func(tsr1_dispatch)(void)
 }
 // to call DMA wait not from ISR for timer
 void repeat_me_often(void);
+/* To the next microsecond. sleep_us() lies in flash, and its lines would stay
+ * in the cache that the guest's memory needs. In the striped SRAM this loop,
+ * which is most of what core 1 does, takes clocks from the interpreters. */
+#if defined(NO_PAGING) && defined(M2P2_HSTX_AUDIO)
+static void SRAM9_FN(core1_rest)(const volatile uint32_t *clock)
+#else
+static __attribute__((noinline)) void __not_in_flash_func(core1_rest)(const volatile uint32_t *clock)
+#endif
+{
+    const uint32_t since = *clock;
+    while (*clock == since)
+        tight_loop_contents();
+}
 static void __not_in_flash_func(core1_entry)(void) {
 #ifndef NO_PAGING
     flash_safe_execute_core_init();
@@ -3034,11 +3048,7 @@ static void __not_in_flash_func(core1_entry)(void) {
 #ifdef DIAG_ENABLED
         diag_core1_poll();  /* reports if core0's heartbeat stopped */
 #endif
-        /* To the next microsecond. sleep_us() lies in flash, and its lines
-         * would stay in the cache that the guest's memory needs. */
-        const uint32_t since = timer_hw->timerawl;
-        while (timer_hw->timerawl == since)
-            tight_loop_contents();
+        core1_rest(&timer_hw->timerawl);
     }
     __unreachable();
 }
