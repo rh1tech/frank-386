@@ -75,6 +75,15 @@ int to_ansi(uint32_t c, char out[4])
     return n;
 }
 
+uint32_t to_utf8(char *to, uint32_t size, const char *t)
+{
+    char *at = to;
+    for (; *t && at + 5 < to + size; t++)
+        at = net->utf8_put(at, from_ansi(*t));
+    *at = 0;
+    return (uint32_t)(at - to);
+}
+
 static char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 0x20) : c; }
 
 bool same_text(const char *a, const char *b)

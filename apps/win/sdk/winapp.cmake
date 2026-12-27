@@ -12,6 +12,9 @@
 # 5 purple, 6 teal, 7 silver, 8 grey, 9 red, A lime, B yellow, C blue,
 # D fuchsia, E aqua, F white); lines starting with "#" are comments.
 #
+# STACK is the size of the program's stack in bytes, if the usual one of WINN
+# (32 KB) is not enough; the program sees it as WINAPP_STACK.
+#
 # The result is apps/compiled/win31x/<NAME>.exe: an EZ image whose entry is the
 # SDK's __ez_start (no crt0), calling WinMain on its own task. API calls go
 # through the export tables of WINN.EXE by Win16 ordinal.
@@ -96,7 +99,7 @@ function(win_app_info_header OUT DESC)
 endfunction()
 
 function(win_app NAME)
-    cmake_parse_arguments(W "" "DESCRIPTION" "ICON" ${ARGN})
+    cmake_parse_arguments(W "" "DESCRIPTION;STACK" "ICON" ${ARGN})
     set(sources ${W_UNPARSED_ARGUMENTS})
     set(target ${PROJECT_NAME})
     if(NOT W_DESCRIPTION)
@@ -130,6 +133,9 @@ function(win_app NAME)
         target_compile_options(${target} PUBLIC -fno-jump-tables -Wall -Wno-unused-parameter)
     endif ()
     target_compile_definitions(${target} PRIVATE ELF_MODE)
+    if(W_STACK)
+        target_compile_definitions(${target} PRIVATE WINAPP_STACK=${W_STACK}u)
+    endif()
     pico_enable_stdio_uart(${target} 0)
     pico_enable_stdio_usb(${target} 0)
 

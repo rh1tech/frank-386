@@ -140,6 +140,8 @@ static uint8_t raw_kind(const char *name)
 
 const char *html_attribute(const struct html *h, const char *name)
 {
+    if (*name == '/')
+        return h->slash ? "" : NULL;
     for (uint32_t i = 0; i < h->used;) {
         const char *key = h->tag + i;
         const char *value = key + strlen(key) + 1;
@@ -174,7 +176,7 @@ static void finish_tag(struct html *h)
         if (!strcmp(h->name, h->skip))
             h->skip_depth += h->closing ? -1 : 1;
     } else {
-        h->events->tag(h->context, h->name, h->closing);
+        h->events.tag(h->context, h->name, h->closing);
     }
     h->raw = h->closing ? 0 : raw_kind(h->name);
     if (h->raw) {
@@ -183,12 +185,28 @@ static void finish_tag(struct html *h)
         h->state = IN_RAW;
     }
     h->used = 0;
+    h->slash = false;
 }
 
 static void take_text(struct html *h, uint32_t c)
 {
     if (!h->skip_depth)
-        h->events->text(h->context, c);
+        h->events.text(h->context, c);
+}
+
+/* Of <script> and <style> */
+static void take_raw(struct html *h, uint32_t c)
+{
+    if (h->raw == RAW_TEXT)
+        take_text(h, c);
+    else if (h->events.raw && !h->skip_depth)
+        h->events.raw(h->context, c);
+}
+
+static void take_comment(struct html *h, uint32_t c)
+{
+    if (h->events.comment && !h->skip_depth)
+        h->events.comment(h->context, c);
 }
 
 /* From the event of the element's start: until its end */
@@ -247,14 +265,15 @@ static uint32_t entity_value(const char *name)
 
 static void value_char(struct html *h, uint32_t c)
 {
-    if (h->keep && h->used + 6u < HTML_TAG_SIZE && h->used - h->value_at < DOS_NET_URL_SIZE)
+    if (h->keep && h->used + 6u < h->tag_size &&
+        (h->tag != h->own || h->tag_size > HTML_TAG_SIZE || h->used - h->value_at < DOS_NET_URL_SIZE))
         h->used = (uint32_t)(html_utf8_put(h->tag + h->used, c) - h->tag);
 }
 
 /* The name of an attribute is complete */
 static void end_name(struct html *h)
 {
-    const char *const *wanted = h->events->attributes;
+    const char *const *wanted = h->events.attributes;
     h->tag[h->used++] = 0;
     h->value_at = h->used;
     h->keep = !wanted || (h->name_len == 4 && !memcmp(h->name, "meta", 4));
@@ -274,7 +293,7 @@ static void take_char(struct html *h, uint32_t c)
 {
     if (!c || c == 0xFEFF)
         return;
-    if (!h->events->tag) {              /* plain text */
+    if (!h->events.tag) {               /* plain text */
         take_text(h, c);
         return;
     }
@@ -330,18 +349,23 @@ static void take_char(struct html *h, uint32_t c)
         }
         return;
     case IN_TAG_NAME:
-        if (c == '>')
+        if (c == '>') {
             finish_tag(h);
-        else if (is_space(c) || c == '/')
+        } else if (is_space(c) || c == '/') {
             h->state = IN_SPACE;
-        else if (h->name_len < sizeof(h->name) - 1u)
+            h->slash = c == '/';
+        } else if (h->name_len < sizeof(h->name) - 1u) {
             h->name[h->name_len++] = (char)(c >= 'A' && c <= 'Z' ? c + 0x20u : c < 0x80 ? c : '?');
+        }
         return;
     case IN_SPACE:
         if (c == '>') {
             finish_tag(h);
-        } else if (!is_space(c) && c != '/') {
-            if (h->used + 32u > HTML_TAG_SIZE)
+        } else if (c == '/') {
+            h->slash = true;
+        } else if (!is_space(c)) {
+            h->slash = false;
+            if (h->used + HTML_NAME_SIZE + 8u > h->tag_size)
                 return;                 /* no room for more */
             h->attribute_at = h->used;
             h->state = IN_NAME;
@@ -350,7 +374,7 @@ static void take_char(struct html *h, uint32_t c)
         return;
     case IN_NAME:
         if (c != '=' && c != '>' && c != '/' && !is_space(c)) {
-            if (h->used - h->attribute_at < 24u)
+            if (h->used - h->attribute_at < HTML_NAME_SIZE - 1u)
                 h->tag[h->used++] = (char)(c >= 'A' && c <= 'Z' ? c + 0x20u : c < 0x80 ? c : '?');
             return;
         }
@@ -392,8 +416,10 @@ static void take_char(struct html *h, uint32_t c)
         return;
     case IN_MARKUP:                     /* <!DOCTYPE, <?xml, or <!-- */
         if (c == '-' && h->dashes < 2) {
-            if (++h->dashes == 2)
+            if (++h->dashes == 2) {
                 h->state = IN_COMMENT;
+                h->held = 0;
+            }
         } else if (c == '>') {
             h->state = IN_TEXT;
         } else {
@@ -401,25 +427,37 @@ static void take_char(struct html *h, uint32_t c)
         }
         return;
     case IN_COMMENT:
-        if (c == '>' && h->dashes >= 2)
+        if (c == '>' && h->dashes >= 2) {
             h->state = IN_TEXT;
-        else
-            h->dashes = c == '-' ? (uint8_t)(h->dashes < 2 ? h->dashes + 1 : 2) : 0;
+            take_comment(h, 0);
+        } else if (c == '-') {
+            h->dashes += h->dashes < 2;
+            if (h->held < 2)
+                h->held++;
+            else
+                take_comment(h, '-');
+        } else {
+            for (h->dashes = 0; h->held; h->held--)
+                take_comment(h, '-');
+            take_comment(h, c);
+        }
         return;
     case IN_RAW:
         if (c == '<') {
             h->state = IN_RAW_END;
             h->raw_match = 0;
+            h->raw_upper = 0;
         } else if (c == '&' && h->raw == RAW_TEXT) {
             h->state = IN_ENTITY;
             h->after = IN_RAW;
             h->entity_len = 0;
-        } else if (h->raw == RAW_TEXT) {
-            take_text(h, c);
+        } else {
+            take_raw(h, c);
         }
         return;
     default:                            /* IN_RAW_END */
         if ((c < 0x80 ? c | (c >= 'A' ? 0x20u : 0u) : 0u) == (uint8_t)h->raw_name[h->raw_match]) {
+            h->raw_upper |= (uint16_t)((c >= 'A' && c <= 'Z') << h->raw_match);
             if (h->raw_name[++h->raw_match])
                 return;
             /* The rest of the name and of the tag follows */
@@ -431,11 +469,9 @@ static void take_char(struct html *h, uint32_t c)
             return;
         }
         h->state = IN_RAW;
-        if (h->raw == RAW_TEXT) {
-            take_text(h, '<');
-            for (uint32_t i = 0; i < h->raw_match; ++i)
-                take_text(h, (uint8_t)h->raw_name[i]);
-        }
+        take_raw(h, '<');
+        for (uint32_t i = 0; i < h->raw_match; ++i)
+            take_raw(h, (uint8_t)h->raw_name[i] & (h->raw_upper >> i & 1u ? 0xDFu : 0xFFu));
         take_char(h, c);
         return;
     }
@@ -483,13 +519,31 @@ static void take_byte(struct html *h, uint8_t c)
 
 /* ---- For the caller ----------------------------------------------------- */
 
-void html_start(struct html *h, const dos_net_html_events *events, void *context, int charset)
+void html_open(struct html *h, uint32_t size, const dos_net_html_reader *events, void *context,
+               int charset)
 {
     memset(h, 0, sizeof(*h));
-    h->events = events;
+    /* A program may know fewer of the events, or more */
+    memcpy(&h->events, events, events->size < sizeof(h->events) ? events->size : sizeof(h->events));
     h->context = context;
     h->declared = charset >= 0;
     h->charset = (uint8_t)(charset >= 0 ? charset : UTF8);
+    h->tag = h->own;
+    h->tag_size = HTML_TAG_SIZE + (size > sizeof(*h) ? size - (uint32_t)sizeof(*h) : 0);
+}
+
+void html_start(struct html *h, const dos_net_html_events *events, void *context, int charset)
+{
+    const dos_net_html_reader all = { sizeof(all), events->text, events->tag, events->attributes,
+                                      NULL, NULL };
+    html_open(h, sizeof(*h), &all, context, charset);
+}
+
+/* As they are kept: a name, 0, its value, 0, the next name ... */
+const char *html_attributes(const struct html *h, uint32_t *size)
+{
+    *size = h->used;
+    return h->tag;
 }
 
 void html_feed(struct html *h, const void *data, uint32_t len)

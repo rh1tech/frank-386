@@ -35,9 +35,10 @@
  * (redzones, its "fake" stack) are several times what they are compiled
  * without: a program's callbacks nested three deep (a dialog's procedure
  * from its class's window procedure, a control's notification from that)
- * take more than 32 KB under it, on the host */
+ * take more than 32 KB under it, on the host; WINWEB asks for 256 KB (STACK of
+ * winapp.cmake), the sanitizer makes four times as much of it */
 #if defined(TASK_HOST) && defined(__SANITIZE_ADDRESS__)
-#define TASK_STACK 131072u
+#define TASK_STACK 1048576u
 #else
 #define TASK_STACK 32768u
 #endif

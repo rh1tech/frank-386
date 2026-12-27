@@ -1182,12 +1182,32 @@ and tables at the side, forms (GET and POST), of style attributes only the
 simple ones. `picture.c` reads GIF (the first picture), PNG and JPEG
 (progressive ones, too) and dithers them to the 6 x 6 x 6 cube or to 16
 colours; a picture is made as small as the page shows it while it is read.
-Not there: scripts, style sheets, frames (their pages are links), WebP and
-SVG, other letters than those of Windows-1251. Pages (1 MB) and pictures (2
-MB) stay in memory for Back; cookies are forgotten when it ends.
+Not there: frames (their pages are links), WebP and SVG, other letters than
+those of Windows-1251. Pages (1 MB), pictures (2 MB), style sheets and scripts
+(1.5 MB) stay in memory for Back; cookies are forgotten when it ends.
+
+`style.c` reads the style sheets, those of the page and those it links to:
+selectors up to `:is()` and `:not()`, variables, `calc()`, media queries;
+blocks, floats, positions, flexible boxes and grids are laid out. Rounded
+corners, shadows, transitions and fonts of the network are left out.
+
+The scripts run in the firmware's JavaScript engine (`apps/api/dos_js.h`, slot
+127, API 28; an older firmware shows the pages without). `script.c` joins the
+engine to the tree of the page, `prelude.js` is the rest of what a browser has
+for a script: events, timers, `fetch`, `XMLHttpRequest`, modules, history,
+`localStorage`, observers, streams, custom elements. Not there: canvas, video
+and sound, workers, web sockets, IndexedDB; a shadow tree is kept but not
+shown. Scripts and pictures of some 25 servers that only count visitors or
+bring advertisements are not fetched (`only_watches()` in `winweb.c`). What a
+page needs must fit into the memory: a simple page with scripts takes
+1.4 MB, a large one made with React may want 15. If there is no more memory, the scripts
+stop and the page stays. ESC stops a script that takes too long. Script
+Messages in the View menu shows errors, what `console.log()` has said and how
+much memory the last page took.
+
 `WINWEB.INI` in the Windows directory has `[Settings]` (`Home`, `Search`: the
-address that the words are appended to, `TextSize` 0..2, `Pictures` 0 or 1)
-and `[Bookmarks]` (`1=title|address`). Its command line: an address, a file
+address that the words are appended to, `TextSize` 0..2, `Pictures`, `Styles`
+and `Scripts` 0 or 1) and `[Bookmarks]` (`1=title|address`). Its command line: an address, a file
 or words to search for. The view is best with the TrueType fonts Arial and
 Courier New ([fonts] in `WIN.INI`); without them there is one size of text.
 While it runs, DOS programs have no network.

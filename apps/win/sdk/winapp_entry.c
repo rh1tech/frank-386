@@ -18,6 +18,14 @@
 #include "windows.h"
 #include "winmod.h"
 #include "winapp_info.h"            /* generated: WINAPP_DESCRIPTION, WINAPP_ICON_* */
+#ifdef WINAPP_STACK                 /* STACK of win_app() */
+#include "ez.h"
+#include "dos_api_version.h"
+
+const native_ez_process_requirements __native_ez_process_requirements = {
+    WINAPP_STACK, 0, DOS_API_VERSION
+};
+#endif
 
 const void *const *const *__win_api;
 
