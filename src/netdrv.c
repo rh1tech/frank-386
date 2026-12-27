@@ -100,6 +100,10 @@ struct download {
     uint32_t length, connection;
     bool closed;                        /* by the server */
     bool stopped;                       /* by the sink */
+    bool lasts;                         /* the server takes more requests after this answer */
+    bool open;                          /* the connection waits for one, to `peer` */
+    bool reused;                        /* it did, and no answer has come to this one yet */
+    uint32_t idle;                      /* since when it waits */
     uint8_t state;
     uint16_t status;
     bool moved, chunked, limited;
@@ -109,7 +113,10 @@ struct download {
     uint32_t started;
     bool progress;                      /* the cursor is in the line about it */
     int file;                           /* the DOS handle, or -1 */
-    char name[128];
+    union {
+        char name[128];                 /* of the file */
+        char peer[136];                 /* no file: https://host:port */
+    };
 };
 
 static struct netdrv {
@@ -918,7 +925,7 @@ void netdrv_process_end(uint16_t psp)
 
 /* ---- The WIFI command ---------------------------------------------------- */
 
-enum { DONE = 0, FAILED, TIMEOUT, CANCELLED };
+enum { DONE = 0, FAILED, TIMEOUT, CANCELLED, GONE };
 
 static uint32_t deadline(uint32_t ms) { return get_uticks() + ms * 1000u; }
 static bool expired(uint32_t when) { return (int32_t)(get_uticks() - when) >= 0; }
@@ -960,13 +967,14 @@ static bool next_line(void)
 
 /* Sends net->command and reads the answer up to OK or ERROR. The modem may
  * echo the command. `list` prints every other line, otherwise the last one
- * stays in net->text. ATC with a host has answers of its own. */
+ * stays in net->text. ATC with a host has answers of its own, and ATC alone,
+ * which tells whether the connection is still there. */
 static int at_command(const struct netdrv_shell *shell, uint32_t ms, bool list)
 {
     const uint32_t end = deadline(ms);
     const char *command = net->command;
     const char *echo = command + (*command == '\r');
-    const bool dial = !strncmp(command, "ATC", 3);
+    const bool dial = !strncmp(command, "ATC", 3), check = !strcmp(command, "ATC\r");
     uint32_t left = (uint32_t)strlen(command);
     net->text[0] = 0;
     net->line_len = 0;
@@ -980,7 +988,8 @@ static int at_command(const struct netdrv_shell *shell, uint32_t ms, bool list)
             const size_t len = strlen(net->line);
             if (!strcmp(net->line, "OK") || (dial && !strncmp(net->line, "CONNECT", 7)))
                 return DONE;
-            if (!strcmp(net->line, "ERROR") || (dial && !strcmp(net->line, "NO ANSWER")))
+            if (!strcmp(net->line, "ERROR") || (dial && !strcmp(net->line, "NO ANSWER")) ||
+                (check && !strncmp(net->line, "NO CARRIER", 10)))
                 return FAILED;
             if (!len || (!strncmp(net->line, echo, len) && echo[len] == '\r'))
                 continue;
@@ -1758,6 +1767,7 @@ int netdrv_ping(const struct netdrv_shell *shell, char *args)
 #define PACKET_SIZE     255u            /* the modem's CRC-8 is of 255 bytes at most */
 #define PACKETS_AHEAD   2u              /* what ATL can repeat */
 #define REDIRECTS       8u
+#define KEEP_TIME       120u            /* seconds without a request, then a new connection */
 
 static uint8_t crc8(const uint8_t *p, uint32_t len)
 {
@@ -2054,6 +2064,7 @@ static bool begin_file(const struct netdrv_shell *shell)
     }
     if (d->moved) {
         d->state = COMPLETE;
+        d->lasts = false;               /* there may be a page that says so */
         return true;
     }
     if (d->chunked)
@@ -2085,6 +2096,8 @@ static bool begin_file(const struct netdrv_shell *shell)
     d->started = get_uticks();
     d->total = d->left;
     d->state = d->chunked ? CHUNK_SIZE : d->limited && !d->left ? COMPLETE : BODY;
+    if (!d->chunked && !d->limited)
+        d->lasts = false;               /* its end is the answer's */
     return true;
 }
 
@@ -2099,11 +2112,16 @@ static bool take_line(const struct netdrv_shell *shell)
         d->type[0] = 0;
         d->left = 0;
         if (strncmp(line, "HTTP/1.", 7) || strlen(line) < 12) {
-            print("This is not a web server.\n");
+            if (!d->reused)
+                print("This is not a web server.\n");
             return false;
         }
+        d->lasts = d->sink && line[7] == '1';
         value = line + 9;
         parse_number(&value, 999, &n);
+        if (d->reused && n == 408)      /* it says so and closes what was idle for long */
+            return false;
+        d->reused = false;
         d->status = (uint16_t)n;
         if ((n >= 100 && n <= 200) || d->sink)
             ;
@@ -2135,6 +2153,10 @@ static bool take_line(const struct netdrv_shell *shell)
             d->limited = true;
         } else if ((value = field(line, "Transfer-Encoding")) != NULL) {
             d->chunked = !strncasecmp(value, "chunked", 7);
+        } else if ((value = field(line, "Connection")) != NULL) {
+            for (; *value; ++value)
+                if (!strncasecmp(value, "close", 5))
+                    d->lasts = false;
         } else if ((value = field(line, "Content-Encoding")) != NULL) {
             d->gzip = !strncasecmp(value, "gzip", 4) || !strncasecmp(value, "x-gzip", 6);
         } else if ((value = field(line, "Content-Type")) != NULL) {
@@ -2198,6 +2220,8 @@ static bool take_packet(const struct netdrv_shell *shell)
             d->line[d->line_len++] = c;
         }
     }
+    if (len)                            /* more than the answer */
+        d->lasts = false;
     return true;
 }
 
@@ -2244,12 +2268,13 @@ static int repair(const struct netdrv_shell *shell, bool *repeat)
     return result == CANCELLED ? result : FAILED;
 }
 
-/* Asks for packets until the answer is complete */
+/* Asks for packets until the answer is complete. GONE: the connection was there
+ * for an earlier request, and the server has closed it instead of an answer. */
 static int receive(const struct netdrv_shell *shell)
 {
     static const uint8_t xon = 0x11;
     struct download *d = &net->download;
-    uint32_t end = deadline(30000), shown = deadline(1000);
+    uint32_t end = deadline(d->reused ? 15000 : 30000), shown = deadline(1000);
     unsigned asked = 0, repairs = 0;
     bool idle = false;                  /* the server has sent nothing yet */
     bool repeat = false;                /* the modem has sent the next one before */
@@ -2288,13 +2313,17 @@ static int receive(const struct netdrv_shell *shell)
             idle = false;
             end = deadline(30000);
             if (!take_packet(shell))
-                return FAILED;
+                return d->reused ? GONE : FAILED;
         } else if (d->closed) {
             if (d->state == BODY && !d->limited)
                 break;
+            if (d->reused)
+                return GONE;
             tell(shell, "The server has closed the connection too early.\n");
             return FAILED;
         } else if (expired(end)) {
+            if (d->reused)
+                return GONE;
             tell(shell, "The server does not send any more.\n");
             return FAILED;
         } else {
@@ -2307,6 +2336,10 @@ static int receive(const struct netdrv_shell *shell)
             show_progress(shell);
         }
     }
+    /* The modem answers for each packet that it was asked for, now with empty ones */
+    d->lasts = d->lasts && !repeat && !d->closed;
+    for (; d->lasts && asked; --asked)
+        d->lasts = read_packet(shell) == DONE && d->number == d->expected++ && !d->length && !d->closed;
     return DONE;
 }
 
@@ -2330,6 +2363,8 @@ static int send_data(const struct netdrv_shell *shell, const char *p, uint32_t l
             failures = 0;
         } else if (result == CANCELLED || until_silence(shell)) {
             return CANCELLED;
+        } else if (net->download.reused) {
+            return GONE;
         } else if (++failures > 2) {
             print("The server does not take the request.\n");
             return FAILED;
@@ -2368,8 +2403,8 @@ static int send_head(const struct netdrv_shell *shell, const dos_net_request *re
                                 "Content-Type: %.120s\r\nContent-Length: %lu\r\n",
                                 request && request->type ? request->type :
                                 "application/x-www-form-urlencoded", (unsigned long)length);
-    n += (uint32_t)snprintf(d->line + n, sizeof(d->line) - n, "Connection: close\r\n%s",
-                            fields ? "" : "\r\n");
+    n += (uint32_t)snprintf(d->line + n, sizeof(d->line) - n, "Connection: %s\r\n%s",
+                            sink ? "keep-alive" : "close", fields ? "" : "\r\n");
     if (!result)
         result = send_request(shell, d->line);
     if (!result && fields) {
@@ -2380,28 +2415,38 @@ static int send_head(const struct netdrv_shell *shell, const dos_net_request *re
     return result;
 }
 
-/* One request and its answer. body: the fields of a form for POST, or NULL. */
+/* One request and its answer. body: the fields of a form for POST, or NULL.
+ * d->reused: through the connection that is there. GONE: it is not any more. */
 static int fetch(const struct netdrv_shell *shell, const dos_net_request *request,
                  const char *body, bool redirected)
 {
     struct download *d = &net->download;
     const uint32_t length = !body ? 0 : request && request->length ? request->length :
                             (uint32_t)strlen(body);
-    d->expected = 1;
     d->closed = false;
     d->state = HEAD_STATUS;
     d->line_len = 0;
-    int result = AT(60000, "ATC%s\"%s:%u\"\r", d->to.secure ? "S" : "", d->to.host,
+    int result = d->reused ? AT(1000, "ATC\r") :
+                 AT(60000, "ATC%s\"%s:%u\"\r", d->to.secure ? "S" : "", d->to.host,
                     (unsigned)d->to.port);
+    if (result == CANCELLED)
+        return result;
     if (result) {
-        if (result != CANCELLED)
-            print("No connection.\n");
+        if (d->reused)
+            return GONE;
+        print("No connection.\n");
         return result;
     }
-    /* CONNECT and the number */
+    /* CONNECT or CONNECTED, and the number */
     const char *p = net->line + strcspn(net->line, " ");
+    uint32_t number = 0;
     p += *p == ' ';
-    parse_number(&p, 0xFFFFFF, &d->connection);
+    parse_number(&p, 0xFFFFFF, &number);
+    if (!d->reused)
+        d->expected = 1;
+    else if (number != d->connection)
+        return GONE;
+    d->connection = number;
 
     result = send_head(shell, request, body, length, redirected);
     if (!result && length)
@@ -2443,6 +2488,22 @@ static void enter_ppp(const struct netdrv_shell *shell)
     }
 }
 
+/* The modem is without a connection from here on */
+static int hang_up(const struct netdrv_shell *shell)
+{
+    if (net->mode == MODE_AT && !net->download.stale) {
+        const int result = AT(3000, "\rATH\r");
+        if (result == DONE || result == CANCELLED)
+            return result;
+        net->download.stale = true;
+    }
+    return leave_ppp(shell);
+}
+
+/* The connection stays for the next request, if that is to the same server: a
+ * new one costs a second or more with https. The server may close it at any
+ * time, then the request is sent again through a new one. What may change
+ * something there must not be sent twice, so it always gets a new one. */
 int netdrv_http_get(const struct netdrv_shell *shell, const dos_net_request *request,
                     const dos_net_sink *sink)
 {
@@ -2457,19 +2518,28 @@ int netdrv_http_get(const struct netdrv_shell *shell, const dos_net_request *req
         print("This is not an address like https://host/path.\n");
         return DOS_NET_FAILED;
     }
-    int result = FAILED;
-    if (net->mode == MODE_AT && !d->stale)
-        result = AT(3000, "\rATH\r");
-    if (result == FAILED || result == TIMEOUT)
-        result = leave_ppp(shell);
+    d->head_only = request->method && !strcmp(request->method, "HEAD");
+    d->reused = d->open && !d->stale && net->mode == MODE_AT && !body &&
+                (d->head_only || !request->method || !strcmp(request->method, "GET")) &&
+                strlen(d->peer) == d->to.path && !memcmp(d->peer, d->to.url, d->to.path) &&
+                get_uticks() - d->idle < KEEP_TIME * 1000000u;
+    d->open = d->lasts = false;
+    int result = d->reused ? DONE : hang_up(shell);
     d->stale = true;
     d->stopped = false;
-    d->head_only = request->method && !strcmp(request->method, "HEAD");
     d->sink = sink;
     d->file = -1;
     d->received = 0;
     for (unsigned i = 0; result == DONE; ++i) {
         result = fetch(shell, request, body, redirected);
+        if (result == GONE) {
+            d->reused = d->stale = false;
+            result = hang_up(shell);
+            d->stale = true;
+            if (!result)
+                result = fetch(shell, request, body, redirected);
+        }
+        d->reused = false;
         if (result || !d->moved)
             break;
         if (i == REDIRECTS) {
@@ -2486,6 +2556,11 @@ int netdrv_http_get(const struct netdrv_shell *shell, const dos_net_request *req
     }
     d->sink = NULL;
     d->stale = result != DONE;
+    if (result == DONE && d->lasts) {
+        d->open = true;
+        d->idle = get_uticks();
+        snprintf(d->peer, sizeof(d->peer), "%.*s", (int)d->to.path, d->to.url);
+    }
     return result == DONE ? DOS_NET_DONE :
            result == CANCELLED || d->stopped ? DOS_NET_CANCELLED : DOS_NET_FAILED;
 }

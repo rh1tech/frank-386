@@ -873,10 +873,19 @@ was reported in the captured benchmark round.
   that is silent is given up (30 s for the answer, 20 s for more data), a file
   that cannot fit is refused by its length. Run on the host build with a
   server that is silent, a file that is cut off, and files that are too large.
-- [ ] To verify on hardware: the status line and the time limits of WinWeb.
+- [x] Verified on hardware: the status line and the time limits of WinWeb.
+- [x] The files of one server come through one connection (`netdrv.c`, for
+  `WEB` and programs with the network API): the modem stays connected after an
+  answer, the next request to the same server goes there. If the server has
+  closed it, the request is sent again through a new one. The 44 requests of
+  the first page of murmulator.ru need 15 connections. Run on the host with
+  the code of ZiModem's command mode: servers that close, say 408 or nothing,
+  damaged bytes on the line, ESC at any moment.
+- [ ] To verify on hardware: the pages of murmulator.ru in WinWeb and links to
+  the same server in `WEB` with one connection.
 - [ ] WinWeb has no canvas, no WebP, no fonts of the network, no shadows;
   `localStorage` is forgotten when it ends. A page's files come one after
-  another, each by a connection of its own.
+  another.
 
 ## TODO: OSD
 
