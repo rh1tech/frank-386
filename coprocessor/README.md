@@ -867,8 +867,13 @@ was reported in the captured benchmark round.
   corners and opacity. Run on the host build: the pages of murmulator.ru,
   pypi.org and nodejs.org compared with Chromium element by element (place
   and size), random pages and drawings under AddressSanitizer, little memory.
-- [ ] To verify on hardware: murmulator.ru and other sites in WinWeb, how long
-  the drawings take.
+- [x] Verified on hardware: murmulator.ru in WinWeb.
+- [x] WinWeb's status line shows the file, the server and the seconds of
+  waiting, the percent of a download, of the layout and of a picture. A server
+  that is silent is given up (30 s for the answer, 20 s for more data), a file
+  that cannot fit is refused by its length. Run on the host build with a
+  server that is silent, a file that is cut off, and files that are too large.
+- [ ] To verify on hardware: the status line and the time limits of WinWeb.
 - [ ] WinWeb has no canvas, no WebP, no fonts of the network, no shadows;
   `localStorage` is forgotten when it ends. A page's files come one after
   another, each by a connection of its own.

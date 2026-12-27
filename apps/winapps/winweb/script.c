@@ -3437,6 +3437,18 @@ static void begin(scripts *j, JSValue at, node *n, const char **url)
     }
 }
 
+int js_files(const page *p, int *asked)
+{
+    int count = 0;
+    *asked = 0;
+    for (node *n = p->root; n; n = step(p->root, n))
+        if (is(n, N_script) && n->x && attribute_get(n, N_src) && script_kind(n) == CLASSIC) {
+            count++;
+            *asked += n->x->ran == RAN_DONE;
+        }
+    return count;
+}
+
 bool js_next(page *p, const char **url)
 {
     scripts *j = p->js;

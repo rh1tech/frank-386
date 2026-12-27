@@ -36,12 +36,22 @@
 #define MAX_TEXT    (2048u * 1024u)
 #define MAX_REFRESHES 5                 /* one after another without the user */
 #define STORE_SIZE  (256u * 1024u)      /* localStorage, sessionStorage of all servers */
-#define LOG_SIZE    8192                /* the messages of the scripts */
+#define LOG_SIZE    8192                /* the messages of the page */
 #define FIELDS_SIZE 6000                /* of the head of a request */
 #ifndef WINAPP_STACK                    /* STACK in CMakeLists.txt */
 #define WINAPP_STACK (256u * 1024u)
 #endif
 #define STACK_LEFT  (WINAPP_STACK / 16 * 5)     /* what is not for scripts: a layout may need it */
+
+/* Seconds without a sign of the server until a request is given up */
+#define ANSWER_TIME 30                  /* for the beginning of the answer */
+#define DATA_TIME   20                  /* for more of it */
+#define LONG_TIME   60                  /* a page, a file to save, the data of a script */
+#define SILENT_TIME (5 * 60)            /* so long a server that is silent is not asked again */
+#define MAX_SILENT  8
+#define NAME_SIZE   44                  /* of a file, of a server, in the status line */
+
+#define TOO_LARGE   "It is too large for the memory."
 
 #define TOOLS       32                  /* the height of the tool bar */
 #define BUTTON      26
@@ -62,6 +72,7 @@ enum { NEW = -1, AGAIN = -2, SAVE = -3, CONNECT = -4 };     /* or the index of a
 
 const dos_net_api *net;
 int (*work_goes_on)(void);
+void (*work_shows)(int percent);
 
 static HINSTANCE hinst;
 static HWND hmain, hview, haddress, hfind;
@@ -121,6 +132,7 @@ static void put(char *to, uint32_t size, const char *t)
 /* ---------------------------------------------------------- the status line */
 
 static char status[160], hover[160];
+static uint32_t hover_at;               /* since when it is there */
 
 static void status_rect(RECT *r)
 {
@@ -136,13 +148,70 @@ static void draw_status(void)
     UpdateWindow(hmain);
 }
 
+/* A link under the mouse hides it only for a while: something is going on */
 static void say(const char *t)
 {
     if (!strcmp(status, t))
         return;
     put(status, sizeof(status), t);
+    if (hover[0] && GetTickCount() - hover_at > 3000)
+        hover[0] = 0;
     if (!hover[0])
         draw_status();
+}
+
+/* Straight into the window: it works while a page is being laid out, too, when
+ * nothing may be painted of it */
+static void status_text(HDC dc, const char *t)
+{
+    RECT r;
+    status_rect(&r);
+    const HGDIOBJ old = SelectObject(dc, small_font);
+    r.top++;
+    SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
+    SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+    ExtTextOut(dc, 6, r.top + 2, ETO_OPAQUE | ETO_CLIPPED, &r, t, (UINT)strlen(t), NULL);
+    SelectObject(dc, old);
+}
+
+/* What takes long without the network: how far it is, once it has lasted a while */
+static struct {
+    char what[60];
+    uint32_t start, next;
+    bool shown;
+} job;
+
+static void job_shows(int percent)
+{
+    char t[80];
+    const uint32_t at = GetTickCount();
+    if (at - job.start < 400 || (int32_t)(at - job.next) < 0 || IsIconic(hmain))
+        return;
+    job.next = at + 250;
+    job.shown = true;
+    wsprintf(t, "%s %d%%...", (LPSTR)job.what, percent > 100 ? 100 : percent);
+    HDC dc = GetDC(hmain);
+    status_text(dc, t);
+    ReleaseDC(hmain, dc);
+}
+
+static void job_begin(const char *what)
+{
+    put(job.what, sizeof(job.what), what);
+    job.start = job.next = GetTickCount();
+    job.shown = false;
+    work_shows = job_shows;
+}
+
+static void job_end(void)
+{
+    RECT r;
+    work_shows = NULL;
+    if (job.shown) {
+        job.shown = false;
+        status_rect(&r);
+        InvalidateRect(hmain, &r, FALSE);
+    }
 }
 
 static void say_hover(const char *t)
@@ -150,6 +219,7 @@ static void say_hover(const char *t)
     if (!strncmp(hover, t, sizeof(hover) - 1))
         return;
     put(hover, sizeof(hover), t);
+    hover_at = GetTickCount();
     draw_status();
 }
 
@@ -180,11 +250,19 @@ static int goes_on(void)
 static struct {
     bool open;
     char said[700];                     /* by the driver, since the last request */
-    uint32_t next;                      /* when to show the progress again */
-    bool transfers;
-    int picture, pictures;
+    char of[40];                        /* what the next file is: "picture 2 of 7" */
     /* The request that is under way */
     bool busy;
+    bool asking;                        /* the driver has it */
+    bool transfers, answered;           /* the answer has begun; answered: also when it has ended */
+    bool part;                          /* of the page: the page can do without it */
+    bool modem_busy;                    /* it has not let go of the last connection at once */
+    bool cut;                           /* it is given up here; line.said tells why */
+    bool head_only;
+    char file[NAME_SIZE], site[NAME_SIZE];
+    uint32_t next;                      /* when to look at it again */
+    uint32_t moved;                     /* when something has come, or the server was asked */
+    uint32_t received, length;          /* length: 0, it is not known */
     bool with_timers;                   /* those of the page may run meanwhile */
     bool dropped;                       /* the script does not want it any more */
     bool foreign;                       /* another server than the page's: no cookies */
@@ -196,15 +274,20 @@ static struct {
 } line;
 
 /* The last line of what the driver has said */
-static void say_said(void)
+static void last_said(char *t, uint32_t size)
 {
-    char t[200];
     const char *from = line.said;
     for (const char *c = from; *c; c++)
         if (*c == '\n' && c[1])
             from = c + 1;
-    put(t, sizeof(t), from);
+    put(t, size, from);
     t[until(t, "\r\n")] = 0;
+}
+
+static void say_said(void)
+{
+    char t[200];
+    last_said(t, sizeof(t));
     if (t[0])
         say(t);
 }
@@ -217,32 +300,128 @@ static void net_print(void *context, const char *text)
     for (; *text && n + 5 < sizeof(ansi); text++)
         n += (uint32_t)to_ansi(net->to_unicode(DOS_NET_CP866, (uint8_t)*text), ansi + n);
     ansi[n] = 0;
+    if (line.asking && !line.transfers && find_text(ansi, "still busy"))
+        line.modem_busy = true;
     if (strlen(line.said) + strlen(ansi) + 1 < sizeof(line.said))
         append(line.said, sizeof(line.said), ansi);
     say_said();
 }
 
+static void put_utf8(char *to, uint32_t size, const char *t);
+static int digit(char c);
+
+/* As much of it as the status line has room for: without the middle */
+static void name_put(char *to, const char *t)
+{
+    const uint32_t n = (uint32_t)strlen(t), end = 15;
+    put(to, NAME_SIZE, t);
+    if (n >= NAME_SIZE) {
+        to[NAME_SIZE - end - 4] = 0;
+        append(to, NAME_SIZE, "...");
+        append(to, NAME_SIZE, t + n - end);
+    }
+}
+
+/* The file and the server of an address, for the status line. A relative one has
+ * only the file. */
+static void line_names(const char *url)
+{
+    char t[200], name[200];
+    uint32_t n = 0;
+    const char *host = find_text(url, "://");
+    host = host ? host + 3 : url;
+    const char *const path = host == url ? url : host + until(host, "/?#");
+    const uint32_t end = until(path, "?#");
+    uint32_t from = end ? end - 1 : 0;  /* a '/' at the end is of the name */
+    while (from && path[from - 1] != '/')
+        from--;
+    for (uint32_t i = from; i < end && n + 1 < sizeof(t); i++) {
+        t[n] = path[i];
+        if (path[i] == '%' && digit(path[i + 1]) >= 2 && digit(path[i + 2]) >= 0) {
+            t[n] = (char)(digit(path[i + 1]) * 16 + digit(path[i + 2]));
+            i += 2;
+        }
+        n++;
+    }
+    t[n] = 0;
+    put_utf8(name, sizeof(name), t);
+    name_put(line.file, name[0] && strcmp(name, "/") ? name : line.part ? "/" : "the page");
+    n = (uint32_t)(path - host);
+    put(t, n + 1 < sizeof(t) ? n + 1 : sizeof(t), host);
+    name_put(line.site, t);
+}
+
+static void append_size(char *to, uint32_t size, uint32_t n)
+{
+    char t[20];
+    wsprintf(t, n < 10240 ? "%lu bytes" : "%lu KB", (unsigned long)(n < 10240 ? n : n / 1024));
+    append(to, size, t);
+}
+
 static void say_progress(void)
 {
-    uint32_t received = 0, speed = 0;
-    char t[100], more[60];
-    net->progress(&received, &speed);
-    if (!received)
+    uint32_t received, speed;
+    char t[sizeof(status)], more[60];
+    const uint32_t waited = (GetTickCount() - line.moved) / 1000;
+    if (!line.transfers) {
+        wsprintf(t, "Asking for %s: %s [waiting %lus%s]", (LPSTR)line.file, (LPSTR)line.site, (unsigned long)waited,
+                 (LPSTR)(line.modem_busy ? ", the modem was busy" : ""));
+        say(t);
         return;
-    t[0] = 0;
-    if (line.pictures)
-        wsprintf(t, "Picture %d of %d: ", line.picture, line.pictures);
-    if (received < 10240)
-        wsprintf(more, "%lu bytes", (unsigned long)received);
-    else
-        wsprintf(more, "%lu KB", (unsigned long)(received / 1024));
-    append(t, sizeof(t), more);
-    if (speed) {
-        wsprintf(more, ", %lu.%lu KB/s", (unsigned long)(speed / 1024),
-                 (unsigned long)(speed % 1024 * 10 / 1024));
+    }
+    net->progress(&received, &speed);
+    wsprintf(t, "Loading %s: ", (LPSTR)line.file);
+    if (line.length) {
+        const uint32_t percent = (uint32_t)((uint64_t)received * 100 / line.length);
+        wsprintf(more, "%lu%% of ", (unsigned long)(percent > 100 ? 100 : percent));
         append(t, sizeof(t), more);
     }
+    append_size(t, sizeof(t), line.length ? line.length : received);
+    if (waited > 2) {
+        wsprintf(more, " [waiting %lus]", (unsigned long)waited);
+        append(t, sizeof(t), more);
+    } else if (speed) {
+        wsprintf(more, ", %lu.%lu KB/s", (unsigned long)(speed / 1024), (unsigned long)(speed % 1024 * 10 / 1024));
+        append(t, sizeof(t), more);
+    }
+    if (line.of[0]) {
+        append(t, sizeof(t), " - ");
+        append(t, sizeof(t), line.of);
+    }
     say(t);
+}
+
+/* The request ends here, but the line is all right: the next one can come */
+static void cut(const char *why)
+{
+    line.cut = true;
+    put(line.said, sizeof(line.said), why);
+}
+
+/* Too long without a sign of life? The driver itself waits up to a minute for
+ * the connection, and half of one for more data. */
+static bool gives_up(void)
+{
+    uint32_t received = 0, speed, limit;
+    char t[NAME_SIZE + 60];
+    if (line.transfers) {
+        net->progress(&received, &speed);
+        if (received != line.received) {
+            line.received = received;
+            line.moved = GetTickCount();
+        }
+        limit = line.part ? DATA_TIME : LONG_TIME;
+    } else {
+        limit = (line.part ? ANSWER_TIME : LONG_TIME) + (line.modem_busy ? LONG_TIME : 0);
+    }
+    if (GetTickCount() - line.moved < limit * 1000)
+        return false;
+    if (line.transfers)
+        wsprintf(t, "%s has sent nothing more for %lu seconds.", (LPSTR)line.site, (unsigned long)limit);
+    else
+        wsprintf(t, "%s has not answered in %lu seconds.", (LPSTR)line.site, (unsigned long)limit);
+    cut(t);
+    return true;
 }
 
 static void serve(bool timers);
@@ -252,13 +431,22 @@ static void scripts_forget(void);
 static int net_wait(void *context)
 {
     (void)context;
-    if (line.transfers && (int32_t)(GetTickCount() - line.next) >= 0) {
-        line.next = GetTickCount() + 400;
+    const uint32_t start = GetTickCount();
+    if (line.asking && (int32_t)(start - line.next) >= 0) {
+        line.next = start + 400;
+        if (gives_up())
+            return 1;
         say_progress();
     }
     if (goes_on())
         return 1;
     serve(line.with_timers);
+    const uint32_t end = GetTickCount();
+    if (end - start > 200) {            /* a script, a dialog: nobody has listened to the server */
+        line.moved += end - start;
+        if ((int32_t)(line.moved - end) > 0)
+            line.moved = end;
+    }
     return stop || closing || line.dropped || leaves();
 }
 
@@ -529,6 +717,7 @@ static const char *net_fields(void *context, const char *url)
     static char *fields;
     uint32_t used = 0;
     (void)context;
+    line_names(url);                    /* a redirection may lead elsewhere */
     if (!fields && !(fields = (char *)malloc(FIELDS_SIZE)))
         return line.lines;
     if (line.lines && strlen(line.lines) < FIELDS_SIZE - 20) {
@@ -1000,7 +1189,8 @@ static int most_y(void) { return now && page_height(now) > view_h ? page_height(
 static int most_x(void) { return now && page_width(now) > view_w ? page_width(now) - view_w : 0; }
 
 static bool scrolled, resized;          /* the scripts are to hear of it */
-static char *messages;                  /* of the page's scripts, Windows-1251 */
+static char *messages;                  /* of the page's scripts, what has not been loaded; Windows-1251 */
+static int absent;                      /* files of the page that have not come */
 
 static void scroll_to(int x, int y)
 {
@@ -1036,7 +1226,9 @@ static void show(void)
     const uint32_t start = GetTickCount();
     const char *const mark = at_y ? page_mark(now, at_y, &below) : NULL;
     HDC dc = GetDC(hview);
+    job_begin("DOM rendering");
     page_layout(now, dc, view_w > 60 ? view_w : 60, view_h);
+    job_end();
     ReleaseDC(hview, dc);
     COLORREF own[16];
     colours_own(own, page_colours(now, own, 16));       /* all of it is drawn again below */
@@ -1367,10 +1559,12 @@ static struct {
     visit *visit;                       /* of the history */
 } in;
 
+/* A page goes on without its copy, of a file all is needed */
 static bool collect(const uint8_t *data, uint32_t len)
 {
+    const bool needed = !in.to_page || in.kind == KIND_PICTURE;
     if (in.lost)
-        return true;
+        return !needed;
     if (in.len + len > in.room) {
         uint32_t room = in.room + in.room / 2 + len + 8192;
         uint8_t *more = NULL;
@@ -1381,7 +1575,9 @@ static bool collect(const uint8_t *data, uint32_t len)
             in.data = NULL;
             in.len = in.room = 0;
             in.lost = true;
-            return true;
+            if (needed)
+                cut(TOO_LARGE);
+            return !needed;
         }
         in.data = more;
         in.room = room;
@@ -1393,12 +1589,12 @@ static bool collect(const uint8_t *data, uint32_t len)
 
 static bool to_page(const uint8_t *data, uint32_t len)
 {
-    collect(data, len);
+    const bool good = collect(data, len);
     if (in.kind != KIND_PICTURE && now) {
         page_data(now, data, len);
         show_some();
     }
-    return true;
+    return good;
 }
 
 static bool to_file(const uint8_t *data, uint32_t len)
@@ -1424,9 +1620,13 @@ static bool packed_begin(void)
 static int net_data(void *context, const uint8_t *data, uint32_t len)
 {
     (void)context;
-    if (in.packed)
-        return net->inflate_feed(in.z, data, len) >= 0;
-    return in.put(data, len);
+    if (!in.packed)
+        return in.put(data, len);
+    if (net->inflate_feed(in.z, data, len) >= 0)
+        return 1;
+    if (!line.cut && !stop && !closing)
+        cut("The packed file is damaged.");
+    return 0;
 }
 
 /* `here` is the new one, or, without the memory for it, what it was */
@@ -1461,6 +1661,7 @@ static void place_keep(void)            /* of the page on display, for its visit
     visits[here]->y = at_y;
 }
 
+static void forget_silent(void);
 static uint32_t last_bytes;             /* the memory of the last page, for about:scripts */
 static bool leaving;                    /* the scripts can only put something by now */
 
@@ -1487,6 +1688,9 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
     scripts_forget();
     if (messages && !begins(url, "about:"))
         messages[0] = 0;
+    absent = 0;
+    if (in.reload)
+        forget_silent();
     page_free(now);
     now = p;
     in.kind = kind;
@@ -1540,6 +1744,13 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
     return true;
 }
 
+static void too_large(void)
+{
+    char t[80];
+    wsprintf(t, "With %lu KB it is too large for the memory.", (unsigned long)(line.length / 1024));
+    cut(t);
+}
+
 static int net_begin(void *context, const dos_net_answer *answer)
 {
     (void)context;
@@ -1559,37 +1770,146 @@ static int net_begin(void *context, const dos_net_answer *answer)
             kind = KIND_TEXT;
         else
             in.download = true;
-        if (in.download || !page_begin(answer->url, kind, net->charset_of(type)))
+        if (kind == KIND_PICTURE && !in.download) {
+            in.limit = MAX_PICTURE;
+            if (answer->limited && answer->length > in.limit) {
+                line.length = answer->length;
+                too_large();
+                return 0;
+            }
+        }
+        if (in.download)
             return 0;
+        if (!page_begin(answer->url, kind, net->charset_of(type))) {
+            cut("There is not enough memory for this page.");
+            return 0;
+        }
     }
     if (!in.to_page) {
         free(in.from);
         in.from = copy_text(answer->url);
         in.charset = net->charset_of(type);
     }
-    line.transfers = true;
+    line.transfers = line.answered = true;
+    line.moved = GetTickCount();
+    line.received = 0;
+    line.length = answer->limited && !line.head_only ? answer->length : 0;
+    if (line.part && answer->status >= 400 && (!line.length || line.length > 8192)) {
+        cut("The server does not have it.");    /* a page that says so is not needed */
+        return 0;
+    }
+    /* All of it must fit, better now than after minutes */
+    if (line.length && in.put == collect) {
+        uint8_t *room = NULL;
+        while (line.length <= in.limit && !(room = (uint8_t *)malloc(line.length)) && make_room()) {}
+        if (!room) {
+            too_large();
+            return 0;
+        }
+        free(in.data);
+        in.data = room;
+        in.room = line.length;
+    }
     return !answer->gzip || packed_begin();
 }
 
 static const dos_net_sink sink = { net_begin, net_data, net_field };
 
+/* Servers that have not answered: a page can have dozens of files there, and
+ * each would take its time again */
+static struct { char name[64]; uint32_t at; int failures; } silent[MAX_SILENT];
+
+static void forget_silent(void) { memset(silent, 0, sizeof(silent)); }
+
+static int silent_find(const char *url)
+{
+    char name[sizeof(silent[0].name)];
+    host_of(url, name, sizeof(name));
+    for (int i = 0; name[0] && i < MAX_SILENT; i++)
+        if (!strcmp(silent[i].name, name))
+            return i;
+    return -1;
+}
+
+/* Twice in a row: once can be the line */
+static bool is_silent(const char *url)
+{
+    const int i = silent_find(url);
+    return i >= 0 && silent[i].failures > 1 && GetTickCount() - silent[i].at < SILENT_TIME * 1000u;
+}
+
+static void silent_note(const char *url, bool answers)
+{
+    int i = silent_find(url);
+    if (answers) {
+        if (i >= 0)
+            silent[i].name[0] = 0;
+        return;
+    }
+    if (i < 0) {
+        i = 0;
+        for (int k = 1; k < MAX_SILENT && silent[i].name[0]; k++)
+            if (!silent[k].name[0] || (int32_t)(silent[k].at - silent[i].at) < 0)
+                i = k;
+        host_of(url, silent[i].name, sizeof(silent[i].name));
+        silent[i].failures = 0;
+    }
+    silent[i].failures++;
+    silent[i].at = GetTickCount();
+}
+
+/* A file of the page has not come: for the messages, and for "Done." */
+static void missed(const char *url)
+{
+    char *t = (char *)malloc(700);
+    if (t && !stop && !closing && !leaves()) {
+        absent++;
+        put(t, 500, "Not loaded: ");
+        append(t, 500, url);
+        append(t, 700, " - ");
+        if (in.status >= 400)
+            wsprintf(t + strlen(t), "error %lu", (unsigned long)in.status);
+        else
+            last_said(t + strlen(t), 150);
+        host_log(t);
+    }
+    free(t);
+}
+
+static void say_done(void)
+{
+    char t[80] = "Done.";
+    if (absent)
+        wsprintf(t, "Done, but %d file%s missing: View, Page Messages.", absent,
+                 (LPSTR)(absent > 1 ? "s are" : " is"));
+    say(t);
+}
+
 static int fetch_as(const dos_net_request *r)
 {
     in.packed = false;
     line.said[0] = 0;
-    line.transfers = line.dropped = false;
+    line.transfers = line.dropped = line.asking = line.modem_busy = line.cut = line.answered = false;
+    line.head_only = r->method && !strcmp(r->method, "HEAD");
     line.head_len = 0;
     line.busy = true;
     int result = net_open();
     if (result == DOS_NET_DONE) {
+        line_names(r->url);
+        line.asking = true;
+        line.moved = GetTickCount();
+        line.next = line.moved + 400;
+        say_progress();
         result = net->request(&host, r, &sink);
+        result = result == DOS_NET_CANCELLED && line.cut ? DOS_NET_FAILED : result;
         if (result == DOS_NET_OFFLINE || result == DOS_NET_BUSY) {  /* open() again next time */
             net->close(&host);
             line.open = false;
         }
     }
-    line.transfers = line.busy = false;
+    line.transfers = line.busy = line.asking = line.part = false;
     line.lines = NULL;
+    line.of[0] = 0;
     return result;
 }
 
@@ -1600,7 +1920,18 @@ static int fetch(const char *url, const char *body, const char *accept)
     line.foreign = !in.to_page && in.put == collect && !same_site(url, here_url());
     line.with_timers = !in.to_page;
     line.heads = false;
-    return fetch_as(&r);
+    if (in.to_page || in.put != collect)
+        return fetch_as(&r);
+    if (is_silent(url)) {
+        cut("The server does not answer.");
+        line.of[0] = 0;
+        return DOS_NET_FAILED;
+    }
+    line.part = true;
+    const int result = fetch_as(&r);
+    if (line.answered || result == DOS_NET_FAILED)
+        silent_note(url, line.answered);
+    return result;
 }
 
 static bool file_read(const char *url)
@@ -1784,6 +2115,8 @@ static const text *text_load(const char *link, const char *base, const char *acc
     if (*result != DOS_NET_DONE || in.lost || stop || closing || in.status >= 400 ||
         !(t = (text *)calloc(1, sizeof(text)))) {
         *result = *result == DOS_NET_DONE ? DOS_NET_FAILED : *result;
+        if (*result == DOS_NET_FAILED && begins(url, "http"))
+            missed(url);
         free(url);
         in_clear();
         return NULL;
@@ -1845,8 +2178,13 @@ static bool sheet_next(void)
     stop = false;
     work(true);
     if (link && base) {
-        say("Loading style sheets...");
+        int i, count;
+        page_sheets(now, &i, &count);
+        wsprintf(line.of, "style sheet %d of %d", i + 1, count);
         const text *t = text_load(link, base, "text/css,*/*;q=0.1", &result);
+        line.of[0] = 0;
+        if (t)
+            say("Reading style sheets...");
         if (!step_ended(result)) {
             /* the others would fail, too */
         } else if (page_sheet(now) == s && !strcmp(s->url, link)) {
@@ -1935,6 +2273,9 @@ static void pictures_want(void)
     }
     for (picture *p = pictures; p; p = p->next)
         p->wanted = false;
+    job_begin("DOM rendering");         /* the styles; the layout comes next */
+    page_images(now, NULL);
+    job_end();
     for (node *n = NULL; (n = page_images(now, n)) != NULL; ) {
         image_size(now, n, &w, &h, &fit);
         picture *p = picture_for(image_address(n), url, w, h, fit, image_under(now, n));
@@ -2045,17 +2386,14 @@ static bool picture_next(void)
     in_clear();
     in.put = collect;
     in.limit = MAX_PICTURE;
-    line.pictures = (int)m.seen;
-    line.picture = (int)(m.seen - m.waiting + 1);
     int result = DOS_NET_DONE;
     if (begins(p->url, "file:") || begins(p->url, "data:")) {
         if (!(p->url[0] == 'f' ? file_read(p->url) : data_read(p->url)))
             result = DOS_NET_FAILED;
     } else {
-        say("Loading pictures...");
+        wsprintf(line.of, "picture %lu of %lu", (unsigned long)(m.seen - m.waiting + 1), (unsigned long)m.seen);
         result = fetch(p->url, NULL, "image/png,image/jpeg,image/gif,image/svg+xml");
     }
-    line.pictures = 0;
     if (closing || leaves())
         return true;                    /* the same one again after SAVE */
     if (stop && !wanted.url) {          /* by the user: no more pictures of this page */
@@ -2067,7 +2405,10 @@ static bool picture_next(void)
         return true;                    /* this one again, later */
     p->state = PIC_BAD;
     if (result == DOS_NET_DONE && in.data && (!in.status || in.status == 200)) {
-        if (!picture_read(p, in.data, in.len) && stop) {
+        job_begin("Drawing the picture");
+        const bool good = picture_read(p, in.data, in.len);
+        job_end();
+        if (!good && stop) {
             p->state = PIC_WAITS;
             rest_stopped = !wanted.url;
             return true;
@@ -2075,6 +2416,8 @@ static bool picture_next(void)
     } else if (result == DOS_NET_OFFLINE || result == DOS_NET_CANCELLED || result == DOS_NET_BUSY) {
         p->state = PIC_WAITS;
         rest_stopped = true;        /* the others would fail, too */
+    } else if (begins(p->url, "http")) {
+        missed(p->url);
     }
     in_clear();
     uint32_t sum = 0;
@@ -2139,7 +2482,8 @@ static void feed_text(const char *t)
 static void feed_own(const char *url)
 {
     if (begins(url, "about:scripts")) {
-        feed("<title>Script Messages</title><h2>What the scripts of the last page have said</h2><pre>");
+        feed("<title>Page Messages</title><h2>What the last page's scripts have said, and what of it has not been "
+             "loaded</h2><pre>");
         feed_text(messages && messages[0] ? messages : "Nothing.");
         char t[60];
         wsprintf(t, "</pre><p>The page took %lu KB of memory.", (unsigned long)(last_bytes / 1024));
@@ -2178,19 +2522,22 @@ static void page_finish(void)
             p->used = now_id;
             p->most_w = view_w - 16;
             p->under = RGB(255, 255, 255);
+            job_begin("Drawing the picture");
             picture_read(p, in.data, in.len);
+            job_end();
             p->next = pictures;
             pictures = p;
             feed("<title>Picture</title><img src=\"");
             feed(url);
             feed("\" alt=\"This picture cannot be shown.\">");
         } else {
+            feed("<p>" TOO_LARGE);
             free(p);
             free(url);
         }
     }
     page_end(now);
-    if (in.data && !copy_find(now_id)) {
+    if (in.data && in.len <= COPIES_SIZE && !copy_find(now_id)) {
         copy_add(in.data, in.len, in.charset, in.kind);
         in.data = NULL;
         in.len = in.room = 0;
@@ -2452,8 +2799,10 @@ static void load(void)                  /* what is wanted */
                     say("There is not enough memory for all of this page.");
                 else if (!stop && result == DOS_NET_FAILED && line.said[0])
                     say_said();
+                else if (stop)
+                    say("Stopped.");
                 else
-                    say(stop ? "Stopped." : "Done.");
+                    say_done();
                 /* What the user has stopped stays so */
                 rest_stopped = stop && !wanted.url;
             }
@@ -2488,7 +2837,9 @@ int host_goes_on(void)
     last = t;
     if (t - since > 1500) {
         work(true);
-        say("A script is running. ESC stops it.");
+        char told[60];
+        wsprintf(told, "A script is running [%lus]. ESC stops it.", (unsigned long)((t - since) / 1000));
+        say(told);
     }
     return goes_on();
 }
@@ -2894,7 +3245,6 @@ bool host_store(int kind, const char *key, const char *value)
 const char *host_text(const char *url, uint32_t *len, const char **from)
 {
     int result;
-    say("Loading scripts...");
     const text *t = text_load(url, here_url(), "*/*", &result);
     if (!t)
         return NULL;
@@ -3118,7 +3468,6 @@ static bool request_next(void)
     a->next = NULL;
     stop = false;
     work(true);
-    say("Loading data...");
     memset(&to, 0, sizeof(to));
     const int result = a->r.method && a->r.url && a->r.head && a->r.type ? ask_now(&a->r, &to) : DOS_NET_DONE;
     if (!line.dropped && !step_ended(result) && !rest_stopped && wanted.how == SAVE) {
@@ -3155,12 +3504,19 @@ static bool script_next(void)
     }
     if (script_wanted) {
         work(true);
-        say("Loading scripts...");
+        int i, count = js_files(now, &i);
+        wsprintf(line.of, "script %d of %d", i, count);
         const text *t = text_load(script_wanted, base_url(), "*/*", &result);
+        line.of[0] = 0;
         if (!step_ended(result) && !t)
             return true;                /* the page goes, or it waits for the line */
-        if (t)
-            say("Running scripts...");
+        if (t && !begins(script_wanted, "data:")) {
+            char told[NAME_SIZE + 20] = "Running ";
+            line_names(script_wanted);
+            append(told, sizeof(told), line.file);
+            append(told, sizeof(told), "...");
+            say(told);
+        }
         free(script_wanted);
         script_wanted = NULL;
         js_loaded(now, t ? t->data : NULL, t ? t->len : 0, t ? t->from : NULL);
@@ -3400,7 +3756,7 @@ static void run(void)
             continue;
         }
         if (came_more && !rest_stopped)
-            say("Done.");
+            say_done();
         if (loaded && now && at_y == placed && how != SAVE && how != CONNECT) {
             if (page_changed(now))
                 show();
@@ -3757,7 +4113,7 @@ static void command(int id)
             pictures_want();
         } else {
             rest_stopped = true;
-            stop = stop || (working && line.pictures);
+            stop = stop || (line.busy && begins(line.of, "picture"));
         }
         break;
     case IDM_STYLES:
@@ -4201,14 +4557,8 @@ static void main_paint(HWND h)
             }
     }
     const int top = r.bottom - line_height;
-    const HGDIOBJ old = SelectObject(dc, small_font);
-    const char *t = hover[0] ? hover : status;
-    RECT text = { 0, top + 1, r.right, r.bottom };
     box(dc, 0, top, r.right, 1, COLOR_WINDOWFRAME);
-    SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
-    SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
-    ExtTextOut(dc, 6, top + 3, ETO_OPAQUE | ETO_CLIPPED, &text, t, (UINT)strlen(t), NULL);
-    SelectObject(dc, old);
+    status_text(dc, hover[0] ? hover : status);
     EndPaint(h, &ps);
 }
 
@@ -4391,7 +4741,7 @@ static void menu_make(void)
     AppendMenu(m, MF_STRING, IDM_SCRIPTS, "Run S&cripts");
     AppendMenu(m, MF_SEPARATOR, 0, NULL);
     AppendMenu(m, MF_STRING, IDM_SOURCE, "S&ource");
-    AppendMenu(m, MF_STRING, IDM_MESSAGES, "Script Messa&ges");
+    AppendMenu(m, MF_STRING, IDM_MESSAGES, "Page Messa&ges");
     m = popup(bar, "&Go");
     AppendMenu(m, MF_STRING, IDM_BACK, "&Back\tAlt+Left");
     AppendMenu(m, MF_STRING, IDM_FORWARD, "&Forward\tAlt+Right");

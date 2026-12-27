@@ -29,6 +29,9 @@ extern const dos_net_api *net;
  * not 0 says to give up */
 extern int (*work_goes_on)(void);
 
+/* How far a layout or a picture is, or NULL. Nothing may be served there. */
+extern void (*work_shows)(int percent);
+
 /* -------------------------------------------------------------- pictures */
 
 enum { PIC_WAITS, PIC_GOOD, PIC_BAD };
@@ -229,6 +232,7 @@ bool image_tell(node *image);            /* true once: it has come, or it never 
 
 /* Those that are to come from the network: the first one, or NULL */
 sheet *page_sheet(page *p);
+void page_sheets(page *p, int *here, int *count);     /* those from files */
 /* text: UTF-8 or as the server says; NULL: it has not come */
 void sheet_ready(page *p, sheet *s, const char *text, uint32_t len, const char *from);
 node *sheet_tell(page *p, bool *good);  /* the next <link> whose sheet has come since, or has not; or NULL */
@@ -254,6 +258,7 @@ node *form_button(page *p, node *form);
 /* The next step of the page's scripts: false, nothing is to be done now. *url: a
  * script has to be loaded first, relative to the page; js_loaded() has it then. */
 bool js_next(page *p, const char **url);
+int js_files(const page *p, int *asked);    /* the scripts from files; asked: with the one of js_next() */
 /* text: UTF-8; NULL: it has not come. from: its whole address. */
 void js_loaded(page *p, const char *text, uint32_t len, const char *from);
 bool js_runs(const page *p);            /* the page has scripts */
