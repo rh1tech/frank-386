@@ -109,6 +109,10 @@ SECTIONS
         *web.c.o(.text* .rodata*)
         *inflate.c.obj(.text* .rodata*)
         *inflate.c.o(.text* .rodata*)
+        *html.c.obj(.text* .rodata*)
+        *html.c.o(.text* .rodata*)
+        *net_api.c.obj(.text* .rodata*)
+        *net_api.c.o(.text* .rodata*)
 
         /* JITMODE and JITMEM */
         *jit_shell.c.obj(.text* .rodata*)

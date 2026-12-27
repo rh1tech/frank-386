@@ -852,6 +852,16 @@ was reported in the captured benchmark round.
   saving a file, ESC while a page loads, and mTCP after `WEB`.
 - [ ] `WEB` has no cookies, so it stays logged out everywhere, and it takes no
   host names with other letters than Latin ones.
+- [x] What `WGET` and `WEB` consist of is open to programs: slot 126 of the
+  table, `apps/api/dos_net.h`, API version 27.
+- [x] WinWeb (`apps/winapps/winweb`), a graphical browser for WINN, uses it.
+  Run on the host build with files for the network; WINWEB.EXE is 80 KB.
+- [ ] To verify on hardware: WinWeb with pages of the Internet (pictures, a
+  form, Stop, saving a file, the question about Wi-Fi), how long large
+  pictures take, `WEB` and `WGET` after it, `WGET` when a program has ended
+  without `close()`.
+- [ ] WinWeb has no style sheets, no scripts, no WebP and no SVG. A page's
+  pictures come one after another, each by a connection of its own.
 
 ## TODO: OSD
 

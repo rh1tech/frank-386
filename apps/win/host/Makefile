@@ -26,7 +26,9 @@ GDICORE  = $(filter-out ../core/exports.c ../core/task.c ../core/file.c ../core/
             ../core/winreg.c,$(CORE))
 
 # the applications, built in; each WinMain gets its own name
-APPS     = demo.o progman.o notepad.o clock.o calc.o control.o winfile.o taskman.o winmine.o winhelp.o hlpfile.o appinfo.o
+APPS     = demo.o progman.o notepad.o clock.o calc.o control.o winfile.o taskman.o winmine.o winhelp.o hlpfile.o \
+           winweb.o winweb-page.o winweb-layout.o winweb-picture.o winweb-text.o host_net.o net-html.o net-inflate.o \
+           appinfo.o
 # the native DLLs, built in (host_dlls.c names them); each WinDllInit its own
 DLLS     = lzexpand.o ver.o ddeml.o mmsystem.o wave.o midi.o mci.o mci_wave.o mci_avi.o snd.o sounds.o audio.o video.o vfw.o volume.o mixer.o commdlg.o olecli.o olesvr.o sound.o system.o mouse.o epson9.o host_dlls.c host_midi.c host_wave.c
 
@@ -210,6 +212,16 @@ winmine.o: ../../winapps/winmine/winmine.c
 	$(CC) $(CFLAGS) $(INC) -DWinMain=winmine_WinMain -c -o $@ $<
 winhelp.o: ../../winapps/winhelp/winhelp.c ../../winapps/winhelp/hlpfile.h
 	$(CC) $(CFLAGS) $(INC) -DWinMain=winhelp_WinMain -c -o $@ $<
+# WINWEB with the firmware's reader of tags, and files for the network
+WINWEB_INC = $(INC) -I../../api -DDOS_NET_HOST_API=host_net_api -DWinMain=winweb_WinMain
+winweb.o: ../../winapps/winweb/winweb.c ../../winapps/winweb/winweb.h ../../api/dos_net.h
+	$(CC) $(CFLAGS) $(WINWEB_INC) -c -o $@ $<
+winweb-%.o: ../../winapps/winweb/%.c ../../winapps/winweb/winweb.h ../../winapps/winweb/page.h ../../api/dos_net.h
+	$(CC) $(CFLAGS) $(WINWEB_INC) -c -o $@ $<
+host_net.o: host_net.c ../../api/dos_net.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+net-%.o: ../../../src/%.c ../../../src/%.h ../../api/dos_net.h
+	$(CC) $(CFLAGS) -Inet_mock -c -o $@ $<
 hlpfile.o: ../../winapps/winhelp/hlpfile.c ../../winapps/winhelp/hlpfile.h
 	$(CC) $(CFLAGS) $(INC) -c -o $@ $<
 
@@ -290,9 +302,10 @@ HOSTWIN: NEFIXTURES
 		OWAPI.EXE OWGDI.EXE OWAPI2.EXE OWMETA.EXE OWSYS.EXE OWFONT.EXE OWHELP.EXE OWDLG.EXE OWMISC.EXE OWSND.EXE OW31.EXE OWTT.EXE OWMORE.EXE OWDRV.DLL OWVFW.EXE OWVIDC.DRV OW95.EXE OW95X.EXE OWMIDI.EXE OWPRINT.EXE OWLAND.EXE OWMIXER.EXE OWWAVE.EXE OWHOOK.EXE OWDDE.EXE OWREAL.EXE OWCTL.EXE WINNTEST.FON WINNTEST.HLP WINNTEST.TTF WINNTEST.FOT \
 		OW32.EXE OW32DLL.DLL OW32S.EXE OW32X.EXE OW32W.EXE OW32H.EXE OW32D.EXE OW32G.EXE OW32P.EXE OW32V.EXE OW32C.EXE SELFLOAD.EXE HOSTWIN/
 	cp ../../compiled/win31x/WIN.INI HOSTWIN/
-	touch HOSTWIN/DEMO.EXE HOSTWIN/PROGMAN.EXE HOSTWIN/NOTEPAD.EXE HOSTWIN/CLOCK.EXE HOSTWIN/CALC.EXE HOSTWIN/CONTROL.EXE HOSTWIN/WINFILE.EXE HOSTWIN/TASKMAN.EXE HOSTWIN/WINMINE.EXE HOSTWIN/WINN.EXE HOSTWIN/NC.EXE
+	touch HOSTWIN/DEMO.EXE HOSTWIN/PROGMAN.EXE HOSTWIN/NOTEPAD.EXE HOSTWIN/CLOCK.EXE HOSTWIN/CALC.EXE HOSTWIN/CONTROL.EXE HOSTWIN/WINFILE.EXE HOSTWIN/TASKMAN.EXE HOSTWIN/WINMINE.EXE HOSTWIN/WINWEB.EXE HOSTWIN/WINN.EXE HOSTWIN/NC.EXE
 	mkdir -p HOSTWIN/DOCS
 	printf 'Notepad test file\n\tTabbed line\tand more\nThis is a rather long line that goes on and on past the right edge of the window so that horizontal scrolling is needed to see its end.\nLast line\n' > HOSTWIN/README.TXT
+	python3 mkweb.py HOSTWIN/WEB/TEST
 	mkdir -p HOSTWIN/DOCS/SUB
 	cp HOSTWIN/README.TXT HOSTWIN/DOCS/README.TXT
 

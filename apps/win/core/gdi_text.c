@@ -184,6 +184,9 @@ static inline unsigned glyph_of(const wfont *f, unsigned char ch)
 {
     if (ch < 0x80 || f->lf.lfCharSet == OEM_CHARSET)
         return ch;
+    /* the VGA glyphs have signs where CP866 has these two letters */
+    if (ch == 0xA8 || ch == 0xB8)               /* Cyrillic IO: IE, without the dots */
+        return ch == 0xA8 ? 0x85 : 0xA5;
     return ansi_to_oem[ch - 0x80];
 }
 

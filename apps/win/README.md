@@ -761,7 +761,7 @@ nothing leaves the program from the command line in that part (`WINN DEMO`).
 | `runtime/` | `WINN.EXE` `main()`: drivers, core, shell and command-line program as tasks |
 | `sdk/` | for applications: API stubs by Win16 ordinal, `__ez_start`, `winapp.cmake`; `gen_exports.py` makes the export tables; `gen_ne_sigs.py` and `gen_pe_sigs.py` (with `win32.ord`) the Win16 and Win32 programs' generic calls |
 | `core/ne*.c`, `core/pe*.c` | Win16 (NE) and Win32 (PE) programs and DLLs on the emulator's 386 core: the loaders, the trampoline and gateway (`ne_boot.c`), the executor (`ne_exec.c`), their calls of WINN's functions |
-| `../winapps/<name>/` | applications: `progman` (the Program Manager, the default shell), `winfile` (File Manager), `taskman` (Task List), `winmine` (Minesweeper), `winhelp` (Windows Help), `notepad`, `clock`, `calc`, `control` (Control Panel), `demo` (a tour of the API) |
+| `../winapps/<name>/` | applications: `progman` (the Program Manager, the default shell), `winfile` (File Manager), `taskman` (Task List), `winmine` (Minesweeper), `winhelp` (Windows Help), `winweb` (the web browser), `notepad`, `clock`, `calc`, `control` (Control Panel), `demo` (a tour of the API) |
 | `../windrv/<name>/` | driver modules; `vga800` is VBE 102h 800x600 in 16 colours |
 | `ddi/windll.h`, `core/windll.c` | native DLLs: the interface, and their loading, uses and unloading |
 | `../windll/<name>/` | native DLLs: `lzexpand` (LZEXPAND.DLL), `ver` (VER.DLL), `ddeml` (DDEML.DLL), `mmsystem` (MMSYSTEM.DLL), `commdlg` (COMMDLG.DLL), `olecli` (OLECLI.DLL), `olesvr` (OLESVR.DLL), `sound` (SOUND.DLL), `epson9` (EPSON9.DLL, a printer driver) |
@@ -1154,6 +1154,26 @@ HELP_HELPONHELP, HELP_QUIT. Its command line: the file, then `-n` a
 [MAP] number, `-i` a context string, `-k` a keyword, `-m` a macro (`-p`
 before them: as a pop-up).
 
+WinWeb (`WINWEB.EXE`) is a graphical web browser. The network is the
+firmware's (`apps/api/dos_net.h`, slot 126 of the table: HTTP and HTTPS
+through ZiModem, gzip, the reader of tags), so it needs a firmware with API
+27 or newer and says so on an older one. `page.c` makes a tree of the tags,
+`layout.c` the places on the screen: text styles and colours, lists, tables
+(COLSPAN, ROWSPAN, widths in pixels and percent, one in another), pictures
+and tables at the side, forms (GET and POST), of style attributes only the
+simple ones. `picture.c` reads GIF (the first picture), PNG and JPEG
+(progressive ones, too) and dithers them to the 6 x 6 x 6 cube or to 16
+colours; a picture is made as small as the page shows it while it is read.
+Not there: scripts, style sheets, frames (their pages are links), WebP and
+SVG, other letters than those of Windows-1251. Pages (1 MB) and pictures (2
+MB) stay in memory for Back; cookies are forgotten when it ends.
+`WINWEB.INI` in the Windows directory has `[Settings]` (`Home`, `Search`: the
+address that the words are appended to, `TextSize` 0..2, `Pictures` 0 or 1)
+and `[Bookmarks]` (`1=title|address`). Its command line: an address, a file
+or words to search for. The view is best with the TrueType fonts Arial and
+Courier New ([fonts] in `WIN.INI`); without them there is one size of text.
+While it runs, DOS programs have no network.
+
 After adding an API function, run `sdk/gen_exports.py` (it updates
 `core/exports.c` and `sdk/winapi_stubs.S`, both committed), then
 `sdk/gen_ne_sigs.py` (`core/ne_sigs.h`: how Win16 programs reach it).
@@ -1274,6 +1294,7 @@ list the links.
     ./winhost scripts/owapi2.txt PROGMAN     # clipboard, DlgDirList, placement, a call WINN has not
     ./winhost scripts/winmine.txt WINMINE    # marks, a lost game, Expert, Best Times
     ./winhost scripts/winhelp.txt PROGMAN    # Windows Help on WINNTEST.HLP (mkhlp.py)
+    ./winhost scripts/winweb.txt 'WINWEB http://test/'   # the browser on mkweb.py's pages (host_net.c: the network)
     ./winhost scripts/owhelp.txt PROGMAN     # WinHelp from a Win16 program: context, keyword, quit
     ./winhost scripts/owdlg.txt PROGMAN      # COMMDLG: Color (full), Font, Print (no printer), GetFileTitle
     ./winhost scripts/owhook.txt PROGMAN     # COMMDLG's hooks and templates: Open, Color, Font, Find, Print

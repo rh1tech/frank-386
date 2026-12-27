@@ -29,6 +29,7 @@ int PASCAL winfile_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
 int PASCAL taskman_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
 int PASCAL winmine_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
 int PASCAL winhelp_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
+int PASCAL winweb_WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show);
 
 static int demo_entry(const win_app_host *h)
 {
@@ -80,6 +81,11 @@ static int winhelp_entry(const win_app_host *h)
     return winhelp_WinMain(h->hinstance, 0, (LPSTR)h->cmdline, h->show);
 }
 
+static int winweb_entry(const win_app_host *h)
+{
+    return winweb_WinMain(h->hinstance, 0, (LPSTR)h->cmdline, h->show);
+}
+
 win_app_entry win_host_app(const char *prog)
 {
     const char *b = prog;
@@ -106,6 +112,8 @@ win_app_entry win_host_app(const char *prog)
         return winmine_entry;
     if (!lstrcmpi(b, "WINHELP.EXE"))
         return winhelp_entry;
+    if (!lstrcmpi(b, "WINWEB.EXE"))
+        return winweb_entry;
     return NULL;
 }
 

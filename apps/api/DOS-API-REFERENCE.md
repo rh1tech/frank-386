@@ -3,7 +3,7 @@
 This document describes the public native-application interface exported by
 murm386/FDOS, including the public FRANK Dev and PicoMite service blocks.
 
-Current ABI version: **26** (`DOS_API_VERSION`).
+Current ABI version: **27** (`DOS_API_VERSION`).
 
 ## 1. ABI and system table
 
@@ -44,6 +44,7 @@ Important public slots:
 | 123 | physical VRAM access | `dos_video_raw.h` |
 | 124 | FRANK Dev service block: `dos_frank()` | `dos_frank.h` |
 | 125 | PicoMite service block: `dos_picomite()` | `dos_picomite.h` |
+| 126 | network service block: `dos_net()` (API v27) | `dos_net.h` |
 
 API v26 compatibility blocks are available to RP2350 ARM native children
 requesting API v26 or later and at least `DOS_COMPAT_STACK_SIZE` (64 KiB)
@@ -310,7 +311,59 @@ With `DIAG` enabled, `dos_diag.h` exposes a low-cost diagnostic latch through
 slot 101. Writing the latch is a direct native store and does not enter DOS,
 stdio, FatFS or a scheduler.
 
-## 12. API boundary
+## 12. Network
+
+`dos_net.h` is the way to the Internet through the USB modem (ZiModem on an
+ESP32): what the shell's `WIFI`, `PING`, `WGET` and `WEB` consist of. Unlike
+slots 124 and 125 it needs no compatibility stack and no particular process;
+`apps/winapps/winweb`, a WINN application, uses it. `dos_net()` returns NULL
+on a firmware before API v27 or built without the modem.
+
+| Functions | Purpose |
+|---|---|
+| `state` | modem, connection, name of the network, IP and DNS address |
+| `wifi`, `ping` | the commands `WIFI` and `PING`; their arguments, their ERRORLEVEL |
+| `open`, `request`, `close`, `progress` | GET and POST by HTTP and HTTPS, with redirections |
+| `url_join`, `url_file_name` | an address relative to another; an 8.3 name for a file |
+| `inflate_size`, `inflate_start`, `inflate_feed` | gzip, zlib and raw deflate, piece by piece |
+| `html_*` | a reader of HTML: text in Unicode, tags, attributes |
+| `charset_of`, `to_unicode`, `utf8_put`, `utf8_get` | UTF-8, Windows-1251, 866, KOI8-R, Latin 1 |
+
+```c
+static int begin(void *file, const dos_net_answer *a) { return a->status == 200; }
+static int data(void *file, const uint8_t *d, uint32_t n) { return fwrite(d, 1, n, file) == n; }
+
+int get(FILE *file)
+{
+    const dos_net_api *net = dos_net();
+    dos_net_host host = { sizeof(host), file, NULL, NULL, NULL };
+    dos_net_request request = { sizeof(request), "https://example.org/", NULL, NULL, NULL };
+    const dos_net_sink sink = { begin, data, NULL };
+    int result = net ? net->open(&host) : DOS_NET_FAILED;
+    if (result != DOS_NET_DONE)
+        return result;                  /* DOS_NET_OFFLINE: net->wifi(&host, "ON") */
+    result = net->request(&host, &request, &sink);
+    net->close(&host);
+    return result;
+}
+```
+
+- A request returns when it is complete. Meanwhile `host.wait` is called
+  every 10 ms or so: a program with windows serves its messages there. A
+  value other than 0 stops the request.
+- The callbacks must not call functions of the network, nor leave by
+  `exit()` or `longjmp()`. The other functions are allowed there.
+- Between `open()` and `close()` the modem serves these requests only: DOS
+  programs have no packet driver. If a program ends without `close()`, the
+  shell calls it.
+- The answer comes as the server has sent it. If `answer.gzip` is set, it
+  goes through `inflate_start()` and `inflate_feed()`.
+- The memory of `inflate_*` and `html_*` is the program's: `inflate_size()`
+  (34 KB) and `html_size()` bytes, aligned to 4.
+- The modem encrypts HTTPS, but does not check the server's certificate.
+- Core 0, thread context only.
+
+## 13. API boundary
 
 `apps/api` contains platform/DOS/runtime interfaces reusable by unrelated native
 applications.

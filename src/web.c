@@ -1,8 +1,8 @@
 /*
  * WEB: a text browser of the native shell.
  *
- *   netdrv.c: HTTP and HTTPS through the modem -- gzip -- characters -- tags --
- *   lines -- the page in PSRAM -- the text screen
+ *   netdrv.c: HTTP and HTTPS through the modem -- inflate.c: gzip -- html.c:
+ *   characters and tags -- lines -- the page in PSRAM -- the text screen
  *
  * A page is laid out for 80 columns while it arrives and is kept in that form,
  * the HTML is not. A page is a chain of records: rows of text, and before the
@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "web.h"
+#include "html.h"
 #include "inflate.h"
 #include "misc.h"
 #include "pc.h"
@@ -36,7 +37,6 @@ int snprintf(char *s, size_t n, const char *fmt, ...);
 #define LEVELS          12u             /* lists in lists */
 #define TABLE_CELLS     8192u
 #define TABLE_COLUMNS   16u
-#define TAG_SIZE        6144u           /* the attributes of a tag */
 #define TEXT_SIZE       1024u
 #define SCRATCH_SIZE    16384u
 #define POOL_MAX        (1024u * 1024u)
@@ -81,7 +81,7 @@ struct field {
 };
 
 struct visit {
-    char address[NETDRV_URL_SIZE];      /* "" is the start page */
+    char address[DOS_NET_URL_SIZE];      /* "" is the start page */
     char title[WIDTH + 1u];             /* CP866 */
     uint32_t at, size;                  /* of the page in w->pages; 0: it is gone */
     uint32_t last;                      /* its last record */
@@ -94,11 +94,6 @@ struct visit {
 
 /* ---- HTML ---- */
 
-enum { UTF8, CP1251, CP866, KOI8, LATIN1 };
-
-enum { IN_TEXT, IN_ENTITY, IN_TAG_OPEN, IN_TAG_NAME, IN_SPACE, IN_NAME, IN_AFTER_NAME,
-       IN_VALUE_START, IN_VALUE, IN_MARKUP, IN_COMMENT, IN_RAW, IN_RAW_END };
-
 enum { COLLECT_NOTHING, COLLECT_TITLE, COLLECT_OPTION, COLLECT_AREA, COLLECT_DROP };
 
 struct level {
@@ -108,28 +103,7 @@ struct level {
 
 struct parser {
     bool plain;                         /* text/plain */
-    bool declared;                      /* the character set is known */
-    uint8_t charset;
-    uint32_t value, least;              /* UTF-8 character */
-    uint8_t left, raw_len, raw[4];
     bool cr;
-
-    uint8_t state, after;               /* `after` an entity */
-    char entity[12];
-    uint8_t entity_len;
-    bool closing;
-    char name[16];                      /* of the tag */
-    uint8_t name_len;
-    char raw_name[17];                  /* only </raw_name ends this text */
-    uint8_t raw_match;
-    char quote;
-    uint8_t dashes;
-    bool keep;                          /* the attribute is of interest */
-    uint32_t used, attribute_at, value_at;
-    char tag[TAG_SIZE];
-
-    char skip[16];                      /* nothing is shown until its end */
-    uint32_t skip_depth;
 
     uint8_t collect;
     uint32_t collected;
@@ -209,19 +183,21 @@ static struct web {
     int file;
     char file_name[80];
     uint32_t file_size, file_total;
-    char refresh[NETDRV_URL_SIZE];
+    char refresh[DOS_NET_URL_SIZE];
     uint32_t refresh_delay;
     char fragment[80];
 
     struct visit visit[VISITS];
     uint32_t visits, now;
 
+    struct html html;
     struct parser parser;
     struct layout layout;
     struct table table;
     struct inflate inflate;
     char scratch[SCRATCH_SIZE];         /* a record that is being made, a form */
-    char url[NETDRV_URL_SIZE];
+    char url[DOS_NET_URL_SIZE];
+    struct netdrv_address target;       /* where to go */
     uint16_t saved[HEIGHT_MAX * WIDTH];
 
     uint32_t pages_size, pages_used;
@@ -235,81 +211,6 @@ static bool expired(uint32_t when) { return (int32_t)(get_uticks() - when) >= 0;
 
 /* ---- Characters --------------------------------------------------------- */
 
-static char *put_utf8(char *to, uint32_t c)
-{
-    if (c < 0x80) {
-        *to++ = (char)c;
-    } else if (c < 0x800) {
-        *to++ = (char)(0xC0u | c >> 6);
-        *to++ = (char)(0x80u | (c & 63u));
-    } else if (c < 0x10000) {
-        *to++ = (char)(0xE0u | c >> 12);
-        *to++ = (char)(0x80u | (c >> 6 & 63u));
-        *to++ = (char)(0x80u | (c & 63u));
-    } else {
-        *to++ = (char)(0xF0u | c >> 18);
-        *to++ = (char)(0x80u | (c >> 12 & 63u));
-        *to++ = (char)(0x80u | (c >> 6 & 63u));
-        *to++ = (char)(0x80u | (c & 63u));
-    }
-    return to;
-}
-
-/* One character of UTF-8 that this file has made, or a server; 0 at the end */
-static uint32_t get_utf8(const char **from)
-{
-    const uint8_t *p = (const uint8_t *)*from;
-    uint32_t c = *p;
-    if (!c)
-        return 0;
-    ++p;
-    unsigned more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
-    if (c >= 0x80)
-        c = more ? c & (0x3Fu >> more) : '?';
-    while (more-- && (*p & 0xC0u) == 0x80u)
-        c = c << 6 | (*p++ & 63u);
-    *from = (const char *)p;
-    return c ? c : '?';
-}
-
-/* A byte of the 8-bit sets */
-static uint32_t to_unicode(uint8_t charset, uint8_t c)
-{
-    static const uint16_t ansi[2][32] = {
-        /* Windows-1251 and Windows-1252 from 0x80 */
-        { 0x402, 0x403, 0x201A, 0x453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x409,
-          0x2039, 0x40A, 0x40C, 0x40B, 0x40F, 0x452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
-          0x2013, 0x2014, 0x2122, 0x2122, 0x459, 0x203A, 0x45A, 0x45C, 0x45B, 0x45F },
-        { 0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160,
-          0x2039, 0x152, 0x8D, 0x17D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
-          0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178 }
-    };
-    static const uint16_t cyrillic[32] = {  /* Windows-1251 from 0xA0 */
-        0xA0, 0x40E, 0x45E, 0x408, 0xA4, 0x490, 0xA6, 0xA7, 0x401, 0xA9, 0x404, 0xAB, 0xAC, 0xAD,
-        0xAE, 0x407, 0xB0, 0xB1, 0x406, 0x456, 0x491, 0xB5, 0xB6, 0xB7, 0x451, 0x2116, 0x454,
-        0xBB, 0x458, 0x405, 0x455, 0x457
-    };
-    static const uint8_t koi8[32] = {       /* the letters from 0xC0 */
-        30, 0, 1, 22, 4, 5, 20, 3, 21, 8, 9, 10, 11, 12, 13, 14, 15, 31, 16, 17, 18, 19, 6, 2, 28,
-        27, 7, 24, 29, 25, 23, 26
-    };
-    if (c < 0x80)
-        return c;
-    switch (charset) {
-    case CP866:
-        return ff_oem2uni(c, 866);
-    case KOI8:
-        return c >= 0xC0 ? (c < 0xE0 ? 0x430u : 0x410u) + koi8[c & 31u] :
-               c == 0xA3 ? 0x451 : c == 0xB3 ? 0x401 : c == 0x9A ? 0xA0 : '?';
-    case CP1251:
-        return c >= 0xC0 ? 0x410u + (c - 0xC0u) : c >= 0xA0 ? cyrillic[c - 0xA0u] :
-               ansi[0][c - 0x80u];
-    default:
-        return c < 0xA0 ? ansi[1][c - 0x80u] : c;
-    }
-}
-
-/* What the screen has for a character: up to 4 bytes, or none */
 static unsigned to_screen(uint32_t c, uint8_t *to)
 {
     static const struct { uint16_t c; char to[4]; } other[] = {
@@ -376,7 +277,7 @@ static unsigned show_utf8(char *to, unsigned size, const char *from)
 {
     unsigned n = 0;
     uint32_t c;
-    while ((c = get_utf8(&from)) != 0) {
+    while ((c = html_utf8_get(&from)) != 0) {
         uint8_t ch[4];
         const unsigned count = to_screen(c < ' ' ? ' ' : c, ch);
         if (n + count >= size)
@@ -393,7 +294,7 @@ static void screen_to_utf8(char *to, uint32_t size, const char *from)
 {
     char *const end = to + size;
     for (; *from && to + 4 < end; ++from)
-        to = put_utf8(to, to_unicode(CP866, (uint8_t)*from));
+        to = html_utf8_put(to, html_to_unicode(DOS_NET_CP866, (uint8_t)*from));
     *to = 0;
 }
 
@@ -1111,18 +1012,7 @@ static void put_marker(const char *text)
     }
 }
 
-static const char *attribute(const char *name)
-{
-    const struct parser *p = &w->parser;
-    for (uint32_t i = 0; i < p->used;) {
-        const char *key = p->tag + i;
-        const char *value = key + strlen(key) + 1;
-        if (!strcmp(key, name))
-            return value;
-        i = (uint32_t)(value + strlen(value) + 1 - p->tag);
-    }
-    return NULL;
-}
+static const char *attribute(const char *name) { return html_attribute(&w->html, name); }
 
 static uint32_t number(const char *text, uint32_t otherwise)
 {
@@ -1146,20 +1036,6 @@ static bool contains(const char *text, const char *part)    /* `part` in lower c
             return true;
     }
     return false;
-}
-
-static void set_charset(const char *name)
-{
-    static const struct { char name[12]; uint8_t charset; } known[] = {
-        { "utf-8", UTF8 }, { "utf8", UTF8 }, { "1251", CP1251 }, { "866", CP866 },
-        { "koi8", KOI8 }, { "8859-1", LATIN1 }, { "1252", LATIN1 }, { "ascii", LATIN1 }
-    };
-    for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); ++i)
-        if (contains(name, known[i].name)) {
-            here()->charset = w->parser.charset = known[i].charset;
-            w->parser.declared = true;
-            return;
-        }
 }
 
 enum {
@@ -1526,13 +1402,6 @@ static void start_row(void)
 static void start_meta(void)
 {
     const char *content = attribute("content"), *what = attribute("http-equiv");
-    const char *charset = attribute("charset");
-    if (!charset && content && what && contains(what, "content-type") &&
-        contains(content, "charset"))
-        charset = content;
-    /* The field of the HTTP answer counts more */
-    if (charset && !w->parser.declared)
-        set_charset(charset);
     if (!content || !what || !contains(what, "refresh") || w->refresh[0])
         return;
     w->refresh_delay = number(content, 0);
@@ -1556,13 +1425,6 @@ static void start_meta(void)
         end_link();
         new_paragraph();
     }
-}
-
-static void raw_text(const char *name)  /* no tags until </name */
-{
-    struct parser *p = &w->parser;
-    snprintf(p->raw_name, sizeof(p->raw_name), "/%s", name);
-    p->state = IN_RAW;
 }
 
 static void start_tag(uint8_t kind)
@@ -1715,11 +1577,9 @@ static void start_tag(uint8_t kind)
         text = attribute("name");
         snprintf(p->area_name, sizeof(p->area_name), "%s", text ? text : "");
         collect(COLLECT_AREA);
-        raw_text("textarea");
         break;
     case TAG_TITLE:
         collect(COLLECT_TITLE);
-        raw_text("title");
         break;
     case TAG_META:
         start_meta();
@@ -1728,9 +1588,6 @@ static void start_tag(uint8_t kind)
         text = attribute("href");
         if (text && *text && here()->base == NONE)
             here()->base = append_text(REC_BASE, 0, 0, text);
-        break;
-    case TAG_RAW:
-        raw_text(p->name);
         break;
     case TAG_FRAME:
         text = attribute("src");
@@ -1847,35 +1704,6 @@ static void end_tag(uint8_t kind)
     }
 }
 
-static void finish_tag(void)
-{
-    struct parser *p = &w->parser;
-    p->state = IN_TEXT;
-    p->name[p->name_len] = 0;
-    const uint8_t kind = tag_kind(p->name);
-    if (p->skip_depth) {
-        if (!strcmp(p->name, p->skip))
-            p->skip_depth += p->closing ? -1 : 1;
-        else if (!p->closing && (kind == TAG_RAW || kind == TAG_AREA))
-            raw_text(p->name);          /* it may have what looks like tags */
-        return;
-    }
-    if (p->closing) {
-        end_tag(kind & ~HIDES);
-        return;
-    }
-    const char *style = attribute("style");
-    if (kind == TAG_SKIP ||
-        (kind & HIDES && (attribute("hidden") ||
-                          (style && (contains(style, "display:none") ||
-                                     contains(style, "display: none")))))) {
-        strcpy(p->skip, p->name);
-        p->skip_depth = 1;
-        return;
-    }
-    start_tag(kind & ~HIDES);
-}
-
 /* ---- Text and tags ------------------------------------------------------ */
 
 static void collect_char(uint32_t c)
@@ -1887,14 +1715,13 @@ static void collect_char(uint32_t c)
             return;
     }
     if (p->collect != COLLECT_DROP && p->collected + 5u < sizeof(p->text))
-        p->collected = (uint32_t)(put_utf8(p->text + p->collected, c) - p->text);
+        p->collected = (uint32_t)(html_utf8_put(p->text + p->collected, c) - p->text);
 }
 
-static void take_text(uint32_t c)
+static void on_text(void *context, uint32_t c)
 {
     struct parser *p = &w->parser;
-    if (p->skip_depth)
-        return;
+    (void)context;
     if (p->collect) {
         collect_char(c);
         return;
@@ -1930,296 +1757,31 @@ static void take_text(uint32_t c)
         put(ch[i]);
 }
 
-/* The character that &name; stands for, or 0 */
-static uint32_t entity_value(const char *name)
+static void on_tag(void *context, const char *name, int closing)
 {
-    static const struct { char name[8]; uint16_t c; } known[] = {
-        { "amp", '&' }, { "lt", '<' }, { "gt", '>' }, { "quot", '"' }, { "apos", '\'' },
-        { "nbsp", 0xA0 }, { "laquo", 0xAB }, { "raquo", 0xBB }, { "ldquo", 0x201C },
-        { "rdquo", 0x201D }, { "bdquo", 0x201E }, { "lsquo", 0x2018 }, { "rsquo", 0x2019 },
-        { "sbquo", 0x201A }, { "lsaquo", 0x2039 }, { "rsaquo", 0x203A }, { "mdash", 0x2014 },
-        { "ndash", 0x2013 }, { "hellip", 0x2026 }, { "bull", 0x2022 }, { "middot", 0xB7 },
-        { "copy", 0xA9 }, { "reg", 0xAE }, { "trade", 0x2122 }, { "times", 0xD7 },
-        { "divide", 0xF7 }, { "deg", 0xB0 }, { "plusmn", 0xB1 }, { "sect", 0xA7 },
-        { "para", 0xB6 }, { "euro", 0x20AC }, { "pound", 0xA3 }, { "yen", 0xA5 },
-        { "cent", 0xA2 }, { "larr", 0x2190 }, { "uarr", 0x2191 }, { "rarr", 0x2192 },
-        { "darr", 0x2193 }, { "harr", 0x2194 }, { "shy", 0xAD }, { "ensp", ' ' },
-        { "emsp", ' ' }, { "thinsp", ' ' }, { "zwnj", 0x200C }, { "zwj", 0x200D },
-        { "frac12", 0xBD }, { "frac14", 0xBC }, { "frac34", 0xBE }, { "sup2", 0xB2 },
-        { "sup3", 0xB3 }, { "micro", 0xB5 }, { "iexcl", 0xA1 }, { "iquest", 0xBF },
-        { "minus", 0x2212 }, { "asymp", 0x2248 }, { "ne", 0x2260 }, { "le", 0x2264 },
-        { "ge", 0x2265 }, { "infin", 0x221E }, { "radic", 0x221A }, { "check", 0x2713 },
-        { "star", 0x2606 }, { "vert", '|' }, { "lbrace", '{' }, { "rbrace", '}' },
-        { "auml", 0xE4 }, { "ouml", 0xF6 }, { "uuml", 0xFC }, { "Auml", 0xC4 },
-        { "Ouml", 0xD6 }, { "Uuml", 0xDC }, { "szlig", 0xDF }, { "eacute", 0xE9 },
-        { "egrave", 0xE8 }, { "ecirc", 0xEA }, { "agrave", 0xE0 }, { "aacute", 0xE1 },
-        { "acirc", 0xE2 }, { "aring", 0xE5 }, { "aelig", 0xE6 }, { "ccedil", 0xE7 },
-        { "iacute", 0xED }, { "oacute", 0xF3 }, { "ocirc", 0xF4 }, { "oslash", 0xF8 },
-        { "uacute", 0xFA }, { "ntilde", 0xF1 }, { "Eacute", 0xC9 }, { "newline", ' ' },
-        { "tab", ' ' }
-    };
-    if (*name == '#') {
-        const bool hex = (name[1] | 0x20) == 'x';
-        uint32_t c = 0;
-        for (name += 1 + hex; *name; ++name) {
-            const uint32_t digit = hex_digit(*name);
-            if (digit >= (hex ? 16u : 10u) || c > 0x10FFFF)
-                return 0;
-            c = c * (hex ? 16u : 10u) + digit;
-        }
-        return c >= 0x80 && c < 0xA0 ? to_unicode(LATIN1, (uint8_t)c) : c > 0x10FFFF ? '?' : c;
+    const uint8_t kind = tag_kind(name);
+    (void)context;
+    if (closing) {
+        end_tag(kind & ~HIDES);
+        return;
     }
-    for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); ++i)
-        if (!strncmp(known[i].name, name, 8) && strlen(name) <= 8)
-            return known[i].c;
-    return 0;
-}
-
-static void value_char(uint32_t c)
-{
-    struct parser *p = &w->parser;
-    if (p->keep && p->used + 6u < TAG_SIZE && p->used - p->value_at < NETDRV_URL_SIZE)
-        p->used = (uint32_t)(put_utf8(p->tag + p->used, c) - p->tag);
-}
-
-/* The name of an attribute is complete */
-static void end_name(void)
-{
-    static const char wanted[][12] = {
-        "href", "id", "name", "alt", "title", "aria-label", "type", "value", "size", "checked",
-        "selected", "action", "method", "content", "http-equiv", "charset", "colspan", "rowspan",
-        "hidden", "style", "src", "start"
-    };
-    struct parser *p = &w->parser;
-    p->tag[p->used++] = 0;
-    p->value_at = p->used;
-    p->keep = false;
-    for (unsigned i = 0; i < sizeof(wanted) / sizeof(wanted[0]); ++i)
-        if (!strcmp(p->tag + p->attribute_at, wanted[i]))
-            p->keep = true;
-}
-
-static void end_value(void)
-{
-    struct parser *p = &w->parser;
-    if (p->keep)
-        p->tag[p->used++] = 0;
+    const char *style = attribute("style");
+    if (kind == TAG_SKIP ||
+        (kind & HIDES && (attribute("hidden") ||
+                          (style && (contains(style, "display:none") ||
+                                     contains(style, "display: none"))))))
+        html_skip(&w->html);
     else
-        p->used = p->attribute_at;
+        start_tag(kind & ~HIDES);
 }
 
-static void take_char(uint32_t c)
-{
-    struct parser *p = &w->parser;
-    if (!c || c == 0xFEFF)
-        return;
-    if (p->plain) {
-        take_text(c);
-        return;
-    }
-    switch (p->state) {
-    case IN_TEXT:
-        if (c == '<') {
-            p->state = IN_TAG_OPEN;
-        } else if (c == '&') {
-            p->state = IN_ENTITY;
-            p->after = IN_TEXT;
-            p->entity_len = 0;
-        } else {
-            take_text(c);
-        }
-        return;
-    case IN_ENTITY: {
-        if ((is_alnum(c) || (c == '#' && !p->entity_len)) &&
-            p->entity_len < sizeof(p->entity) - 1u) {
-            p->entity[p->entity_len++] = (char)c;
-            return;
-        }
-        p->entity[p->entity_len] = 0;
-        void (*const to)(uint32_t) = p->after == IN_VALUE ? value_char : take_text;
-        const uint32_t value = c == ';' || p->after != IN_VALUE ? entity_value(p->entity) : 0;
-        p->state = p->after;
-        if (value) {
-            to(value);
-        } else {
-            to('&');
-            for (const char *t = p->entity; *t; ++t)
-                to((uint8_t)*t);
-        }
-        if (c != ';' || !value)
-            take_char(c);
-        return;
-    }
-    case IN_TAG_OPEN:
-        p->name_len = 0;
-        p->used = 0;
-        p->closing = c == '/';
-        if (c == '/') {
-            p->state = IN_TAG_NAME;
-        } else if (c == '!' || c == '?') {
-            p->state = IN_MARKUP;
-            p->dashes = c == '?' ? 3 : 0;
-        } else if ((c | 0x20u) >= 'a' && (c | 0x20u) <= 'z') {
-            p->state = IN_TAG_NAME;
-            take_char(c);
-        } else {
-            p->state = IN_TEXT;
-            take_text('<');
-            take_char(c);
-        }
-        return;
-    case IN_TAG_NAME:
-        if (c == '>')
-            finish_tag();
-        else if (is_space(c) || c == '/')
-            p->state = IN_SPACE;
-        else if (p->name_len < sizeof(p->name) - 1u)
-            p->name[p->name_len++] = (char)(c >= 'A' && c <= 'Z' ? c + 0x20u : c < 0x80 ? c : '?');
-        return;
-    case IN_SPACE:
-        if (c == '>') {
-            finish_tag();
-        } else if (!is_space(c) && c != '/') {
-            if (p->used + 32u > TAG_SIZE)
-                return;                 /* no room for more */
-            p->attribute_at = p->used;
-            p->state = IN_NAME;
-            take_char(c);
-        }
-        return;
-    case IN_NAME:
-        if (c != '=' && c != '>' && c != '/' && !is_space(c)) {
-            if (p->used - p->attribute_at < 24u)
-                p->tag[p->used++] = (char)(c >= 'A' && c <= 'Z' ? c + 0x20u : c < 0x80 ? c : '?');
-            return;
-        }
-        end_name();
-        p->state = IN_AFTER_NAME;
-        /* fall through */
-    case IN_AFTER_NAME:
-        if (is_space(c))
-            return;
-        if (c == '=') {
-            p->state = IN_VALUE_START;
-            return;
-        }
-        end_value();
-        p->state = IN_SPACE;
-        take_char(c);
-        return;
-    case IN_VALUE_START:
-        if (is_space(c))
-            return;
-        p->state = IN_VALUE;
-        p->quote = c == '"' || c == '\'' ? (char)c : 0;
-        if (!p->quote)
-            take_char(c);
-        return;
-    case IN_VALUE:
-        if (p->quote ? c == (uint8_t)p->quote : is_space(c) || c == '>') {
-            end_value();
-            p->state = IN_SPACE;
-            if (c == '>')
-                finish_tag();
-        } else if (c == '&') {
-            p->state = IN_ENTITY;
-            p->after = IN_VALUE;
-            p->entity_len = 0;
-        } else {
-            value_char(c);
-        }
-        return;
-    case IN_MARKUP:                     /* <!DOCTYPE, <?xml, or <!-- */
-        if (c == '-' && p->dashes < 2) {
-            if (++p->dashes == 2)
-                p->state = IN_COMMENT;
-        } else if (c == '>') {
-            p->state = IN_TEXT;
-        } else {
-            p->dashes = 3;
-        }
-        return;
-    case IN_COMMENT:
-        if (c == '>' && p->dashes >= 2)
-            p->state = IN_TEXT;
-        else
-            p->dashes = c == '-' ? plus(p->dashes) : 0;
-        return;
-    case IN_RAW:
-        if (c == '<') {
-            p->state = IN_RAW_END;
-            p->raw_match = 0;
-        } else if (c == '&' && p->collect) {
-            p->state = IN_ENTITY;
-            p->after = IN_RAW;
-            p->entity_len = 0;
-        } else if (p->collect) {
-            take_text(c);
-        }
-        return;
-    default:                            /* IN_RAW_END */
-        if ((c < 0x80 ? c | (c >= 'A' ? 0x20u : 0u) : 0u) == (uint8_t)p->raw_name[p->raw_match]) {
-            if (p->raw_name[++p->raw_match])
-                return;
-            /* The rest of the name and of the tag follows */
-            p->name_len = (uint8_t)(p->raw_match - 1u);
-            memcpy(p->name, p->raw_name + 1, p->name_len);
-            p->closing = true;
-            p->used = 0;
-            p->state = IN_TAG_NAME;
-            return;
-        }
-        p->state = IN_RAW;
-        if (p->collect) {
-            take_text('<');
-            for (uint32_t i = 0; i < p->raw_match; ++i)
-                take_text((uint8_t)p->raw_name[i]);
-        }
-        take_char(c);
-        return;
-    }
-}
-
-static void take_byte(uint8_t c)
-{
-    struct parser *p = &w->parser;
-    if (p->charset != UTF8) {
-        take_char(to_unicode(p->charset, c));
-        return;
-    }
-    if (p->left) {
-        if ((c & 0xC0u) == 0x80u) {
-            p->raw[p->raw_len++] = c;
-            p->value = p->value << 6 | (c & 63u);
-            if (!--p->left)
-                take_char(p->value >= p->least && p->value < 0x110000 ? p->value : '?');
-            return;
-        }
-    } else if (c < 0x80) {
-        take_char(c);
-        return;
-    } else if (c >= 0xC2 && c < 0xF5) {
-        p->raw[0] = c;
-        p->raw_len = 1;
-        p->left = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
-        p->value = c & (0x3Fu >> p->left);
-        p->least = p->left == 3 ? 0x10000 : p->left == 2 ? 0x800 : 0x80;
-        return;
-    }
-    /* This is not UTF-8 */
-    const unsigned held = p->left ? p->raw_len : 0;
-    p->left = 0;
-    if (!p->declared) {
-        p->charset = here()->charset = CP1251;
-        for (unsigned i = 0; i < held; ++i)
-            take_char(to_unicode(CP1251, p->raw[i]));
-        take_char(to_unicode(CP1251, c));
-        return;
-    }
-    take_char('?');
-    if (held)
-        take_byte(c);
-}
+static const char *const wanted[] = {   /* attributes */
+    "href", "id", "name", "alt", "title", "aria-label", "type", "value", "size", "checked",
+    "selected", "action", "method", "content", "http-equiv", "colspan", "rowspan", "hidden",
+    "style", "src", "start", NULL
+};
+static const dos_net_html_events page_events = { on_text, on_tag, wanted };
+static const dos_net_html_events text_events = { on_text, NULL, NULL };
 
 /* ---- The screen --------------------------------------------------------- */
 
@@ -2687,7 +2249,7 @@ static bool go_to_fragment(void)
 
 /* ---- Loading ------------------------------------------------------------ */
 
-static void start_page(uint8_t charset, bool declared, bool plain)
+static void start_page(int charset, bool plain)         /* -1: not known */
 {
     struct visit *v;
     if (w->visits && !w->replace)
@@ -2717,14 +2279,11 @@ static void start_page(uint8_t charset, bool declared, bool plain)
     memset(v, 0, sizeof(*v));
     v->at = w->pages_used;
     v->base = v->top = NONE;
-    v->charset = charset;
     w->found = NONE;
     w->full = false;
     memset(&w->parser, 0, sizeof(w->parser));
-    w->parser.charset = charset;
-    w->parser.declared = declared;
-    w->parser.plain = plain;
     w->parser.pre = plain;
+    html_start(&w->html, plain ? &text_events : &page_events, NULL, charset);
     memset(&w->layout, 0, sizeof(w->layout));
     w->layout.empty = true;
     w->table.open = false;
@@ -2737,8 +2296,7 @@ static void start_page(uint8_t charset, bool declared, bool plain)
 static void end_page(void)
 {
     struct parser *p = &w->parser;
-    if (p->state == IN_ENTITY && p->after == IN_TEXT)
-        take_char(' ');
+    html_end(&w->html);
     if (p->in_select)
         end_select();
     if (p->collect == COLLECT_AREA)
@@ -2750,10 +2308,11 @@ static void end_page(void)
     w->layout.empty = false;
     if (!w->layout.rows)
         emit_row(NULL, 0);
+    here()->charset = (uint8_t)html_charset(&w->html);
 }
 
 /* What came, without gzip */
-static bool take_data(void *context, const uint8_t *data, uint32_t len)
+static int take_data(void *context, const uint8_t *data, uint32_t len)
 {
     (void)context;
     if (!w->page) {
@@ -2766,11 +2325,11 @@ static bool take_data(void *context, const uint8_t *data, uint32_t len)
         return true;
     }
     while (len-- && !w->full)
-        take_byte(*data++);
+        html_feed(&w->html, data++, 1);
     return !w->full;
 }
 
-static bool on_data(void *context, const uint8_t *data, uint32_t len)
+static int on_data(void *context, const uint8_t *data, uint32_t len)
 {
     bool result = true;
     if (w->packed) {
@@ -2792,10 +2351,10 @@ static bool on_data(void *context, const uint8_t *data, uint32_t len)
 }
 
 /* Nothing for the screen: a file on the disk */
-static bool start_file(const struct netdrv_answer *answer)
+static bool start_file(const dos_net_answer *answer)
 {
     char *const question = w->url;
-    netdrv_file_name(w->input);
+    netdrv_file_name(w->input, answer->url);
     strcpy(question, "Save as:");
     if (answer->limited)
         snprintf(question, 40, "Save %u KB as:", (unsigned)((answer->length + 1023u) / 1024u));
@@ -2827,7 +2386,7 @@ static bool start_file(const struct netdrv_answer *answer)
     return true;
 }
 
-static bool on_begin(void *context, const struct netdrv_answer *answer)
+static int on_begin(void *context, const dos_net_answer *answer)
 {
     (void)context;
     const char *type = answer->type;
@@ -2838,17 +2397,15 @@ static bool on_begin(void *context, const struct netdrv_answer *answer)
     w->packed = answer->gzip;
     w->file_total = answer->limited ? answer->length : 0;
     if (answer->gzip)
-        inflate_start(&w->inflate, take_data, NULL);
+        inflate_start(&w->inflate, DOS_NET_GZIP, take_data, NULL);
     if (w->save || !(html || contains(type, "text/") || contains(type, "xml") ||
                      contains(type, "json") || contains(type, "javascript"))) {
         if (contains(type, "gzip"))
             w->packed = false;          /* the file is meant to be so */
         return start_file(answer);
     }
-    start_page(UTF8, false, !html);
-    netdrv_url(here()->address);
-    if (contains(charset, "charset"))
-        set_charset(charset);
+    start_page(html_charset_of(charset), !html);
+    strcpy(here()->address, answer->url);
     here()->top = NONE;
     w->shown = 0;
     draw();
@@ -2889,10 +2446,11 @@ static void on_print(void *context, const char *text)
     say(text);
 }
 
-/* The address is set in netdrv.c. False: there was no answer. */
+/* From w->target. False: there was no answer. */
 static bool load(const char *body, bool replace, bool save)
 {
-    static const struct netdrv_sink sink = { on_begin, on_data };
+    static const dos_net_sink sink = { on_begin, on_data, NULL };
+    dos_net_request request = { sizeof(request), w->target.url, body, NULL, NULL };
     int result;
     for (unsigned i = 0;; ++i) {
         w->loading = true;
@@ -2905,9 +2463,9 @@ static bool load(const char *body, bool replace, bool save)
         w->next_draw = get_uticks();
         w->next_status = deadline(500);
         snprintf(w->message, sizeof(w->message), "Connecting to %.40s... ESC stops.",
-                 netdrv_url_host());
+                 w->target.host);
         draw_status();
-        result = netdrv_http_get(&w->net_shell, &sink, body);
+        result = netdrv_http_get(&w->net_shell, &request, &sink);
         w->loading = false;
         if (w->page) {
             end_page();
@@ -2916,17 +2474,17 @@ static bool load(const char *body, bool replace, bool save)
         }
         if (w->file >= 0) {
             w->shell->close(w->shell->context, w->file);
-            if (result == NETDRV_HTTP_DONE)
+            if (result == DOS_NET_DONE)
                 snprintf(w->message, sizeof(w->message), "%.40s is complete: %u bytes.",
                          w->file_name, (unsigned)w->file_size);
             else
                 w->shell->remove(w->shell->context, w->file_name);
         }
         /* The page only sends us to another one */
-        if (!w->page || result != NETDRV_HTTP_DONE || !w->refresh[0] || w->refresh_delay > 3 ||
-            i == 8 || !netdrv_url_follow(w->refresh))
+        if (!w->page || result != DOS_NET_DONE || !w->refresh[0] || w->refresh_delay > 3 ||
+            i == 8 || !netdrv_url_join(&w->target, here()->address, w->refresh))
             break;
-        body = NULL;
+        request.body = NULL;
         replace = true;
     }
     w->stopped = w->pending != 0;
@@ -2968,22 +2526,20 @@ static const char start_text[] =
 static void show_start(bool replace)
 {
     w->replace = replace;
-    start_page(UTF8, true, false);
+    start_page(DOS_NET_UTF8, false);
     take_data(NULL, (const uint8_t *)start_text, sizeof(start_text) - 1u);
     end_page();
 }
 
-/* An address on this page */
+/* The address of a link on this page, to w->target */
 static bool aim(const char *link)
 {
     const struct visit *v = here();
-    if (w->visits && v->address[0]) {
-        if (!netdrv_url_set(v->address))
-            return false;
-        if (v->base != NONE && v->size)
-            netdrv_url_follow((const char *)(record(v, v->base) + 1));
-    }
-    return netdrv_url_follow(link);
+    if (!w->visits || !v->address[0])
+        return netdrv_url_join(&w->target, NULL, link);
+    return netdrv_url_join(&w->target, v->address, v->base == NONE || !v->size ? "" :
+                           (const char *)(record(v, v->base) + 1)) &&
+           netdrv_url_join(&w->target, w->target.url, link);
 }
 
 static void open_link(const char *link, bool save)
@@ -2996,8 +2552,7 @@ static void open_link(const char *link, bool save)
     }
     set_fragment(w->url);
     if (w->fragment[0] && !save) {
-        netdrv_url(w->scratch);
-        if (*w->url == '#' || !strcmp(w->scratch, v->address)) {
+        if (*w->url == '#' || !strcmp(w->target.url, v->address)) {
             /* On the same page */
             if (go_to_fragment())
                 draw();
@@ -3016,7 +2571,7 @@ static void load_again(void)
     w->message[0] = 0;
     if (!here()->address[0])
         show_start(true);
-    else if (netdrv_url_set(here()->address))
+    else if (netdrv_url_join(&w->target, NULL, here()->address))
         load(NULL, true, false);
 }
 
@@ -3037,7 +2592,7 @@ static bool form_add(uint32_t *used, const char *text, uint8_t charset, bool pla
 {
     static const char digits[] = "0123456789ABCDEF";
     uint32_t c;
-    while ((c = plain ? (uint8_t)*text++ : get_utf8(&text)) != 0) {
+    while ((c = plain ? (uint8_t)*text++ : html_utf8_get(&text)) != 0) {
         char bytes[12];
         uint32_t n = 1;
         if (*used + 40u > SCRATCH_SIZE)
@@ -3050,11 +2605,11 @@ static bool form_add(uint32_t *used, const char *text, uint8_t charset, bool pla
             w->scratch[(*used)++] = '+';
             continue;
         }
-        if (charset == UTF8 || c < 0x80) {
-            n = (uint32_t)(put_utf8(bytes, c) - bytes);
+        if (charset == DOS_NET_UTF8 || c < 0x80) {
+            n = (uint32_t)(html_utf8_put(bytes, c) - bytes);
         } else {
             unsigned b = 0x80;
-            while (b < 0x100 && to_unicode(charset, (uint8_t)b) != c)
+            while (b < 0x100 && html_to_unicode(charset, (uint8_t)b) != c)
                 ++b;
             if (b < 0x100)
                 bytes[0] = (char)b;
@@ -3248,13 +2803,13 @@ static void open_typed(char *text)
         uint32_t used = 0;
         screen_to_utf8(w->url, sizeof(w->url), text);
         form_add(&used, "https://lite.duckduckgo.com/lite/?q=", 0, true);
-        form_add(&used, w->url, UTF8, false);
-        if (used < sizeof(w->url) && netdrv_url_set(w->scratch))
+        form_add(&used, w->url, DOS_NET_UTF8, false);
+        if (used < sizeof(w->url) && netdrv_url_join(&w->target, NULL, w->scratch))
             load(NULL, false, false);
         return;
     }
     screen_to_utf8(w->url, sizeof(w->url), text);
-    if (!netdrv_url_set(w->url)) {
+    if (!netdrv_url_join(&w->target, NULL, w->url)) {
         say("This is not an address like https://host/path.");
         return;
     }
@@ -3264,7 +2819,7 @@ static void open_typed(char *text)
         return;
     /* Not every server has HTTPS */
     snprintf(w->scratch, sizeof(w->scratch), "http://%s", w->url);
-    if (netdrv_url_set(w->scratch))
+    if (netdrv_url_join(&w->target, NULL, w->scratch))
         load(NULL, false, false);
 }
 
@@ -3374,7 +2929,7 @@ static void close_screen(void)
 
 int web_command(const struct netdrv_shell *shell, char *args)
 {
-    if (!netdrv_http_begin(shell))
+    if (netdrv_http_begin(shell) != DOS_NET_DONE)
         return 1;
     uint32_t size = fdos_native_span_largest();
     if (size > POOL_MAX)
@@ -3383,6 +2938,7 @@ int web_command(const struct netdrv_shell *shell, char *args)
                             fdos_native_span_reserve(WEB_OWNER, size);
     if (!span) {
         shell->print(shell->context, "Not enough XMS memory.\n");
+        netdrv_http_end(shell);
         return 1;
     }
     w = (struct web *)((uintptr_t)PSRAM_BASE_ADDR + FDOS_XMS_EMB_BASE_PHYS + span->base);
