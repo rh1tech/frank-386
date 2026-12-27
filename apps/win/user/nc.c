@@ -485,12 +485,39 @@ static HBRUSH gray_pattern(void)
     return br;
 }
 
-/* SC_MOVE / SC_SIZE with an outline. dir: 0 move, else HT* edge code. */
-static void move_size_loop(wwnd *w, int dir)
+/* the edge or corner of dir and the one of vk (an arrow), or the mouse past
+ * an edge of r (vk 0); dir itself, there is none. p0: where the mouse is as
+ * an edge is taken */
+static int size_dir(int dir, int vk, const RECT *r, POINT pt, POINT *p0)
+{
+    static const uint8_t at[3][3] = { { HTTOPLEFT, HTTOP, HTTOPRIGHT },
+                                      { HTLEFT, 0, HTRIGHT },
+                                      { HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT } };
+    int x = 1, y = 1;
+    for (int i = 0; dir && i < 9; i++)
+        if (at[i / 3][i % 3] == dir)
+            x = i % 3, y = i / 3;
+    if (x == 1) {
+        x += vk ? (vk == VK_RIGHT) - (vk == VK_LEFT) : (pt.x >= r->right) - (pt.x < r->left);
+        p0->x = pt.x;
+    }
+    if (y == 1) {
+        y += vk ? (vk == VK_DOWN) - (vk == VK_UP) : (pt.y >= r->bottom) - (pt.y < r->top);
+        p0->y = pt.y;
+    }
+    return at[y][x];
+}
+
+/* SC_MOVE / SC_SIZE with an outline. dir: 0 move, else HT* edge code. keys:
+ * the system menu's, no button held: the arrows too (Ctrl: by a pixel),
+ * Enter or a click ends it; size's edge (dir 0) is that of the first arrow,
+ * or the one the mouse passes. */
+static void move_size_loop(wwnd *w, int dir, int size, int keys)
 {
     RECT r = w->rc, start = w->rc;
     POINT p0 = { U.mouse_x, U.mouse_y };
     user_press_from(&p0);
+    POINT by = { 0, 0 };                /* the arrows' */
     MINMAXINFO mm;
     memset(&mm, 0, sizeof(mm));
     mm.ptMinTrackSize.x = GetSystemMetrics(SM_CXMIN);
@@ -514,11 +541,13 @@ static void move_size_loop(wwnd *w, int dir)
         POINT pt;
         if (!track_msg(w, &m, &pt))
             continue;
-        if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) {
+        /* WM_SYSKEYDOWN: no window has the focus */
+        const int vk = m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN ? (int)m.wParam : 0;
+        if (vk == VK_ESCAPE) {
             cancel = done = 1;
             continue;
         }
-        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN) {
+        if (vk == VK_RETURN) {
             done = 1;
             continue;
         }
@@ -526,11 +555,25 @@ static void move_size_loop(wwnd *w, int dir)
             done = 1;
             continue;
         }
-        if (m.message != WM_MOUSEMOVE)
+        if (keys && vk >= VK_LEFT && vk <= VK_DOWN) {
+            const int was = dir;
+            if (size)
+                dir = size_dir(dir, vk, &r, pt, &p0);
+            if (dir == was) {
+                const int step = GetKeyState(VK_CONTROL) < 0 ? 1 : 8;
+                by.x += vk == VK_LEFT ? -step : vk == VK_RIGHT ? step : 0;
+                by.y += vk == VK_UP ? -step : vk == VK_DOWN ? step : 0;
+            }
+        } else if (m.message != WM_MOUSEMOVE) {
+            continue;
+        } else if (keys && size) {
+            dir = size_dir(dir, 0, &r, pt, &p0);
+        }
+        if (size && !dir)
             continue;
         RECT n = start;
-        int dx = pt.x - p0.x, dy = pt.y - p0.y;
-        if (!dir) {
+        int dx = pt.x - p0.x + by.x, dy = pt.y - p0.y + by.y;
+        if (!size) {
             OffsetRect(&n, dx, dy);
         } else {
             if (dir == HTLEFT || dir == HTTOPLEFT || dir == HTBOTTOMLEFT) n.left += dx;
@@ -911,11 +954,10 @@ void user_syscommand(wwnd *w, UINT cmd, int x, int y)
         return;                         /* the CBT hook refused it */
     switch (cmd & 0xFFF0) {
     case SC_MOVE:
-        move_size_loop(w, 0);
+        move_size_loop(w, 0, 0, !(cmd & 0x0F));
         break;
     case SC_SIZE:
-        if (cmd & 0x0F)
-            move_size_loop(w, (int)(cmd & 0x0F) - 1 + HTLEFT);
+        move_size_loop(w, cmd & 0x0F ? (int)(cmd & 0x0F) - 1 + HTLEFT : 0, 1, !(cmd & 0x0F));
         break;
     case SC_MINIMIZE:
         ShowWindow(w->h, SW_MINIMIZE);

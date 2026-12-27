@@ -905,6 +905,7 @@ void user_invalidate_screen(const wrgn *r)
 {
     if (U.shutting_down || !r->n || !U.desktop)
         return;
+    user_menu_not_kept(NULL, r);
     wrgn tmp, part;
     wrgn_init(&tmp);
     wrgn_init(&part);
@@ -921,6 +922,7 @@ void user_invalidate(wwnd *w, const wrgn *r, int erase, int children)
 {
     if (U.shutting_down)
         return;
+    user_menu_not_kept(w, r);
     wrgn vis, part;
     wrgn_init(&vis);
     wrgn_init(&part);

@@ -111,6 +111,7 @@ int WINAPI ReleaseDC(HWND hwnd, HDC hdc)
          * BeginPaint had to paint), as the window is when next used */
         gdi_set_dc_follow(hdc, 1, 0);
         win_sys.vis_gen++;
+        U.dc_released++;
         return 1;
     }
     return DeleteDC(hdc) ? 1 : 0;
@@ -430,6 +431,8 @@ static void scroll(wwnd *w, int dx, int dy, const RECT *rc, const RECT *clip, in
     wrgn_diff(&need, &need, &dst);
     if (invalidate)
         user_invalidate(w, &need, erase, 0);
+    else
+        user_menu_not_kept(w, &need);
     if (exposed) {
         wrgn_copy(exposed, &need);
         wrgn_offset(exposed, -w->client.left, -w->client.top);

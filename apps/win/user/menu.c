@@ -644,6 +644,9 @@ typedef struct {
     HWND  wnd;          /* popup window, 0 for the bar */
     int   sel;
     RECT  org;          /* screen origin of item coordinates (left/top) */
+    HBITMAP under;      /* what the popup covers, 0: not kept */
+    wrgn  kept;         /* where under is still so */
+    uint32_t gen;       /* the windows as they were then (windows_gen) */
 } mlevel;
 
 #define MAX_LEVELS 8
@@ -657,8 +660,147 @@ static struct {
     UINT   cmd;
     int    have_cmd;
     HWND   target;      /* a merged MDI child item: its system command */
-    int    mouse_down_outside;
+    int    busy;        /* its program is: USER's own (msg.c, press_for_busy) */
+    uint32_t opened;    /* when it was clicked, 0: by the keyboard */
+    POINT  pt;          /* the mouse, as of the message */
 } T;
+
+/* ---------------------------------------------------------------- what a popup covers
+ *
+ * Kept while the popup is open and put back as it closes, as Windows does
+ * (its class's CS_SAVEBITS): a board or a picture under it is not painted
+ * anew. Not where something was drawn or is to be painted under it
+ * meanwhile, and not at all once a window moved, came or went.
+ */
+
+/* the windows' changes; a CS_OWNDC window's ReleaseDC is none */
+static uint32_t windows_gen(void) { return win_sys.vis_gen - U.dc_released; }
+
+/* a popup of the menu came or went: no change under the ones below it */
+static void windows_gen_mine(uint32_t before, int below)
+{
+    for (int l = 0; l < below; l++)
+        T.lv[l].gen += windows_gen() - before;
+}
+
+/* source: drawn in; one of the popups is under the later ones only */
+static void not_kept(HWND source, const RECT *r)
+{
+    int l = 0;
+    for (int i = 0; source && i < T.depth; i++)
+        if (T.lv[i].wnd == source)
+            l = i + 1;
+    for (; l < T.depth; l++)
+        if (T.lv[l].under)
+            wrgn_diff_rect(&T.lv[l].kept, r);
+}
+
+/* GDI's: drawing on the screen, b as it would be were nothing in front of
+ * it. Not for BeginPaint's DCs: what they do not reach was invalid */
+static void drawn_under(const wdc *dc, const RECT *b)
+{
+    const wwnd *w = dc->hwnd ? user_wnd(dc->hwnd) : NULL;
+    RECT r = *b;
+    if (w && (!dc->follow || !IntersectRect(&r, b, &w->rc)))
+        return;
+    not_kept(dc->hwnd, &r);
+}
+
+void user_menu_not_kept(const wwnd *w, const wrgn *r)
+{
+    for (int i = 0; gdi_under_hook && i < r->n; i++) {
+        RECT x = r->r[i];
+        if (!w || IntersectRect(&x, &x, &w->rc))
+            not_kept(w ? w->h : 0, &x);
+    }
+}
+
+/* what is seen of the windows and yet to be painted */
+static void not_painted(const wwnd *w, wrgn *kept)
+{
+    for (; w; w = w->next) {
+        if (w->update.n || w->ncpaint) {
+            wrgn part;
+            wrgn_init(&part);
+            user_vis_region(w, w == U.desktop, &part);
+            if (!w->ncpaint)
+                wrgn_and(&part, &part, &w->update);
+            wrgn_diff(kept, kept, &part);
+            wrgn_free(&part);
+        }
+        not_painted(w->child, kept);
+    }
+}
+
+static HBITMAP keep_under(const RECT *r, wrgn *kept)
+{
+    const int w = r->right - r->left, h = r->bottom - r->top;
+    wwnd *caret = user_caret_within(U.desktop);
+    HDC scr = user_get_dc(U.desktop, 1, NULL), mem = CreateCompatibleDC(scr);
+    HBITMAP bm = mem ? CreateCompatibleBitmap(scr, w, h) : 0;
+    if (bm) {
+        if (caret)
+            user_caret_hide_for_paint(caret);
+        HBITMAP old = SelectObject(mem, bm);
+        BitBlt(mem, 0, 0, w, h, scr, r->left, r->top, SRCCOPY);
+        SelectObject(mem, old);
+        if (caret)
+            user_caret_restore(caret);
+        wrgn_set_rect(kept, r);
+        wrgn_and_rect(kept, &U.desktop->rc);
+        not_painted(U.desktop, kept);
+    }
+    if (mem)
+        DeleteDC(mem);
+    ReleaseDC(U.desktop->h, scr);
+    return bm;
+}
+
+static void close_popup(int l)
+{
+    mlevel *v = &T.lv[l];
+    wwnd *w = v->wnd ? user_wnd(v->wnd) : NULL;
+    const uint32_t gen = windows_gen();
+    if (w && v->under && v->gen == gen) {
+        wrgn seen, back;
+        wrgn_init(&seen);
+        wrgn_init(&back);
+        user_vis_region(w, 0, &seen);
+        wrgn_and(&back, &seen, &v->kept);
+        wwnd *caret = user_caret_within(U.desktop);
+        if (caret)
+            user_caret_hide_for_paint(caret);
+        SetWindowPos(v->wnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_NOACTIVATE | SWP_NOREDRAW | SWP_HIDEWINDOW);
+        HDC scr = user_get_dc(U.desktop, 1, &back), mem = CreateCompatibleDC(scr);
+        if (mem) {
+            HBITMAP old = SelectObject(mem, v->under);
+            BitBlt(scr, w->rc.left, w->rc.top, w->rc.right - w->rc.left, w->rc.bottom - w->rc.top,
+                   mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteDC(mem);
+            wrgn_diff(&seen, &seen, &back);
+        }
+        ReleaseDC(U.desktop->h, scr);
+        user_invalidate_screen(&seen);
+        if (caret)
+            user_caret_restore(caret);
+        wrgn_free(&seen);
+        wrgn_free(&back);
+    }
+    if (v->under)
+        DeleteObject(v->under);
+    v->under = 0;
+    wrgn_free(&v->kept);
+    if (w)
+        DestroyWindow(v->wnd);
+    v->wnd = 0;
+    windows_gen_mine(gen, l);
+    gdi_under_hook = NULL;
+    for (int k = 0; k < l; k++)
+        if (T.lv[k].under)
+            gdi_under_hook = drawn_under;
+}
 
 LRESULT CALLBACK user_menu_popup_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -709,6 +851,8 @@ static void redraw_item(int l, int i)
 static void menu_select_msg(int l)
 {
     mlevel *v = &T.lv[l];
+    if (T.busy)
+        return;
     if (v->sel < 0) {
         SendMessage(T.owner->h, WM_MENUSELECT, 0, MAKELPARAM(0, v->menu));
         return;
@@ -733,12 +877,8 @@ static void set_sel(int l, int i)
 
 static void close_above(int l)
 {
-    while (T.depth > l + 1) {
-        mlevel *v = &T.lv[--T.depth];
-        if (v->wnd)
-            DestroyWindow(v->wnd);
-        v->wnd = 0;
-    }
+    while (T.depth > l + 1)
+        close_popup(--T.depth);
 }
 
 static int open_popup(HMENU menu, int x, int y, int alt_x, int index)
@@ -746,7 +886,8 @@ static int open_popup(HMENU menu, int x, int y, int alt_x, int index)
     wmenu *m = menu_get(menu);
     if (!m || T.depth >= MAX_LEVELS)
         return 0;
-    SendMessage(T.owner->h, WM_INITMENUPOPUP, menu, MAKELPARAM(index, T.is_sys));
+    if (!T.busy)
+        SendMessage(T.owner->h, WM_INITMENUPOPUP, menu, MAKELPARAM(index, T.is_sys));
     layout_popup(m);
     int sw = win_sys.screen.width, sh = win_sys.screen.height;
     if (x + m->w > sw)
@@ -760,12 +901,21 @@ static int open_popup(HMENU menu, int x, int y, int alt_x, int index)
     v->m = m;
     v->sel = -1;
     SetRect(&v->org, x, y, x, y);
+    const uint32_t gen = windows_gen();
     v->wnd = CreateWindowEx(0, "#32768", "", WS_POPUP, x, y, m->w, m->h, T.owner->h, 0, 0, NULL);
     if (v->wnd) {
+        RECT r = { x, y, x + m->w, y + m->h };
+        wrgn_init(&v->kept);
+        HBITMAP under = keep_under(&r, &v->kept);
         SetWindowPos(v->wnd, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        v->under = under;
+        if (under)
+            gdi_under_hook = drawn_under;
         UpdateWindow(v->wnd);
     }
+    windows_gen_mine(gen, T.depth - 1);
+    v->gen = windows_gen();
     return 1;
 }
 
@@ -846,9 +996,30 @@ static void choose(int l, int i)
         T.target = b->m->it[b->sel].target;
 }
 
+/* a double click on what opened the menu, the system menu's box (a
+ * maximized document's in the bar, too): Close, an icon's Restore */
+static int clicked_twice(const MSG *m, UINT msg, int l, int item)
+{
+    if ((msg != WM_LBUTTONDOWN && msg != WM_LBUTTONDBLCLK) || !T.opened ||
+        m->time - T.opened >= GetDoubleClickTime())
+        return 0;
+    const mitem *it = l == 0 && !T.lv[0].wnd && item >= 0 ? &T.lv[0].m->it[item] : NULL;
+    HMENU sys;
+    if (it && it->kind == MK_CHILDSYS && item == T.lv[0].sel)
+        T.target = it->target, sys = it->sub;
+    else if (T.is_sys && l < 0 && user_nc_hittest(T.owner, m->pt.x, m->pt.y) == HTSYSMENU)
+        sys = T.lv[0].menu;
+    else
+        return 0;
+    T.done = 1;
+    T.cmd = SC_CLOSE;
+    T.have_cmd = !(GetMenuState(sys, SC_CLOSE, MF_BYCOMMAND) & (MF_GRAYED | MF_DISABLED));
+    return 1;
+}
+
 static void on_mouse(UINT msg)
 {
-    int item, l = hit_level(U.mouse_x, U.mouse_y, &item);
+    int item, l = hit_level(T.pt.x, T.pt.y, &item);
     int down = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
                msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK;
     int up = msg == WM_LBUTTONUP || msg == WM_RBUTTONUP;
@@ -987,35 +1158,63 @@ static void on_key(int vk)
     }
 }
 
+/* A command of the system menu of a busy program's window: USER's own now
+ * (as msg.c has a press on the frame), the rest when it takes its messages */
+static void busy_command(HWND h, UINT cmd)
+{
+    switch (cmd & 0xFFF0) {
+    case SC_RESTORE:
+    case SC_MOVE:
+    case SC_SIZE:
+    case SC_MINIMIZE:
+    case SC_MAXIMIZE:
+        SendMessage(h, WM_SYSCOMMAND, cmd, 0);
+        break;
+    case SC_TASKLIST:                   /* any program can */
+        PostMessage(U.desktop->h, WM_SYSCOMMAND, cmd, 0);
+        break;
+    default:
+        PostMessage(h, WM_SYSCOMMAND, cmd, 0);
+        break;
+    }
+}
+
 /* level 0 must be set up by the caller */
 static void track_loop(void)
 {
     T.done = 0;
     T.have_cmd = 0;
     SetCapture(T.owner->h);
-    SendMessage(T.owner->h, WM_INITMENU, T.lv[0].menu, 0);
+    if (!T.busy)
+        SendMessage(T.owner->h, WM_INITMENU, T.lv[0].menu, 0);
     int first_up = (U.buttons & 1) != 0;
     while (!T.done) {
         MSG m;
-        if (!user_peek(&m, 0, 0, 0, PM_REMOVE)) {
+        if (T.busy) {
+            POINT pt;
+            if (user_press_track(&m, &pt) <= 0)
+                continue;
+        } else if (!user_peek(&m, 0, 0, 0, PM_REMOVE)) {
             if (win_sys.input)
                 win_sys.input->idle();
             continue;
-        }
-        if (m.message == WM_QUIT) {
+        } else if (m.message == WM_QUIT) {
             PostQuitMessage((int)m.wParam);
             break;
-        }
-        if (CallMsgFilter(&m, MSGF_MENU))
+        } else if (CallMsgFilter(&m, MSGF_MENU)) {
             continue;
+        }
         int mouse = (m.message >= WM_MOUSEFIRST && m.message <= WM_MOUSELAST) ||
                     (m.message >= WM_NCMOUSEMOVE && m.message <= WM_NCMBUTTONDBLCLK);
         if (mouse) {
             UINT mm = m.message >= WM_MOUSEFIRST ? m.message
                                                   : m.message + WM_MOUSEMOVE - WM_NCMOUSEMOVE;
+            int item, l = hit_level(m.pt.x, m.pt.y, &item);
+            T.pt = m.pt;
+            if (clicked_twice(&m, mm, l, item))
+                continue;
             if (first_up && mm == WM_LBUTTONUP) {
                 first_up = 0;
-                int item, l = hit_level(U.mouse_x, U.mouse_y, &item);
                 if (l == 0 && !T.lv[0].wnd && item >= 0 && item == T.lv[0].sel &&
                     !(T.lv[0].m->it[item].flags & MF_POPUP)) {
                     choose(0, item);  /* a command right on the bar */
@@ -1039,10 +1238,21 @@ static void track_loop(void)
     }
     ReleaseCapture();
     close_above(0);
-    if (T.lv[0].wnd)
-        DestroyWindow(T.lv[0].wnd);
+    const int bar = !T.lv[0].wnd;
+    if (!bar)
+        close_popup(0);
+    if (T.busy) {
+        const HWND h = T.owner->h;
+        const UINT cmd = T.have_cmd ? T.cmd : 0;
+        T.depth = 0;
+        if (cmd) {
+            user_paint_for_busy(T.owner);       /* there may be a loop to come (Move) */
+            busy_command(h, cmd);
+        }
+        return;
+    }
     if (IsWindow(T.owner->h)) {
-        if (!T.lv[0].wnd && T.lv[0].sel >= 0) {
+        if (bar && T.lv[0].sel >= 0) {
             int s = T.lv[0].sel;
             T.lv[0].sel = -1;
             redraw_item(0, s);
@@ -1080,6 +1290,7 @@ void user_menu_track_bar(wwnd *w, int x, int y)
     if (!start_bar(w))
         return;
     int item, l = hit_level(U.mouse_x, U.mouse_y, &item);
+    T.opened = U.cur_msg.time;
     if (l == 0 && item >= 0) {
         set_sel(0, item);
         open_sub(0, 0);
@@ -1147,6 +1358,8 @@ void user_menu_track_sys(wwnd *w, int by_key)
     memset(&T, 0, sizeof(T));
     T.owner = w;
     T.is_sys = 1;
+    T.opened = by_key ? 0 : U.cur_msg.time;
+    T.busy = user_press_menu(w, by_key ? NULL : &T.opened);
     int f = user_frame_width(w->style, w->exstyle);
     int x = w->rc.left + f, y = w->rc.top + f + UM_CAPTION + 1;
     if (w->style & WS_MINIMIZE) {

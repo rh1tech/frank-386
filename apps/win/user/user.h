@@ -63,6 +63,7 @@ typedef struct wuser {
     wwnd    *desktop;
     wwnd    *active, *focus, *capture;
     wwnd    *locked;             /* LockWindowUpdate's: it and its children not drawn */
+    uint32_t dc_released;        /* CS_OWNDC windows' ReleaseDCs, in win_sys.vis_gen too */
     uint8_t  keys[256];          /* bit7 down, bit0 toggled */
     int      mouse_x, mouse_y;
     unsigned buttons;
@@ -144,6 +145,7 @@ void    user_alt_tab(wwnd *w);            /* fast switching, Alt held */
 /* a press on the frame of a busy program's window (msg.c, press_for_busy) */
 int     user_press_track(MSG *m, POINT *pt);
 int     user_press_from(POINT *pt);
+int     user_press_menu(const wwnd *w, uint32_t *when);
 void    user_tell(HWND h, UINT msg, WPARAM wp, LPARAM lp);  /* WM_SIZE, WM_MOVE */
 void    user_paint_for_busy(wwnd *w);
 void    user_draw_3d(HDC dc, const RECT *rc, int pressed);
@@ -158,6 +160,7 @@ void    user_menu_track_bar(wwnd *w, int x, int y);    /* mouse on the bar */
 void    user_menu_key(wwnd *w, int ch);                /* SC_KEYMENU */
 void    user_menu_track_sys(wwnd *w, int by_key);
 void    user_menu_destroy_window(wwnd *w);
+void    user_menu_not_kept(const wwnd *w, const wrgn *r);  /* to be painted anew (w 0: all) */
 int     user_translate_accel(HWND h, HACCEL a, MSG *m);
 
 /* sysmet.c */

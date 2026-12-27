@@ -47,11 +47,15 @@ caption, the minimize and maximize boxes or the sizing border that waits in
 the queue of a program that has not looked there for 250 ms is done in that
 program's own turn. The frame is drawn at once; WM_SIZE and WM_MOVE come
 through its queue and WM_PAINT when it asks for messages, not into the middle
-of its work. The menu bar, the system menu, the scroll bars and the windows
-within its window wait for the program, as does a press while it has the mouse
-captured (a film that ends with a click). The pointer follows the mouse every
+of its work. The system menu (its box, Alt+Space) is the window's as well: it
+opens at once, without the program's WM_INITMENU, and Restore, Move, Size,
+Minimize, Maximize and Switch To are done; Close and what the program put
+there are posted to it. The menu bar is the program's own: that, the scroll
+bars and the windows within its window wait for it, as does a press while it
+has the mouse captured (a film that ends with a click). The pointer follows the mouse every
 5 ms, also between the 4 KB pieces a file is read by and during a large blit.
-A window only moved is copied on the screen, not painted again.
+A window only moved is copied on the screen, not painted again; so is what a
+menu covered, as it closes, unless it changed meanwhile.
 
 A program can have windows of its own classes (by a name, or an atom's):
 `RegisterClass` registers them with a native window procedure that calls the program's (USER's
@@ -550,7 +554,7 @@ starts or goes on.
 `NEFAULT.EXE`, `NEHANG.EXE`, `NEFPU.EXE` (the emulator's interrupts with
 their OS fixups, `__FPMATH`) and the `OW*.EXE`, built by Open Watcom, their sources in the
 script: `OWHELLO`, `OWBUSY`, `OWLOAD` (busy, its window sized and
-moved meanwhile), `OWWIN`, `OWMENU` (resources), `OWSEGS` (three
+moved, its system menu opened meanwhile), `OWWIN`, `OWMENU` (resources), `OWSEGS` (three
 code segments), `OWDEMO` (many functions at once), `OWFILE` and `OWFILEL`
 (DOS through the C library, small and large model), `OWRES` (icons, a
 cursor, bitmaps, text, a superclass), `OWKERN` (KERNEL, COMMDLG, SHELL),

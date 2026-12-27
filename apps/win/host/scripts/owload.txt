@@ -1,7 +1,8 @@
 # A Win16 program that does not look at its messages for a while: its window
-# minimized, restored, moved, sized and maximized meanwhile, in its
-# computation without a call and between its file reads. "early 0": it had
-# none of WM_SIZE, WM_MOVE, WM_PAINT before it was done.
+# minimized, restored, moved, sized and maximized meanwhile, its system menu
+# opened and closed, Move there, in its computation without a call and
+# between its file reads. "early 0": it had none of WM_SIZE, WM_MOVE,
+# WM_PAINT before it was done.
 #     ./winhost scripts/owload.txt PROGMAN
 wait 100
 keydown ALT
@@ -16,29 +17,47 @@ snap ol_start.ppm
 live 1000
 click 200 200
 wait 300
-click 430 70
+click 78 70
+wait 200
+snap ol_sysmenu.ppm
+key ESC
+wait 200
+snap ol_sysclosed.ppm
+wait 400
+click 78 70
+wait 200
+key M
+wait 50
+key RIGHT
+key DOWN
+key DOWN
+wait 50
+key RETURN
+wait 200
+snap ol_sysmoved.ppm
+click 438 86
 wait 200
 snap ol_min.ppm
 dblclick 28 385
 wait 300
 snap ol_restored.ppm
-down 200 70
+down 208 86
 wait 50
-move 220 80
+move 228 96
 wait 100
-move 240 120
+move 248 136
 wait 100
-up 240 120
+up 248 136
 wait 300
 snap ol_moved.ppm
-down 498 308
+down 506 324
 wait 50
-move 520 340
+move 528 356
 wait 100
-up 520 340
+up 528 356
 wait 300
 snap ol_sized.ppm
-click 508 118
+click 516 134
 wait 300
 snap ol_max.ppm
 live 0

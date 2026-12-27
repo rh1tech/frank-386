@@ -330,6 +330,8 @@ void     gdi_set_dc_follow(HDC h, int follow, int whole);
 extern void (*gdi_dc_vis_hook)(HDC h, HWND hwnd, int whole);
 /* USER installs the icon overlay; NULL in standalone GDI tests. */
 extern void (*gdi_overlay_hook)(HWND source, const RECT *damage);
+/* about to draw on the screen, b not clipped; NULL while nobody asks */
+extern void (*gdi_under_hook)(const wdc *dc, const RECT *b);
 void     gdi_text_init(void);
 const wfont *gdi_font(HFONT h);
 /* the mapping mode's scale for sizes: device -> logical, logical -> device

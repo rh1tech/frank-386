@@ -15,6 +15,7 @@
 #include "fontfile.h"
 
 void (*gdi_overlay_hook)(HWND source, const RECT *damage);
+void (*gdi_under_hook)(const wdc *dc, const RECT *b);
 
 #define DC_OR_RET(h, r) wdc *dc = gdi_dc(h); if (!dc) return r
 
@@ -2092,8 +2093,11 @@ void gdi_begin_draw(wdc *dc, const RECT *b)
 {
     if (dc->bounds_flags & DCB_ENABLE)          /* SetBoundsRect's accumulation */
         UnionRect(&dc->bounds, &dc->bounds, b);
-    if (dc->is_screen)
+    if (dc->is_screen) {
+        if (gdi_under_hook)
+            gdi_under_hook(dc, b);
         cursor_exclude(b);
+    }
 }
 
 void gdi_end_draw(wdc *dc, const RECT *b)

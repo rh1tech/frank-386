@@ -887,11 +887,14 @@ was reported in the captured benchmark round.
   a board (CCHESS.EXE of the Mind Games pack): SBWAVE by the 8237's count,
   a DIB's palette converted once, the NE loader's reads by 2 KB.
 - [ ] Try on a board, while a Win16 program loads (CCHESS.EXE after its
-  film): the window minimized, maximized, moved and sized, the pointer's
-  smoothness, a click made between two polls, sound during file reads (now
-  by 4 KB pieces, `dos_set_io_service()`).
-- [ ] A busy program's menu bar, system menu, scroll bars and MDI child
-  windows still wait until it looks at its messages.
+  film): the window minimized, maximized, moved and sized, its system menu
+  (not only as the loading ends), the pointer's smoothness, a click made
+  between two polls, sound during file reads (now by 4 KB pieces,
+  `dos_set_io_service()`).
+- [ ] A busy program's menu bar, scroll bars and MDI child windows still
+  wait until it looks at its messages.
+- [ ] A click on a minimized program's icon does not open its system menu
+  (Windows 3.1's does), only Alt+Space.
 - [ ] DIBs of 16, 24 and 32 bits: a colour not seen lately is still looked
   up among all 256 of the palette.
 - [ ] MSVIDEO.DLL and MSACM.DLL for programs that call them (AVIFile,
