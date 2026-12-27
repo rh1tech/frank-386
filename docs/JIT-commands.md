@@ -38,7 +38,7 @@ service of the devices between two bursts, with the poll of keyboards, mice and 
 - `traces`: `VRAM` is how long, and how many times, a part of the display memory was lent to the 32-bit traces
   (156 KB in mode 13h, else 60 KB);
 - `helpers of fast32 copied to VRAM`: how many times the code of `src/xrip386/lent_code.h` was copied there, too (paging
-  programs only: Quake, not Doom 2 under DOS/4GW without paging)
+  programs only: Quake, not Doom)
 - `past the cache` (only for programs with paging, as Quake): memory that is mostly written, a screen or a
   z-buffer, goes past the cache of the PSRAM; how much of it and how long, how many times it was chosen, how
   many times that was no good any more (`spoilt`) or somebody used that memory by its usual addresses
