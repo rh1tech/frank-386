@@ -53,3 +53,13 @@
 51 SetMenuLookN
 52 SetMenuItemIconN
 53 GetWindowIconN
+54 RegisterHotKey
+55 UnregisterHotKey
+56 DragAcceptFiles
+57 DragQueryFile
+58 DragQueryPoint
+59 DragFinish
+60 DropTargetN
+61 DropFilesN
+62 WinExecInN
+63 SetFileDateN

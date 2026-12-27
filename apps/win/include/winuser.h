@@ -1094,6 +1094,7 @@ BOOL    WINAPI SetDeskWallPaper(LPCSTR file);
 #define SPIF_UPDATEINIFILE      0x0001
 #define SPIF_SENDWININICHANGE   0x0002
 #define WM_WININICHANGE         0x001A
+#define WM_SETTINGCHANGE        WM_WININICHANGE     /* SPI_SETWORKAREA: posted to the shell's window */
 
 /* MDI */
 #define WM_MDICREATE        0x0220
@@ -1468,6 +1469,7 @@ int     WINAPI LockMyTask(BOOL lock);
 HWND    WINAPI GetNextQueueWindow(HWND h, BOOL previous);  /* its task's next one */
 HMENU   WINAPI LookupMenuHandle(HMENU menu, int id);       /* the (sub)menu with id */
 /* Windows 95's USER for Win16 programs (wnd.c, menu.c, icon.c, sysmet.c) */
+#define WS_EX_ACCEPTFILES   0x00000010UL    /* DragAcceptFiles */
 #define WS_EX_TRANSPARENT   0x00000020UL
 #define CWP_ALL             0x0000
 #define CWP_SKIPINVISIBLE   0x0001
@@ -1714,6 +1716,10 @@ BOOL    WINAPI Shell_NotifyIcon(DWORD msg, NOTIFYICONDATA *nid);
  * uFlags what it has; the registered message "TrayNotify" is posted to the
  * SetTaskmanWindow's when they change */
 BOOL    WINAPI GetTrayIconN(int n, NOTIFYICONDATA *nid);
+/* A program's own bar at an edge of the screen, within the taskbar: ABM_NEW
+ * with the message it wants to be told by (wParam ABN_...), ABM_QUERYPOS and
+ * ABM_SETPOS have rc made fit; the program moves its window there itself.
+ * No other window has that room: SPI_GETWORKAREA is without it */
 #define ABM_NEW             0
 #define ABM_REMOVE          1
 #define ABM_QUERYPOS        2
@@ -1724,6 +1730,11 @@ BOOL    WINAPI GetTrayIconN(int n, NOTIFYICONDATA *nid);
 #define ABM_GETAUTOHIDEBAR  7
 #define ABM_SETAUTOHIDEBAR  8
 #define ABM_WINDOWPOSCHANGED 9
+#define ABM_NOTIFYN         0x100       /* the taskbar's: ABN_ uEdge, lParam posted to the bars */
+#define ABN_STATECHANGE     0           /* the taskbar on top or not, auto hide */
+#define ABN_POSCHANGED      1           /* ABM_QUERYPOS again */
+#define ABN_FULLSCREENAPP   2           /* lParam 1: a window has all of the screen */
+#define ABN_WINDOWARRANGE   3           /* lParam 1: before Cascade, Tile; 0: after */
 #define ABS_AUTOHIDE        1
 #define ABS_ALWAYSONTOP     2
 #define ABE_LEFT            0
@@ -1738,6 +1749,32 @@ typedef struct tagAPPBARDATA {
     LPARAM lParam;
 } APPBARDATA;
 DWORD   WINAPI SHAppBarMessage(DWORD msg, APPBARDATA *abd);
+
+/* Files dropped on a window that takes them: WM_DROPFILES posted, wParam
+ * the HDROP, which the program frees with DragFinish. DropTargetN is the
+ * window at a point of the screen that would have them (0 none), DropFilesN
+ * drops them: full paths, each with its NUL, one more at the end */
+typedef HANDLE HDROP;
+#define WM_DROPFILES        0x0233
+void    WINAPI DragAcceptFiles(HWND h, BOOL accept);
+UINT    WINAPI DragQueryFile(HDROP h, UINT i, LPSTR buf, UINT size);    /* i (UINT)-1: how many */
+BOOL    WINAPI DragQueryPoint(HDROP h, POINT *p);
+void    WINAPI DragFinish(HDROP h);
+HWND    WINAPI DropTargetN(int x, int y);
+BOOL    WINAPI DropFilesN(HWND h, int x, int y, LPCSTR files);
+
+/* a combination of keys that is this program's wherever the input is: the
+ * window (0: the task) has WM_HOTKEY posted, wParam the id, lParam the
+ * modifiers and the key. FALSE: another program has it. With a taskbar
+ * (SetTaskmanWindow) the Windows key is no window's: alone it is
+ * SC_TASKLIST, with a key nobody asked for nothing */
+#define WM_HOTKEY           0x0312
+#define MOD_ALT             1
+#define MOD_CONTROL         2
+#define MOD_SHIFT           4
+#define MOD_WIN             8
+BOOL    WINAPI RegisterHotKey(HWND h, int id, UINT mods, UINT vk);
+BOOL    WINAPI UnregisterHotKey(HWND h, int id);
 
 /* A popup menu's icons (at the left of its items, size x size: 16, 32; 0
  * none) and the strip at its left: a bitmap at its foot, the colour above

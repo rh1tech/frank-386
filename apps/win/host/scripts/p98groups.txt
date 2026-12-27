@@ -1,0 +1,93 @@
+# PROG98's program groups and the mouse: a new group, an item moved into it and one
+# copied (Ctrl), a file dropped into it and on an item, an item into a folder (.LNK):
+#     ./winhost scripts/p98groups.txt PROG98
+wait 300
+keydown WIN
+key E
+keyup WIN
+wait 500
+dblclick 376 100
+wait 500
+key ALT
+key F
+wait 50
+key N
+wait 300
+type Two
+key RETURN
+wait 500
+snap p98_group1.ppm
+dblclick 137 100
+wait 500
+keydown WIN
+key E
+keyup WIN
+wait 500
+dblclick 398 122
+wait 500
+dblclick 260 122
+wait 500
+rdown 480 390
+rup 480 390
+wait 200
+key E
+wait 400
+snap p98_group2.ppm
+# Clock moved into Two, Notepad copied
+down 365 160
+move 340 170
+move 200 180
+wait 50
+snap p98_group3.ppm
+up 200 180
+wait 300
+keydown CTRL
+down 446 88
+move 400 120
+move 200 250
+wait 50
+snap p98_group4.ppm
+up 200 250
+keyup CTRL
+wait 300
+snap p98_group5.ppm
+# the folder DOCS, its README.TXT into Two
+keydown WIN
+key R
+keyup WIN
+wait 200
+type C:\HOSTWIN\DOCS
+key RETURN
+wait 500
+snap p98_group6.ppm
+down 296 152
+move 250 160
+move 60 250
+wait 50
+snap p98_group7.ppm
+up 60 250
+wait 400
+# README.TXT onto Notepad's item: it opens there; Clock into the folder: a shortcut
+down 296 152
+move 250 160
+move 125 88
+wait 50
+snap p98_group8.ppm
+up 125 88
+wait 800
+snap p98_group9.ppm
+key ALT
+wait 50
+key ESC
+keydown ALT
+key F4
+keyup ALT
+wait 300
+down 45 88
+move 60 120
+move 400 280
+wait 50
+snap p98_group10.ppm
+up 400 280
+wait 400
+snap p98_group11.ppm

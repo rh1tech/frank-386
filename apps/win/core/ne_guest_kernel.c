@@ -1632,9 +1632,6 @@ static __attribute__((noinline)) int shell_service(args *a, uint16_t service,
         return 1;
     char file[128], params[128], cmd[300];
     switch (op) {
-    case 9:                             /* DragAcceptFiles: no drop source yet */
-        *v = 0;
-        return 1;
     case 20: {                          /* ShellExecute(HWND, op, file, params, dir, show) */
         *v = 2;                         /* file not found */
         if (str_(a, dw(a, 14), file, sizeof(file)) && str_(a, dw(a, 10), params, sizeof(params))) {

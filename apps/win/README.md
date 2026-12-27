@@ -711,7 +711,9 @@ into DIB sections (`scripts/ow32g.txt`), `OW32P.EXE`, printing (SetAbortProc,
 ResetDC, the spooler: `scripts/ow32p.txt`), `OW32V.EXE`, the rest of Win32s
 (`scripts/ow32v.txt`), `OW32C.EXE`, the controls, as Win16's `OWCTL.EXE`
 (`scripts/ow32c.txt`, `scripts/owctl.txt`). `host/mkpe_clang.py` writes
-`TRAY32.EXE`, the icons beside the clock (`scripts/tray32.txt`).
+`TRAY32.EXE`, the icons beside the clock (`scripts/tray32.txt`), and
+`BAR32.EXE`, a bar at the screen's edges, a hot key and dropped files
+(`scripts/bar32.txt`).
 
 ## Controls
 
@@ -1080,7 +1082,7 @@ application gives `win_app()`:
             ICON control.icon color.icon desktop.icon mouse.icon datetime.icon)
 
 An icon is a text file, 32 lines of 32 characters: `.` transparent, `0`-`F`
-the 16 VGA colours; the first is the program's (up to 16). `winapp.cmake`
+the 16 VGA colours; the first is the program's (up to 24). `winapp.cmake`
 turns them into a `winapp_info` block whose address follows the signature
 in `__ez_start`. `GetAppInfoN`, `ExtractIconN` and `ExtractIconExN` (the
 n-th, or the count) read it from a file without loading the program (the
@@ -1201,14 +1203,38 @@ After adding an API function, run `sdk/gen_exports.py` (it updates
   the keyboard's layout (a click changes it) and the clock (a double click:
   Date/Time). Its own menu: Cascade, Tile, Minimize All, the Task List,
   Properties (always on top, auto hide, small icons in the Start menu, the
-  clock, the volume);
+  clock, the volume). Dragged by its free part it goes to another edge of the
+  screen, by its border it gets more rows of buttons, or a width at the
+  sides;
 - the Start menu (`p98menu.c`): Programs, the last documents, Settings, Help,
   Run (a program, a document or a folder), Shut Down (to DOS, Windows or the
   computer restarted);
 - folder windows (`p98fold.c`): My Computer, directories, the program groups;
   large and small icons or details, sorted by a column; open, delete, rename,
-  a new folder, properties. Explore opens the File Manager, which copies and
-  moves.
+  a new folder, properties. Explore opens the File Manager;
+- files (`p98file.c`): dragged between the folder windows, or Cut, Copy, Paste
+  (Ctrl+X, Ctrl+C, Ctrl+V): moved on the same drive, copied to another one,
+  Ctrl copies, Shift moves, Ctrl+Shift makes shortcuts, the right button asks.
+  A copy in its own folder is called NAME-2.TXT; one that is there already is
+  asked about (Yes to All); what takes longer shows its window with Cancel, and
+  the other programs go on. Dropped on a program's icon, its shortcut or its
+  item in a group, files are opened with it; dropped on the window of a running
+  program (Notepad) they are given to it; dropped on a group or the desktop
+  they get an icon there;
+- the Recycle Bin: files deleted from a hard disk go into Windows 98's
+  directory `RECYCLED` of that disk (its `INFO2`, so that either system can
+  restore them), with Restore, Empty and the part of the disk it may take in
+  its properties; the oldest go first. Shift+Del, and what is on diskettes and
+  the network, is deleted at once;
+- shortcuts (`p98link.c`): files `.LNK` of Windows 95 (what they open, its
+  arguments, directory, window and icon), made by Create Shortcut, Paste
+  Shortcut and the mouse; Alt+Enter changes them. With `[Extensions]`
+  `lnk=prog98.exe ^.lnk` in WIN.INI the Program Manager and the File Manager
+  open them too;
+- keys: Win or Ctrl+Esc the Start menu, Win+E My Computer, Win+R Run, Win+D
+  all windows away and back, Win+M and Win+Shift+M, Win+Tab the taskbar's
+  buttons, Win+Break the System applet, Win+F1 Help, the Menu key the menu of
+  what is selected. Win+F9 to Win+F12 are the firmware's.
 
 Its Programs are the Program Manager's groups, the same `PROGMAN.INI`: what one
 shell changes the other has; Startup is run at the start. Its desktop is a
@@ -1219,8 +1245,9 @@ told `progman.exe` for `prog98.exe`. Run from the Program Manager
 With a taskbar there `PROG98 C:\DOCS` opens that folder.
 
 `PROG98.INI` keeps `[Settings]` (`Look`, `OnTop`, `AutoHide`, `Clock`, `Volume`,
-`SmallIcons`, `View`), `[Desktop]` (the icons and their places), `[Documents]`
-and `[Run]`.
+`SmallIcons`, `View`; `Edge`: 0 left, 1 top, 2 right, 3 bottom, `Rows`, `Width`;
+`RecycleMax`: the bin's part of a disk in percent, 0: files are deleted at
+once), `[Desktop]` (the icons and their places), `[Documents]` and `[Run]`.
 
 What Windows 95 added for its shell WINN has for any program
 (`user/shell95.c`; `sdk/winn.ord`):
@@ -1234,20 +1261,24 @@ What Windows 95 added for its shell WINN has for any program
   active, renamed, flashing, the layout changed), `SPI_SETWORKAREA` (what
   maximized windows fill), `PaintDesktop`, `GetWindowIconN`;
 - the icons beside the clock: `Shell_NotifyIcon` (NIM_ADD, NIM_MODIFY,
-  NIM_DELETE; the mouse's messages come back as `uCallbackMessage`) and
-  `SHAppBarMessage` (where the taskbar is), for native and Win32 programs
+  NIM_DELETE; the mouse's messages come back as `uCallbackMessage`), for
+  native and Win32 programs
   (SHELL32's `Shell_NotifyIconA` and `W`). WINN keeps them: a program may add
   its own before the taskbar is there, and they go with its window; the
   taskbar reads them with `GetTrayIconN` and broadcasts "TaskbarCreated" as it
   starts;
+- bars at the edges of the screen: `SHAppBarMessage` (ABM_NEW, ABM_QUERYPOS,
+  ABM_SETPOS, ABM_REMOVE, ABM_GETTASKBARPOS, ABM_GETSTATE, the auto hide bars;
+  ABN_POSCHANGED and ABN_FULLSCREENAPP come back), native and Win32: the
+  taskbar and the programs' bars stand beside each other, and the work area is
+  what they leave;
+- hot keys (`user/hotkey.c`): `RegisterHotKey`, `UnregisterHotKey`, WM_HOTKEY,
+  native and Win32. Win alone is the taskbar's (SetTaskmanWindow); with a key
+  nobody asked for it does nothing, and programs do not see it;
+- dropped files (`user/drop.c`): `DragAcceptFiles`, WM_DROPFILES,
+  `DragQueryFile`, `DragQueryPoint`, `DragFinish` for native, Win16 and Win32
+  programs; `DropTargetN` and `DropFilesN` for the one that drags;
 - menus with icons and a strip at the left: `SetMenuLookN`, `SetMenuItemIconN`.
-
-## TODO: PROG98
-
-- [ ] copying and moving files between folder windows (the File Manager's now)
-- [ ] the taskbar at the other edges of the screen, two rows of buttons
-- [ ] other programs' bars at the edges (`SHAppBarMessage` ABM_NEW, ABM_SETPOS)
-- [ ] files dropped on programs, a Recycle Bin, shortcut files (`.LNK`)
 
 ## Start-up logo
 
@@ -1273,7 +1304,9 @@ them at once through `SetSysColors` and `SystemParametersInfo`
 `SPIF_UPDATEINIFILE`); its own `CONTROL.INI` keeps the colour schemes
 (`[color schemes]`, 21 colours as hex `RRGGBB` in `COLOR_` order) and the
 patterns (`[Patterns]`, the twelve of Windows 3.1 written on first use).
-Date/Time sets the DOS clock with `SetLocalTimeN`. Sound keeps the system
+Date/Time sets the DOS clock with `SetLocalTimeN`. System's Style chooses the
+shell, Windows 3.1 (`PROGMAN.EXE`) or Windows 98 (`PROG98.EXE`): SYSTEM.INI
+`[boot] shell`, from the next start of Windows, which it offers. Sound keeps the system
 events' sounds, `[sounds]` (`SystemAsterisk=chord.wav,Asterisk`: a WAV
 file of the Windows directory, `<none>`; Windows 3.1's events and files
 when there are none), tried with Test, and `[windows] Beep`: MessageBeep
@@ -1348,7 +1381,14 @@ list the links.
     ./winhost scripts/look95.txt     # DEMO in the look of Windows 95
     ./winhost scripts/prog98.txt PROG98      # the shell in that style: Start, folders, the taskbar
     ./winhost scripts/p98load.txt PROG98     # a busy program's taskbar button
+    ./winhost scripts/p98files.txt PROG98    # copies, moves, the question, the Recycle Bin
+    ./winhost scripts/p98links.txt PROG98    # shortcuts (.LNK), files dropped on programs
+    ./winhost scripts/p98groups.txt PROG98   # the groups' items and files moved by the mouse
+    ./winhost scripts/p98keys.txt PROG98     # Win, Win+E, Win+R, Win+D, Win+Tab, Win+Break
+    ./winhost scripts/p98edge.txt PROG98     # the taskbar at the other edges, two rows, hidden
     ./winhost scripts/tray32.txt PROG98      # a Win32 program's icons beside the clock (TRAY32)
+    ./winhost scripts/bar32.txt PROG98       # a Win32 program's bar, hot key, dropped files (BAR32)
+    ./winhost scripts/style.txt 'CONTROL System'   # Style: SYSTEM.INI [boot] shell, Windows restarted
     ./winhost scripts/notepad.txt 'NOTEPAD HOSTWIN\README.TXT'   # editing, Find, Save As, Open
     ./winhost scripts/clock.txt CLOCK        # analog, digital
     ./winhost scripts/calc.txt CALC          # arithmetic, memory, Error
@@ -1440,9 +1480,9 @@ file: none. Data and resources stay where they are.)
 ## Keyboard
 
 Alt+Tab and Alt+Esc switch between applications (to one waiting in a
-modal dialog: to the dialog); Ctrl+Esc opens PROG98's Start menu, or without
-its taskbar (as a double click on the desktop does) the Task List, `TASKMAN.EXE` or SYSTEM.INI [boot]
-`taskman.exe`, whose Cascade, Tile and Arrange Icons work on the desktop
+modal dialog: to the dialog); Ctrl+Esc, or the Windows key, opens PROG98's
+Start menu; without its taskbar Ctrl+Esc (as a double click on the desktop)
+opens the Task List, `TASKMAN.EXE` or SYSTEM.INI [boot] `taskman.exe`, whose Cascade, Tile and Arrange Icons work on the desktop
 through `CascadeChildWindows`, `TileChildWindows` and
 `ArrangeIconicWindows`. With SYSTEM.INI [debug] `trace=1`,
 Ctrl+Alt+Shift+Esc writes `WINNTRAC.LOG` in the Windows directory: the last 256

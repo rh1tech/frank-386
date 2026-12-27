@@ -3,7 +3,8 @@
  * of the Program Manager: SYSTEM.INI [boot] shell=prog98.exe. The desktop
  * with its icons is here; the taskbar with the Start menu and the icons
  * beside the clock in p98bar.c and p98menu.c, the folder windows (My
- * Computer) in p98fold.c.
+ * Computer) in p98fold.c, what is done with files and the Recycle Bin in
+ * p98file.c, the shortcuts' files (.LNK) in p98link.c.
  *
  * It has WINN draw the windows and the controls as Windows 95 does
  * (SetLookN), unless PROG98.INI says otherwise.
@@ -18,10 +19,13 @@
  *   [Settings]
  *   Look=95                (31: windows and controls as in Windows 3.1)
  *   OnTop=1 AutoHide=0 Clock=1 Volume=1 SmallIcons=0     (Taskbar Properties)
+ *   Edge=3 Rows=1 Width=84 (the taskbar at the left 0, the top 1, the right 2,
+ *                          the bottom 3; its rows of buttons, its width at the sides)
  *   View=0                 (folders: 0 large icons, 1 small, 2 details)
+ *   RecycleMax=10          (the Recycle Bin's part of a hard disk, percent; 0: none)
  *   [Desktop]
  *   Item1=My Computer,::computer
- *   Pos1=0 0               (its place, pixels)
+ *   Pos1=0 0               (its place in the room the taskbar leaves, pixels)
  *   [Documents]
  *   Doc1=C:\README.TXT     (the last one opened first)
  *   [Run]
@@ -31,6 +35,7 @@
  * shell: "PROG98.EXE C:\WINN", without a directory My Computer. Started
  * from another shell (the Program Manager) it is a taskbar with a Start
  * menu for that session, without a desktop of its own; its menu closes it.
+ * "PROG98.EXE FILE.LNK" opens the shortcut under any shell.
  *
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
@@ -61,18 +66,10 @@ void p98_save_settings(void)
     save_setting("Clock", p98.clock);
     save_setting("Volume", p98.volume);
     save_setting("SmallIcons", p98.small_icons);
-}
-
-static int is_directory(const char *name)
-{
-    char path[128];
-    lstrcpyn(path, name, sizeof(path));
-    AnsiUpper(path);
-    int n = lstrlen(path);
-    if (n == 3 && path[1] == ':' && path[2] == '\\')
-        return 1;
-    DWORD a = n ? GetFileAttributes(path) : 0xFFFFFFFFUL;
-    return a != 0xFFFFFFFFUL && (a & 0x10);
+    save_setting("Edge", p98.edge);
+    save_setting("Rows", p98.rows);
+    save_setting("Width", p98.width);
+    save_setting("RecycleMax", p98.bin_percent);
 }
 
 void p98_run(HWND owner, const char *cmd)
@@ -88,7 +85,15 @@ void p98_run(HWND owner, const char *cmd)
         p98_open_folder(FOLD_PROGRAMS, "");
         return;
     }
-    if (is_directory(cmd) || (lstrlen(cmd) == 2 && cmd[1] == ':')) {
+    if (!lstrcmpi(cmd, "::recycled")) {
+        p98_open_folder(FOLD_BIN, "");
+        return;
+    }
+    if (p98_is_link(cmd)) {
+        p98_link_run(owner, cmd, NULL);
+        return;
+    }
+    if (p98_is_directory(cmd) || (lstrlen(cmd) == 2 && cmd[1] == ':')) {
         p98_open_folder(FOLD_DIR, cmd);
         return;
     }
@@ -122,10 +127,12 @@ void p98_center(HWND dlg)
 
 int p98_cell_h(void) { return 38 + 2 * p98.line_h + 4; }
 
-void p98_draw_cell(HDC dc, const RECT *cell, HICON icon, const char *name, int selected,
+void p98_draw_cell(HDC dc, const RECT *cell, HICON icon, int link, const char *name, int selected,
                    int focus, COLORREF ink, COLORREF back)
 {
     DrawIcon(dc, (cell->left + cell->right - 32) / 2, cell->top + 2, icon);
+    if (link)
+        DrawIcon(dc, (cell->left + cell->right - 32) / 2, cell->top + 2, p98_own_icon(ICO_ARROW));
     RECT t = { cell->left + 2, cell->top + 37, cell->right - 2, cell->top + 37 + 2 * p98.line_h };
     RECT m = t;
     DrawText(dc, name, -1, &m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
@@ -159,6 +166,8 @@ typedef struct {
 
 static desk_icon icons[MAXDESK];
 static int nicons, caret = -1;
+static int mark = -1;               /* what is dragged would go to it */
+static RECT room;                   /* the work area their places are in */
 
 static HICON icon_of(desk_icon *d)
 {
@@ -167,6 +176,8 @@ static HICON icon_of(desk_icon *d)
         return p98_own_icon(ICO_COMPUTER);
     if (!lstrcmpi(cmd, "::programs"))
         return p98_own_icon(ICO_PROGRAMS);
+    if (!lstrcmpi(cmd, "::recycled"))
+        return p98_own_icon(p98_bin_full(0) ? ICO_BIN_FULL : ICO_BIN);
     int n = lstrlen(cmd);
     if (n && cmd[n - 1] == '\\')
         return p98_own_icon(ICO_FOLDER);
@@ -230,7 +241,7 @@ static void desk_save(void)
         wsprintf(val, "%s,%s", icons[i].it.desc, icons[i].it.cmd);
         WritePrivateProfileString("Desktop", key, val, P98_INI);
         wsprintf(key, "Pos%d", i + 1);
-        wsprintf(val, "%d %d", icons[i].x, icons[i].y);
+        wsprintf(val, "%d %d", icons[i].x - room.left, icons[i].y - room.top);
         WritePrivateProfileString("Desktop", key, val, P98_INI);
     }
 }
@@ -252,18 +263,35 @@ static desk_icon *desk_new(const char *desc, const char *cmd)
     return d;
 }
 
-BOOL p98_desk_add(const char *desc, const char *cmd)
+BOOL p98_desk_add(const char *desc, const char *cmd) { return p98_desk_add_at(desc, cmd, -1, -1); }
+
+/* the icon with its middle at x, y, if there is room (x < 0: a free place) */
+BOOL p98_desk_add_at(const char *desc, const char *cmd, int x, int y)
 {
     if (p98.addon) {
         MessageBox(p98.bar, "The desktop is the other shell's.", P98_TITLE, MB_OK | MB_ICONINFORMATION);
         return FALSE;
     }
-    desk_icon *d = desk_new(desc, cmd);
+    desk_icon *d = lstrlen(cmd) < (int)sizeof(icons[0].it.cmd) ? desk_new(desc, cmd) : NULL;
     if (!d) {
-        MessageBox(p98.desk, "There are too many icons on the desktop.", P98_TITLE, MB_OK | MB_ICONEXCLAMATION);
+        MessageBox(p98.desk, nicons < MAXDESK ? "The shortcut cannot be made: its path is too long." :
+                   "There are too many icons on the desktop.", P98_TITLE, MB_OK | MB_ICONEXCLAMATION);
         return FALSE;
     }
-    find_place(d);
+    int free_there = x >= 0;
+    if (free_there) {
+        RECT a, b, c;
+        d->x = max(room.left, min(x - CELL_W / 2, room.right - CELL_W));
+        d->y = max(room.top, min(y - 18, room.bottom - p98_cell_h()));
+        cell_of(d, &a);
+        InflateRect(&a, -8, -8);
+        for (int i = 0; i < nicons - 1 && free_there; i++) {
+            cell_of(&icons[i], &b);
+            free_there = !IntersectRect(&c, &a, &b);
+        }
+    }
+    if (!free_there)
+        find_place(d);
     desk_save();
     redraw(nicons - 1);
     return TRUE;
@@ -280,7 +308,7 @@ static int in_windows_dir(const char *file)
 static void desk_load(void)
 {
     char key[16], val[128];
-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &room, 0);
     for (int i = 0; i < MAXDESK; i++) {
         wsprintf(key, "Item%d", i + 1);
         if (!GetPrivateProfileString("Desktop", key, "", val, sizeof(val), P98_INI))
@@ -295,9 +323,9 @@ static void desk_load(void)
         wsprintf(key, "Pos%d", i + 1);
         GetPrivateProfileString("Desktop", key, "", val, sizeof(val), P98_INI);
         if (pm_numbers(val, v, 2) == 2 && v[0] >= 0 && v[1] >= 0 &&
-            v[0] < sw - CELL_W / 2 && v[1] < sh - p98_cell_h() / 2) {
-            d->x = v[0];
-            d->y = v[1];
+            v[0] < room.right - room.left - CELL_W / 2 && v[1] < room.bottom - room.top - p98_cell_h() / 2) {
+            d->x = room.left + v[0];
+            d->y = room.top + v[1];
         }
     }
     if (!nicons) {                      /* the first start */
@@ -307,9 +335,32 @@ static void desk_load(void)
         if (in_windows_dir("NOTEPAD.EXE"))
             desk_new("Notepad", "NOTEPAD.EXE");
     }
+    int bin = 0;
+    for (int i = 0; i < nicons; i++)
+        bin = bin || !lstrcmpi(icons[i].it.cmd, "::recycled");
+    if (!bin)                           /* the only way to it */
+        desk_new("Recycle Bin", "::recycled");
     for (int i = 0; i < nicons; i++)
         if (icons[i].x < 0)
             find_place(&icons[i]);
+}
+
+void p98_work_changed(void)
+{
+    RECT was = room;
+    if (!p98.desk || IsRectEmpty(&was))
+        return;                         /* not yet read */
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &room, 0);
+    if (EqualRect(&was, &room))
+        return;
+    for (int i = 0; i < nicons; i++) {
+        icons[i].x += room.left - was.left;
+        icons[i].y += room.top - was.top;
+    }
+    for (int i = 0; i < nicons; i++)    /* one that is under the taskbar now */
+        if (icons[i].x > room.right - CELL_W / 2 || icons[i].y > room.bottom - p98_cell_h() / 2)
+            find_place(&icons[i]);
+    InvalidateRect(p98.desk, NULL, FALSE);
 }
 
 /* ---------------------------------------------------------------- the desktop: what the mouse and the menus do */
@@ -324,6 +375,8 @@ static void desk_load(void)
 #define IDM_SHORTCUT 108
 #define IDM_DISPLAY  109
 #define IDM_RUN      110
+#define IDM_EMPTY    111
+#define IDM_PASTE    112
 
 static int hit(int x, int y)
 {
@@ -375,8 +428,8 @@ static void line_up(void)
     for (int i = 0; i < nicons; i++) {
         desk_icon *d = &icons[i];
         RECT a, b, x;
-        d->x = (d->x + CELL_W / 2) / CELL_W * CELL_W;
-        d->y = 2 + (d->y - 2 + ch / 2) / ch * ch;
+        d->x = room.left + (d->x - room.left + CELL_W / 2) / CELL_W * CELL_W;
+        d->y = room.top + 2 + (d->y - room.top - 2 + ch / 2) / ch * ch;
         cell_of(d, &a);
         for (int k = 0; k < i; k++) {
             cell_of(&icons[k], &b);
@@ -388,6 +441,20 @@ static void line_up(void)
     }
     desk_save();
     InvalidateRect(p98.desk, NULL, FALSE);
+}
+
+/* the icons selected; PROG98's own ones stay */
+static void remove_selected(void)
+{
+    for (int i = nicons - 1; i >= 0; i--)
+        if (icons[i].sel && icons[i].it.cmd[0] != ':') {
+            redraw(i);
+            pm_forget_icon(&icons[i].it);
+            memmove(&icons[i], &icons[i + 1], sizeof(icons[0]) * (size_t)(nicons - i - 1));
+            nicons--;
+        }
+    caret = -1;
+    desk_save();
 }
 
 static void delete_icons(void)
@@ -407,15 +474,7 @@ static void delete_icons(void)
         wsprintf(msg, "Are you sure you want to delete these %d shortcuts?", n);
     if (MessageBox(p98.desk, msg, "Confirm Delete", MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
-    for (int i = nicons - 1; i >= 0; i--)
-        if (icons[i].sel && icons[i].it.cmd[0] != ':') {
-            redraw(i);
-            pm_forget_icon(&icons[i].it);
-            memmove(&icons[i], &icons[i + 1], sizeof(icons[0]) * (size_t)(nicons - i - 1));
-            nicons--;
-        }
-    caret = -1;
-    desk_save();
+    remove_selected();
 }
 
 static void command(int id)
@@ -447,7 +506,9 @@ static void command(int id)
     case IDM_PROPS:
         if (i < 0)
             break;
-        if (icons[i].it.cmd[0] == ':')
+        if (!lstrcmpi(icons[i].it.cmd, "::recycled"))
+            p98_bin_properties(p98.desk);
+        else if (icons[i].it.cmd[0] == ':')
             p98_control(p98.desk, "System");
         else if (pm_edit_item(p98.desk, &icons[i].it)) {
             desk_save();
@@ -461,7 +522,14 @@ static void command(int id)
         line_up();
         break;
     case IDM_REFRESH:
+        p98_bin_full(1);
         InvalidateRect(p98.desk, NULL, FALSE);
+        break;
+    case IDM_EMPTY:
+        p98_empty_bin(p98.desk);
+        break;
+    case IDM_PASTE:
+        p98_paste_links(p98.desk, NULL, -1, -1);
         break;
     case IDM_SHORTCUT: {
         pm_item it = { "", "", 0, 0 };
@@ -485,6 +553,8 @@ static void context_menu(int x, int y)
     if (i >= 0) {
         int own = icons[i].it.cmd[0] == ':';
         AppendMenu(m, MF_STRING, IDM_OPEN, "&Open");
+        if (!lstrcmpi(icons[i].it.cmd, "::recycled"))
+            AppendMenu(m, p98_bin_full(1) ? MF_STRING : MF_STRING | MF_GRAYED, IDM_EMPTY, "Empty Recycle &Bin");
         AppendMenu(m, MF_SEPARATOR, 0, NULL);
         AppendMenu(m, own ? MF_STRING | MF_GRAYED : MF_STRING, IDM_DELETE, "&Delete");
         AppendMenu(m, MF_STRING, IDM_RENAME, "Rena&me...");
@@ -497,6 +567,8 @@ static void context_menu(int x, int y)
         AppendMenu(m, MF_STRING, IDM_ARRANGE, "Arrange &Icons");
         AppendMenu(m, MF_STRING, IDM_LINEUP, "Lin&e up Icons");
         AppendMenu(m, MF_STRING, IDM_REFRESH, "R&efresh");
+        AppendMenu(m, MF_SEPARATOR, 0, NULL);
+        AppendMenu(m, p98_clip_there() ? MF_STRING : MF_STRING | MF_GRAYED, IDM_PASTE, "Paste &Shortcut");
         AppendMenu(m, MF_SEPARATOR, 0, NULL);
         AppendMenu(m, MF_STRING, IDM_RUN, "&Run...");
         AppendMenu(m, MF_POPUP, (UINT)sub, "Ne&w");
@@ -513,7 +585,54 @@ static void context_menu(int x, int y)
 static struct {
     int   on;                           /* 1 pressed on an icon, 2 the icons follow, 3 a frame */
     POINT from, at;
+    pm_item  item;                      /* the one pressed on, for the other windows */
+    p98_drag d;
 } drag;
+
+/* where on the desktop something is dropped: an icon that takes it */
+void p98_desk_target(p98_drop *t)
+{
+    const int home = drag.on == 2;
+    int i = hit(t->x, t->y);
+    t->kind = home ? DROP_HERE : DROP_DESK;
+    t->item = -1;
+    if (i < 0 || (home && icons[i].sel))
+        return;
+    const char *cmd = icons[i].it.cmd;
+    char path[160];
+    const int n = lstrlen(cmd);
+    if (!lstrcmpi(cmd, "::recycled")) {
+        t->kind = DROP_BIN;
+    } else if (n && cmd[n - 1] == '\\') {
+        t->kind = DROP_DIR;
+        lstrcpyn(t->path, cmd, sizeof(t->path));
+        AnsiUpper(t->path);
+    } else {
+        pm_program_path(cmd, path, sizeof(path));
+        if (cmd[0] == ':' || (!p98_is_program(path) && !p98_is_link(cmd)))
+            return;
+        t->kind = DROP_RUN;
+        lstrcpyn(t->path, cmd, sizeof(t->path));
+    }
+    t->item = i;
+}
+
+void p98_desk_mark(int i)
+{
+    if (i == mark)
+        return;
+    redraw(mark);
+    mark = i;
+    redraw(mark);
+}
+
+/* the Recycle Bin has its other icon */
+void p98_desk_changed(void)
+{
+    for (int i = 0; i < nicons; i++)
+        if (!lstrcmpi(icons[i].it.cmd, "::recycled"))
+            redraw(i);
+}
 
 static void drag_shape(void)
 {
@@ -541,6 +660,8 @@ static void drag_end(void)
     int was = drag.on;
     if (was >= 2)
         drag_shape();
+    if (was == 2 && p98_drag_drop(p98.desk, &drag.d) != DROP_HERE)
+        was = 0;                        /* gone to another window, or to an icon */
     drag.on = 0;
     if (was == 2) {
         int dx = drag.at.x - drag.from.x, dy = drag.at.y - drag.from.y;
@@ -588,6 +709,11 @@ static void button_down(int x, int y, int ctrl)
             select_only(i);
         caret = i;
         drag.on = 1;
+        drag.item = icons[i].it;
+        drag.item.icon = 0;
+        memset(&drag.d, 0, sizeof(drag.d));
+        drag.d.item = &drag.item;
+        drag.d.remove = icons[i].it.cmd[0] == ':' ? NULL : remove_selected;
     }
     drag.from.x = drag.at.x = x;
     drag.from.y = drag.at.y = y;
@@ -631,13 +757,35 @@ static void desk_paint(HWND h)
         RECT r, x;
         cell_of(&icons[i], &r);
         if (IntersectRect(&x, &r, &ps.rcPaint))
-            p98_draw_cell(dc, &r, icon_of(&icons[i]), icons[i].it.desc, icons[i].sel, focus,
+            p98_draw_cell(dc, &r, icon_of(&icons[i]), icons[i].it.cmd[0] != ':', icons[i].it.desc,
+                          icons[i].sel || i == mark, focus || i == mark,
                           light ? RGB(0, 0, 0) : RGB(255, 255, 255), back);
     }
     EndPaint(h, &ps);
 }
 
-static void run_minimized(const char *cmd) { pm_run(p98.desk, cmd, 1); }
+static void run_minimized(const char *cmd)
+{
+    if (p98_is_link(cmd))
+        p98_link_run(p98.desk, cmd, NULL);
+    else
+        pm_run(p98.desk, cmd, 1);
+}
+
+static int drag_key(WPARAM vk)
+{
+    if (drag.on != 2)
+        return 0;
+    if (vk == VK_ESCAPE) {
+        drag_shape();
+        drag.on = 0;
+        p98_drag_end();
+        ReleaseCapture();
+    } else if (vk == VK_CONTROL || vk == VK_SHIFT) {
+        p98_drag_over(&drag.d);
+    }
+    return 1;
+}
 
 static LRESULT CALLBACK DeskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -652,6 +800,10 @@ static LRESULT CALLBACK DeskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_SYSCOLORCHANGE:
         InvalidateRect(h, NULL, FALSE);
+        return 0;
+    case WM_SETTINGCHANGE:              /* another program's bar at an edge */
+        if (wp == SPI_SETWORKAREA)
+            p98_work_changed();
         return 0;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
@@ -675,13 +827,17 @@ static LRESULT CALLBACK DeskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         drag.at.x = x;
         drag.at.y = y;
+        if (drag.on == 2) {
+            p98_drag_over(&drag.d);
+            UpdateWindow(h);            /* the frames are over the icons as they are now */
+        }
         drag_shape();
         return 0;
     case WM_LBUTTONUP:
         if (drag.on) {
             int click = drag.on == 1;
-            drag_end();
             ReleaseCapture();
+            drag_end();
             if (click)
                 select_only(caret);
         }
@@ -705,8 +861,17 @@ static LRESULT CALLBACK DeskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_RBUTTONUP:
         context_menu(x, y);
         return 0;
+    case WM_KEYUP:
+        drag_key(wp);
+        return 0;
     case WM_KEYDOWN:
+        if (drag_key(wp))
+            return 0;
         switch (wp) {
+        case 'V':
+            if (GetKeyState(VK_CONTROL) < 0)
+                command(IDM_PASTE);
+            break;
         case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: key_move((int)wp); break;
         case VK_RETURN: command(IDM_OPEN); break;
         case VK_DELETE: command(IDM_DELETE); break;
@@ -724,6 +889,10 @@ static LRESULT CALLBACK DeskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SYSKEYDOWN:
         if (wp == VK_F10 && GetKeyState(VK_SHIFT) < 0) {
             SendMessage(h, WM_KEYDOWN, VK_APPS, 0);
+            return 0;
+        }
+        if (wp == VK_RETURN) {
+            command(IDM_PROPS);
             return 0;
         }
         break;
@@ -789,15 +958,30 @@ static BOOL desk_create(void)
 
 int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
+    char link[P98_PATH + 130];
     (void)prev; (void)show;
     while (cmd && *cmd == ' ')
         cmd++;
     HWND there = FindWindow("Shell_TrayWnd", NULL);
+    if (cmd && p98_is_link(cmd) && !strchr(cmd, ':')) {     /* from this one's directory */
+        GetCurrentDirectoryN(link, P98_PATH);
+        if (cmd[0] == '\\')
+            link[2] = 0;
+        else if (link[lstrlen(link) - 1] != '\\')
+            lstrcat(link, "\\");
+        lstrcat(link, cmd);
+        cmd = link;
+    }
     if (there) {                        /* a folder for the PROG98 that runs */
         SendMessage(there, WM_P98_OPEN, 0, (LPARAM)(intptr_t)(cmd ? cmd : ""));
         return 0;
     }
     p98.inst = inst;
+    if (cmd && p98_is_link(cmd)) {      /* only that is asked for */
+        pm_init(&shell, inst);
+        p98_link_run(0, cmd, NULL);
+        return 0;
+    }
     p98.addon = FindWindow("Progman", NULL) != 0;
     p98.look = setting("Look", 95);
     p98.on_top = setting("OnTop", 1) != 0;
@@ -805,6 +989,10 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     p98.clock = setting("Clock", 1) != 0;
     p98.volume = setting("Volume", 1) != 0;
     p98.small_icons = setting("SmallIcons", 0) != 0;
+    p98.edge = setting("Edge", ABE_BOTTOM) & 3;
+    p98.rows = setting("Rows", 1);
+    p98.width = setting("Width", 84);
+    p98.bin_percent = max(0, min(setting("RecycleMax", 10), 100));
     if (p98.look >= 95)
         SetLookN(95);
 

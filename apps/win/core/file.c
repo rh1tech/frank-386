@@ -860,6 +860,29 @@ BOOL win_file_chdir(LPCSTR path)
     return TRUE;
 }
 
+/* the program has the caller's directories, and its own drive's one is dir
+ * for as long as it starts */
+UINT WINAPI WinExecInN(LPCSTR cmd, UINT show, LPCSTR dir)
+{
+    char path[256];
+    wtask *task = task_current();
+    const int attr = dir && dir[0] && win_file_resolve(dir, path, sizeof(path)) ? win_file_attr(path, 0, 0) : -1;
+    const int d = attr >= 0 && (attr & 0x10) ? dos_letter(path[0]) : -1;
+    char *copy = d >= 0 ? win_strdup(path) : NULL;
+    if (!copy)
+        return WinExec(cmd, show);
+    char *was = task->dos_cwd[d];
+    const uint8_t drive = task->dos_drive;
+    task->dos_cwd[d] = copy;
+    task->dos_drive = (uint8_t)d;
+    win_exec_keep_dir = 1;
+    UINT rc = WinExec(cmd, show);
+    win_free(task->dos_cwd[d]);
+    task->dos_cwd[d] = was;
+    task->dos_drive = drive;
+    return rc;
+}
+
 /* INT 21h 19h (set < 0: the current drive, 0 A:) and 0Eh (select drive
  * set: the number of drives) */
 int win_file_drive(int set)
@@ -942,6 +965,8 @@ BOOL WINAPI SetFileAttributes(LPCSTR path, DWORD attr)
     return path && win_file_resolve(path, absolute, sizeof(absolute)) &&
            win_file_attr(absolute, 1, (UINT)(attr & 0x27)) >= 0;
 }
+
+BOOL WINAPI SetFileDateN(HFILE f, WORD date, WORD time) { return win_file_time(f, 1, &date, &time); }
 
 /* INT 21h 57h: an open file's date and time (set: changed to them) */
 BOOL win_file_time(HFILE f, int set, WORD *date, WORD *time_)

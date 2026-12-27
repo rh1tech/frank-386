@@ -185,6 +185,7 @@ HICON   user_window_icon(const wwnd *w, int big);   /* WM_SETICON's or its class
  * top-level windows (HSHELL_), the icons beside its clock (Shell_NotifyIcon) */
 void    user_work_area(RECT *r);        /* the screen without the taskbar */
 void    user_set_shell_wnd(HWND h);     /* wnd.c */
+void    user_set_work_area(const RECT *r);      /* what the taskbar leaves; NULL: all */
 void    user_work_area_changed(void);   /* the maximized windows, the icons */
 /* a window the taskbar and Alt+Tab have */
 int     user_task_window(const wwnd *w);
@@ -194,6 +195,14 @@ void    user_shell_window_gone(HWND h);
 void    user_shell_task_ended(HTASK task);
 int     user_shell_taskman(void);       /* Ctrl+Esc taken by the taskbar: 1 */
 
+/* hotkey.c: a key as the driver has it: 1 if it is no window's */
+int     user_hotkey_key(int vk, int down, int was);
+void    user_hotkey_mouse(void);
+void    user_hotkey_window_gone(HWND h);
+void    user_hotkey_task_ended(HTASK task);
+
+void    user_drop_task_ended(HTASK task);               /* drop.c */
+
 /* menu.c */
 int     user_menu_bar_height(const wwnd *w);           /* 0 or UM_MENU + 1 */
 void    user_menu_paint_bar(wwnd *w, HDC wdc, const RECT *bar);
@@ -202,6 +211,7 @@ void    user_menu_key(wwnd *w, int ch);                /* SC_KEYMENU */
 void    user_menu_track_sys(wwnd *w, int by_key);
 void    user_menu_track_sys_at(wwnd *w, int x, int y);  /* ... at a point of the screen */
 void    user_menu_destroy_window(wwnd *w);
+void    user_menu_end_but(HWND h);      /* the open menu closes, unless it is h's */
 void    user_menu_not_kept(const wwnd *w, const wrgn *r);  /* to be painted anew (w 0: all) */
 int     user_translate_accel(HWND h, HACCEL a, MSG *m);
 

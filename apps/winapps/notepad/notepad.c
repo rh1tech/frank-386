@@ -339,7 +339,19 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
         hmain = h;
         hedit = make_edit();
+        DragAcceptFiles(h, TRUE);
         return hedit ? 0 : -1;
+    case WM_DROPFILES: {                /* the first of the files dropped on it */
+        char name[128];
+        UINT n = DragQueryFile((HDROP)wp, 0, name, sizeof(name));
+        DragFinish((HDROP)wp);
+        if (n) {
+            SetActiveWindow(h);
+            if (query_save())
+                load(name);
+        }
+        return 0;
+    }
     case WM_SIZE:
         MoveWindow(hedit, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
         return 0;

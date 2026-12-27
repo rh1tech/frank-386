@@ -1621,15 +1621,19 @@ static void maximized_place(wwnd *w, MINMAXINFO *mm)
     SendMessage(w->h, WM_GETMINMAXINFO, 0, (LPARAM)(intptr_t)mm);
 }
 
-/* SPI_SETWORKAREA's: the maximized windows as large as it, the icons at
- * its foot */
+/* The work area is another one: the maximized windows as large as it, the
+ * icons at its foot; a window's caption is not under a bar at the top */
 void user_work_area_changed(void)
 {
     HWND list[32];
     int n = 0;
+    RECT area;
+    user_work_area(&area);
     for (wwnd *w = U.desktop->child; w && n < 32; w = w->next)
-        if ((w->style & WS_VISIBLE) && ((w->style & WS_MAXIMIZE) ||
-                                        ((w->style & WS_MINIMIZE) && !U.hide_min)))
+        if ((w->style & WS_VISIBLE) &&
+            ((w->style & WS_MAXIMIZE) || ((w->style & WS_MINIMIZE) && !U.hide_min) ||
+             (!(w->style & WS_MINIMIZE) && user_has_caption(w->style) && w->rc.top < area.top &&
+              w->rc.bottom > 0)))
             list[n++] = w->h;
     while (n-- > 0) {
         wwnd *w = user_wnd(list[n]);
@@ -1639,6 +1643,9 @@ void user_work_area_changed(void)
             continue;
         if (w->style & WS_MINIMIZE) {
             user_icon_slot(w, &r);
+        } else if (!(w->style & WS_MAXIMIZE)) {
+            r = w->rc;
+            OffsetRect(&r, 0, area.top - r.top);
         } else {
             maximized_place(w, &mm);
             SetRect(&r, mm.ptMaxPosition.x, mm.ptMaxPosition.y, mm.ptMaxPosition.x + mm.ptMaxSize.x,
@@ -1948,6 +1955,7 @@ static void free_tree(wwnd *w)
     if (U.locked == w) U.locked = NULL;
     user_caret_window_gone(h);
     user_shell_window_gone(h);
+    user_hotkey_window_gone(h);
     user_kill_window_timers(h);
     user_purge_window(h);
     while (w->props) {

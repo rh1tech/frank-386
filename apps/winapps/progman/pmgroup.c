@@ -333,9 +333,14 @@ static void with_program(const char *cmd, char *out, int size)
 
 BOOL pm_run(HWND owner, const char *given, int minimized)
 {
+    return pm_run_in(owner, given, minimized ? SW_SHOWMINNOACTIVE : SW_SHOWNORMAL, NULL);
+}
+
+BOOL pm_run_in(HWND owner, const char *given, UINT show, const char *dir)
+{
     char cmd[200];
     with_program(given, cmd, sizeof(cmd));
-    UINT r = WinExec(cmd, minimized ? SW_SHOWMINNOACTIVE : SW_SHOWNORMAL);
+    UINT r = WinExecInN(cmd, show, dir);
     if (r >= 32)
         return TRUE;
     char msg[300];

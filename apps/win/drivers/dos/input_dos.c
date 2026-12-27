@@ -10,11 +10,19 @@
  * reported as a press immediately followed by a release; Shift, Ctrl and
  * Alt follow the flag bits and are exact.
  *
+ * The Windows keys, the Menu key and Pause are not in that buffer. INT 9
+ * calls INT 15h/4Fh with every byte of the keyboard: a small handler of
+ * ours there (the tap) writes them down and changes nothing. From them the
+ * Windows keys have their presses and releases, in their place among the
+ * BIOS' keys.
+ *
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
 #include <stdint.h>
 #include "dos.h"
 #include "dos_guest_ptr.h"
+#include "dos_mem.h"
+#include "dos_phys.h"
 #include "dos_yield.h"
 #include "windows.h"
 #include "winddi.h"
@@ -82,6 +90,169 @@ static unsigned last_btn;
 static struct { int16_t x, y; uint8_t b; } clicks[8];
 static unsigned nclicks, seen_btn;
 
+/* ---------------------------------------------------------------- the tap at INT 15h */
+
+/*  00  pushf                   06  push bx                 18  pop  bx
+ *  01  cmp  ah,4Fh             07  mov  bx,cs:[count]      19  popf
+ *  04  jne  19                 0C  and  bx,7Fh             1A  jmp  far cs:[old]
+ *                              0F  mov  cs:[bx+ring],al
+ *                              13  inc  word cs:[count]                         */
+static const uint8_t tap_code[] = {
+    0x9C, 0x80, 0xFC, 0x4F, 0x75, 0x13, 0x53, 0x2E, 0x8B, 0x1E, 0x40, 0x00, 0x83, 0xE3, 0x7F,
+    0x2E, 0x88, 0x47, 0x50, 0x2E, 0xFF, 0x06, 0x40, 0x00, 0x5B, 0x9D, 0x2E, 0xFF, 0x2E, 0x44, 0x00,
+};
+#define TAP_COUNT   0x40            /* a WORD: the bytes there were */
+#define TAP_OLD     0x44            /* the handler before it */
+#define TAP_RING    0x50
+#define TAP_KEYS    128
+#define TAP_VECTOR  (0x15u * 4)
+
+static void *tap;                   /* NULL: there is none */
+static uint32_t tap_at;
+static uint16_t tap_seen;
+static uint8_t tap_e0, tap_e1;
+
+/* What the bytes are, in their order: a key the BIOS has too (its scan
+ * code), or a key to be told of (SEQ_SEND | its virtual key). */
+#define SEQ_SEND    0x100
+#define SEQ_UP      0x200
+static uint16_t seq[64];
+static unsigned nseq;
+static uint8_t win_now, win_told;   /* 1 the left Windows key is down, 2 the right one */
+
+static void tap_start(void)
+{
+    win_now = 0;
+    nseq = tap_e0 = tap_e1 = 0;
+    if (!tap) {
+        tap = dos_alloc_low(TAP_RING + TAP_KEYS);
+        const uint16_t seg = tap ? dos_ptr_segment(tap) : 0;
+        if (!seg) {
+            if (tap)
+                dos_free_low(tap);
+            tap = NULL;
+            return;
+        }
+        tap_at = (uint32_t)seg << 4;
+        for (unsigned i = 0; i < TAP_RING + TAP_KEYS; i++)
+            dos_phys_write8(tap_at + i, i < sizeof(tap_code) ? tap_code[i] : 0);
+        dos_phys_write32(tap_at + TAP_OLD, dos_phys_read32(TAP_VECTOR));
+        dos_phys_write32(TAP_VECTOR, (uint32_t)seg << 16);
+    }
+    tap_seen = dos_phys_read16(tap_at + TAP_COUNT);
+}
+
+static void tap_stop(void)
+{
+    /* (another handler over it calls it: then it stays) */
+    if (!tap || dos_phys_read32(TAP_VECTOR) != tap_at << 12)
+        return;
+    dos_phys_write32(TAP_VECTOR, dos_phys_read32(tap_at + TAP_OLD));
+    dos_free_low(tap);
+    tap = NULL;
+}
+
+static void seq_put(unsigned what)
+{
+    if (nseq == sizeof(seq) / sizeof(seq[0])) {     /* the first one less */
+        nseq--;
+        for (unsigned i = 0; i < nseq; i++)
+            seq[i] = seq[i + 1];
+    }
+    seq[nseq++] = (uint16_t)what;
+}
+
+static void tap_byte(uint8_t b)
+{
+    if (b == 0xE0) {
+        tap_e0 = 1;
+        return;
+    }
+    if (b == 0xE1) {                    /* Pause: E1 1D 45 E1 9D C5 */
+        tap_e1 = 2;
+        return;
+    }
+    if (tap_e1) {
+        if (!--tap_e1 && b == 0x45) {
+            seq_put(SEQ_SEND | VK_PAUSE);
+            seq_put(SEQ_SEND | SEQ_UP | VK_PAUSE);
+        }
+        return;
+    }
+    const int ext = tap_e0, up = b & 0x80;
+    tap_e0 = 0;
+    b &= 0x7F;
+    if (ext && (b == 0x5B || b == 0x5C)) {
+        const uint8_t bit = b == 0x5B ? 1 : 2;
+        if (((win_now & bit) != 0) == !up)
+            return;                     /* held: it repeats */
+        win_now ^= bit;
+        seq_put(SEQ_SEND | (up ? SEQ_UP : 0) | (b == 0x5B ? VK_LWIN : VK_RWIN));
+    } else if (ext && b == 0x5D) {
+        seq_put(SEQ_SEND | (up ? SEQ_UP : 0) | VK_APPS);
+    } else if (!up && b != 0x2A && b != 0x36 && b != 0x1D && b != 0x38) {
+        seq_put(b);
+    }
+}
+
+static void tap_read(void)
+{
+    if (!tap)
+        return;
+    const uint16_t count = dos_phys_read16(tap_at + TAP_COUNT);
+    if ((uint16_t)(count - tap_seen) > TAP_KEYS) {  /* too long ago: what is down is not known */
+        nseq = tap_e0 = tap_e1 = 0;
+        win_now = 0;
+        tap_seen = count;
+    }
+    while (tap_seen != count)
+        tap_byte(dos_phys_read8(tap_at + TAP_RING + (tap_seen++ & (TAP_KEYS - 1))));
+}
+
+static void send_key(int vk, int down)
+{
+    const uint8_t bit = vk == VK_LWIN ? 1 : vk == VK_RWIN ? 2 : 0;
+    if (bit) {
+        if (((win_told & bit) != 0) == down)
+            return;
+        win_told ^= bit;
+    }
+    win_ddi_key_event(vk, vk == VK_PAUSE ? 0x45 : 0x100 | (vk == VK_LWIN ? 0x5B : vk == VK_RWIN ? 0x5C : 0x5D),
+                      down);
+}
+
+/* the first n of them have been: the keys the BIOS does not have are told of */
+static void seq_done(unsigned n)
+{
+    while (n-- && nseq) {
+        const unsigned what = seq[0];
+        nseq--;
+        for (unsigned i = 0; i < nseq; i++)
+            seq[i] = seq[i + 1];
+        if (what & SEQ_SEND)
+            send_key((int)(what & 0xFF), !(what & SEQ_UP));
+    }
+}
+
+/* a key of the BIOS' buffer: what there was before it */
+static void seq_key(uint8_t sc, uint8_t al)
+{
+    if (sc == 0xE0)
+        sc = al == '/' ? 0x35 : 0x1C;
+    else if (sc >= 0x54 && sc <= 0x71)              /* Shift/Ctrl/Alt + F1..F10 */
+        sc = (uint8_t)(0x3B + (sc - 0x54) % 10);
+    else if (sc >= 0x85 && sc <= 0x8C)              /* F11, F12 */
+        sc = (uint8_t)(0x57 + ((sc - 0x85) & 1));
+    tap_read();
+    for (unsigned i = 0; i < nseq; i++)
+        if (seq[i] == sc) {
+            seq_done(i + 1);
+            return;
+        }
+}
+
+/* ---------------------------------------------------------------- the driver */
+
 static int dos_in_enable(int w, int h)
 {
     union REGS r = { 0 };
@@ -107,11 +278,13 @@ static int dos_in_enable(int w, int h)
     }
     last_x = last_y = -1;
     nclicks = seen_btn = 0;
+    tap_start();
     return 0;
 }
 
 static void dos_in_disable(void)
 {
+    tap_stop();
     if (has_mouse) {
         union REGS r = { 0 };
         r.w.ax = 0x0000;
@@ -153,6 +326,7 @@ static void dos_in_poll(void)
     update_ticks();
     volatile uint8_t *bda = (volatile uint8_t *)dos_guest_far_ptr(0x40, 0);
     uint8_t f = bda[0x17], ch = f ^ kb_flags;
+    tap_read();
     /* lock keys: one press toggles USER's state */
     if (ch & 0x20) { win_ddi_key_event(VK_NUMLOCK, 0x45, 1); win_ddi_key_event(VK_NUMLOCK, 0x45, 0); }
     if (ch & 0x40) { win_ddi_key_event(VK_CAPITAL, 0x3A, 1); win_ddi_key_event(VK_CAPITAL, 0x3A, 0); }
@@ -168,6 +342,16 @@ static void dos_in_poll(void)
         int386(0x16, &r, &r);
         uint8_t sc = r.h.ah, al = r.h.al;
         int vk, xsc = 0;
+        seq_key(sc, al);
+        if (al == 0xE0 && sc >= 0x5B && sc <= 0x5D) {
+            /* a firmware before the BIOS' correction has these in the buffer:
+             * the tap's keys; without a tap a press is all there is */
+            if (tap)
+                continue;
+            send_key(sc == 0x5B ? VK_LWIN : sc == 0x5C ? VK_RWIN : VK_APPS, 1);
+            send_key(sc == 0x5B ? VK_LWIN : sc == 0x5C ? VK_RWIN : VK_APPS, 0);
+            continue;
+        }
         if (al == 0 || al == 0xE0) {
             vk = ext_vk(sc, al, &xsc);
         } else if (sc == 0xE0) {              /* grey Enter and / */
@@ -185,6 +369,10 @@ static void dos_in_poll(void)
         win_ddi_key_event(vk, sc | xsc, 1);
         win_ddi_key_event(vk, sc | xsc, 0);
     }
+    tap_read();
+    seq_done(nseq);
+    send_key(VK_LWIN, win_now & 1);
+    send_key(VK_RWIN, (win_now & 2) != 0);
 
     if ((ch & 0x08) && !(f & 0x08)) win_ddi_key_event(VK_MENU, 0x38, 0);
     if ((ch & 0x04) && !(f & 0x04)) win_ddi_key_event(VK_CONTROL, 0x1D, 0);
@@ -236,6 +424,7 @@ static void dos_in_idle(void) { (void)update_ticks(); }
 static void dos_in_track(void)
 {
     (void)update_ticks();
+    tap_read();
     if (!has_mouse)
         return;
     see_buttons();

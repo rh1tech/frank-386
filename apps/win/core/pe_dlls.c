@@ -937,12 +937,29 @@ static __attribute__((noinline)) uint32_t shell(pe_args *a, unsigned fn)
         win_path(file, full, sizeof(full));
         return (uint32_t)(uintptr_t)ExtractIconExN(full, ARG(2));
     }
-    case D_DragAcceptFiles:         /* nothing drops files yet */
+    case D_DragAcceptFiles:
+        DragAcceptFiles((HWND)ARG(0), ARG(1) != 0);
+        return 0;
     case D_DragFinish:
+        DragFinish((HDROP)ARG(0));
         return 0;
-    case D_DragQueryFileA:
-    case D_DragQueryPoint:
-        return 0;
+    case D_DragQueryFileA: {
+        char name[128];
+        const uint32_t i = ARG(1), size = i != 0xffffffffu && ARG(2) ? ARG(3) : 0;
+        const uint32_t n = DragQueryFile((HDROP)ARG(0), i, size ? name : NULL,
+                                         size < sizeof(name) ? size : sizeof(name));
+        return size && n && !put_str(a, ARG(2), size, name) ? 0 : n;
+    }
+    case D_DragQueryPoint: {
+        uint8_t *g = pe_rw(a, ARG(1), 8);
+        POINT p = { 0, 0 };
+        const BOOL in = DragQueryPoint((HDROP)ARG(0), &p);
+        if (!g)
+            return 0;
+        pe_wr32(g, (uint32_t)p.x);
+        pe_wr32(g + 4, (uint32_t)p.y);
+        return in;
+    }
     case D_Shell_NotifyIconA: return notify_icon(a, 0);
     case D_Shell_NotifyIconW: return notify_icon(a, 1);
     case D_SHAppBarMessage: return app_bar(a);

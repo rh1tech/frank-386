@@ -162,7 +162,7 @@ static HBITMAP make_strip(COLORREF back)
     return up;
 }
 
-int p98_start_menu(int x, int y)
+int p98_start_menu(int x, int y, UINT align)
 {
     static HBITMAP strip;
     COLORREF back = RGB(0, 0, 128);
@@ -214,7 +214,7 @@ int p98_start_menu(int x, int y)
     AppendMenu(m, MF_SEPARATOR, 0, NULL);
     add(m, 0, IDM_SHUTDOWN, "Sh&ut Down...", p98_own_icon(ICO_SHUTDOWN));
 
-    int id = TrackPopupMenu(m, TPM_LEFTBUTTON | TPM_RETURNCMD | TPM_BOTTOMALIGN, x, y, 0, p98.bar, NULL);
+    int id = TrackPopupMenu(m, TPM_LEFTBUTTON | TPM_RETURNCMD | align, x, y, 0, p98.bar, NULL);
     memset(group_menu, 0, sizeof(group_menu));
     DestroyMenu(m);
     return id;
@@ -302,11 +302,12 @@ static BOOL CALLBACK RunProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetDlgItemText(dlg, IDC_CMD, run_cmd);
         SendDlgItemMessage(dlg, IDC_CMD, EM_LIMITTEXT, sizeof(run_cmd) - 1, 0);
         EnableWindow(GetDlgItem(dlg, IDOK), run_cmd[0] != 0);
-        /* over the Start button, as Windows 95's */
+        /* beside the Start button, as Windows 95's */
         RECT w, r;
         SystemParametersInfo(SPI_GETWORKAREA, 0, &w, 0);
         GetWindowRect(dlg, &r);
-        SetWindowPos(dlg, 0, w.left + 8, w.bottom - (r.bottom - r.top) - 8, 0, 0,
+        SetWindowPos(dlg, 0, p98.edge == ABE_RIGHT ? w.right - (r.right - r.left) - 8 : w.left + 8,
+                     p98.edge == ABE_BOTTOM ? w.bottom - (r.bottom - r.top) - 8 : w.top + 8, 0, 0,
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         return TRUE;
     }
@@ -332,9 +333,18 @@ static BOOL CALLBACK RunProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 
 void p98_run_dialog(HWND owner)
 {
-    GetPrivateProfileString("Run", "Last", "", run_cmd, sizeof(run_cmd), P98_INI);
-    if (DialogBoxIndirectN(p98.inst, &run_tpl, run_items, owner, RunProc) != IDOK || !run_cmd[0])
+    static int open;
+    if (open)
         return;
+    open = 1;
+    HWND was = GetActiveWindow();
+    GetPrivateProfileString("Run", "Last", "", run_cmd, sizeof(run_cmd), P98_INI);
+    int id = DialogBoxIndirectN(p98.inst, &run_tpl, run_items, owner, RunProc);
+    open = 0;
+    if (id != IDOK || !run_cmd[0]) {
+        p98_back_to(was, owner);
+        return;
+    }
     WritePrivateProfileString("Run", "Last", run_cmd, P98_INI);
     p98_run(owner, run_cmd);
 }

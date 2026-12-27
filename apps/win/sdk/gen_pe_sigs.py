@@ -145,7 +145,7 @@ USER32: AttachThreadInput GetUserObjectSecurity BroadcastSystemMessage CopyAccel
   CreateDesktopA CreateWindowStationA CloseDesktop CloseWindowStation DdeSetQualityOfService
   EnumDesktopsA EnumWindowStationsA GetMenuItemRect GetWindowRgn GetUserObjectInformationA
   keybd_event LoadCursorFromFileA MenuItemFromPoint! mouse_event OpenDesktopA OpenInputDesktop
-  OpenWindowStationA RegisterHotKey UnregisterHotKey SetProcessWindowStation SetSystemCursor
+  OpenWindowStationA SetProcessWindowStation SetSystemCursor
   SetThreadDesktop SetUserObjectInformationA SetWindowRgn SwitchDesktop TrackMouseEvent
   SetMenuContextHelpId GetMenuContextHelpId NotifyWinEvent SendInput GetGUIThreadInfo
 GDI32: AbortPath AngleArc ArcTo BeginPath CloseEnhMetaFile CloseFigure ColorMatchToTarget

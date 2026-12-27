@@ -1,0 +1,95 @@
+# PROG98's shortcuts and dropped files: a .LNK of a document and of a program (its
+# properties, how it starts), an icon of the desktop dropped into a folder, a file on
+# a program's icon, on Notepad's window, on the desktop:
+#     ./winhost scripts/p98links.txt PROG98
+wait 300
+click 20 390
+wait 100
+key R
+wait 100
+type C:\HOSTWIN\DOCS
+key RETURN
+wait 500
+click 250 104
+wait 50
+key ALT
+key F
+wait 50
+key H
+wait 400
+snap p98_link.ppm
+# the desktop's Notepad into the folder
+down 40 170
+move 100 200
+wait 50
+snap p98_ownmove.ppm
+move 400 220
+wait 50
+snap p98_linkto.ppm
+up 400 220
+wait 400
+snap p98_linkdone.ppm
+# its properties: maximized
+click 146 184
+click 250 104
+wait 100
+snap p98_linksel.ppm
+keydown ALT
+key RETURN
+keyup ALT
+wait 300
+snap p98_linkprops.ppm
+key TAB
+key TAB
+key END
+wait 50
+key RETURN
+wait 300
+key RETURN
+wait 500
+snap p98_linkmax.ppm
+keydown ALT
+key F4
+keyup ALT
+wait 300
+# a file on the shortcut of the program: it opens it
+down 452 104
+move 400 130
+move 250 104
+wait 50
+snap p98_onprogram.ppm
+up 250 104
+wait 500
+snap p98_opened.ppm
+wait 300
+# Notepad again, beside the folder: README.TXT on its window
+keydown ALT
+key F4
+keyup ALT
+wait 300
+dblclick 40 170
+wait 700
+rdown 480 390
+rup 480 390
+wait 200
+key E
+wait 400
+down 376 162
+move 330 170
+move 150 180
+wait 50
+snap p98_towindow.ppm
+up 150 180
+wait 400
+snap p98_inwindow.ppm
+# on the desktop: an icon there
+keydown ALT
+key F4
+keyup ALT
+wait 300
+down 376 162
+move 330 170
+move 200 280
+up 200 280
+wait 300
+snap p98_todesktop.ppm

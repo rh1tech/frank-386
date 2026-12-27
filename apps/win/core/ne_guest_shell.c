@@ -183,7 +183,8 @@ int ne_shell_registry_service(args *a, unsigned op, uint32_t *v)
     return 0;
 }
 
-/* Win16 HDROP is a GlobalAlloc block beginning with DROPFILESTRUCT16:
+/* The HDROP of a WM_DROPFILES is USER's (user/drop.c). One that a Win16
+ * program made itself is a GlobalAlloc block beginning with DROPFILESTRUCT16:
  * WORD wSize, POINT16 ptMousePos, BOOL16 fInNonClientArea, ASCIIZ file list.
  * The guest's selectors/global blocks are NOT native GlobalLock handles.
  */
@@ -202,9 +203,38 @@ static int drop_header(args *a, uint16_t handle, uint16_t *start, uint32_t *size
 
 int ne_shell_drag_service(args *a, unsigned op, uint32_t *v)
 {
+    if (op == 9) {                      /* DragAcceptFiles(HWND, BOOL) */
+        DragAcceptFiles(w(a, 6), w(a, 4));
+        *v = 0;
+        return 1;
+    }
+    if (op == 13) {                     /* DragQueryPoint(HDROP, LPPOINT) */
+        POINT p = { 0, 0 };
+        uint8_t to[4];
+        uint16_t pos;
+        uint32_t size;
+        *v = DragQueryPoint(w(a, 8), &p);
+        if (win_handle_type(w(a, 8)) != WOBJ_DROP && drop_header(a, w(a, 8), &pos, &size)) {
+            uint8_t h[8];
+            win_ne_read(a->ctx, w(a, 8), 0, h, sizeof(h));
+            p.x = (int16_t)rd16(h + 2);
+            p.y = (int16_t)rd16(h + 4);
+            *v = !rd16(h + 6);
+        }
+        wr16(to, (uint16_t)p.x);
+        wr16(to + 2, (uint16_t)p.y);
+        if (!guest_write(a, dw(a, 4), to, sizeof(to)))
+            *v = 0;
+        return 1;
+    }
     if (op == 12) {                     /* DragFinish(HDROP) */
         uint16_t h = w(a, 4), pos;
         uint32_t size;
+        if (win_handle_type(h) == WOBJ_DROP) {
+            DragFinish(h);
+            *v = 0;
+            return 1;
+        }
         if (drop_header(a, h, &pos, &size))
             win_ne_guest_global_free((win_ne_guest_image *)a->ctx->image, h);
         *v = 0;
@@ -219,6 +249,14 @@ int ne_shell_drag_service(args *a, unsigned op, uint32_t *v)
     uint16_t handle = w(a, 12), start_pos;
     uint32_t size;
     *v = 0;
+    if (win_handle_type(handle) == WOBJ_DROP) {
+        char name[128];
+        const unsigned n = DragQueryFile(handle, wanted, dest && cap ? name : NULL,
+                                         cap < sizeof(name) ? cap : sizeof(name));
+        if (wanted == 0xffffu || !dest || !cap || !n || guest_write(a, dest, name, n + 1))
+            *v = n;
+        return 1;
+    }
     if (!drop_header(a, handle, &start_pos, &size))
         return 1;
     uint32_t pos = start_pos;

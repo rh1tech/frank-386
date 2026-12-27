@@ -454,13 +454,9 @@ BOOL WINAPI SystemParametersInfo(UINT action, UINT param, LPVOID pv, UINT ini)
             return FALSE;
         user_work_area((RECT *)pv);
         return TRUE;
-    case SPI_SETWORKAREA: {             /* NULL: the whole screen */
-        RECT all = { 0, 0, win_sys.screen.width, win_sys.screen.height };
-        if (!pv || !IntersectRect(&U.work, (const RECT *)pv, &all))
-            SetRectEmpty(&U.work);
-        user_work_area_changed();
+    case SPI_SETWORKAREA:               /* NULL: the whole screen */
+        user_set_work_area((const RECT *)pv);
         break;
-    }
     case SPI_SETDOUBLECLICKTIME:
         SetDoubleClickTime(param);
         if (ini & SPIF_UPDATEINIFILE) {

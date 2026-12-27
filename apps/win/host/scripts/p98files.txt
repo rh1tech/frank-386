@@ -1,0 +1,115 @@
+# PROG98's work with files: copies (a name of their own in the same folder), a
+# folder with all it has, the question about a file that is there, moving by the
+# mouse, the menu of the right button, the Recycle Bin (Restore, Empty), Shift+Del:
+#     ./winhost scripts/p98files.txt PROG98
+wait 300
+click 20 390
+wait 100
+key R
+wait 100
+type C:\HOSTWIN\DOCS
+key RETURN
+wait 500
+click 250 104
+wait 50
+keydown CTRL
+key C
+key V
+keyup CTRL
+wait 300
+snap p98_copy.ppm
+wait 500
+# README-2.TXT into SUB with the mouse
+down 250 104
+move 200 110
+wait 50
+snap p98_dragno.ppm
+move 146 104
+wait 50
+snap p98_drag.ppm
+up 146 104
+wait 700
+# SUB copied beside itself, and once more over it: a file that is there
+click 146 104
+keydown CTRL
+key C
+key V
+keyup CTRL
+wait 300
+snap p98_tree.ppm
+# README.TXT with the right button into SUB-2: a menu
+rdown 350 104
+move 300 104
+move 250 104
+wait 50
+rup 250 104
+wait 200
+snap p98_dropmenu.ppm
+key C
+wait 300
+rdown 350 104
+move 300 104
+move 250 104
+rup 250 104
+wait 200
+key C
+wait 300
+snap p98_replace.ppm
+key N
+wait 300
+# into the bin, asked; out of it
+key DELETE
+wait 200
+snap p98_askbin.ppm
+key Y
+wait 300
+snap p98_binfull.ppm
+dblclick 40 246
+wait 400
+key ALT
+key V
+key D
+wait 200
+snap p98_bin.ppm
+click 210 140
+wait 200
+rdown 210 140
+rup 210 140
+wait 200
+snap p98_binmenu.ppm
+key E
+wait 400
+snap p98_restored.ppm
+keydown ALT
+key F4
+keyup ALT
+wait 300
+wait 500
+# a folder for good
+click 250 104
+wait 200
+keydown SHIFT
+key DELETE
+keyup SHIFT
+wait 200
+snap p98_askkill.ppm
+key Y
+wait 300
+snap p98_killed.ppm
+# another into the bin with the mouse, the bin emptied
+down 146 104
+move 120 200
+move 40 246
+wait 50
+snap p98_overbin.ppm
+up 40 246
+wait 300
+rdown 40 246
+rup 40 246
+wait 200
+key B
+wait 200
+snap p98_askempty.ppm
+key Y
+wait 300
+snap p98_emptied.ppm

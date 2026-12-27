@@ -32,6 +32,7 @@ enum {
     WOBJ_TASK,
     WOBJ_METAFILE,
     WOBJ_MODULE,                 /* a native DLL (windll.c) */
+    WOBJ_DROP,                   /* files dropped (user/drop.c) */
 };
 
 HANDLE win_handle_alloc(int type, void *obj);
@@ -569,6 +570,7 @@ BOOL   win_file_native(LPCSTR name, LPSTR out, int size);
 int    win_file_getcwd(int drive, LPSTR out, int size);
 /* file.c: DOS's functions for Win16 programs (INT 21h 3Bh, 19h/0Eh, 43h,
  * 57h; the environment) */
+extern int win_exec_keep_dir;              /* WinExec: the caller's directory, not the program's; once */
 BOOL   win_file_chdir(LPCSTR path);
 int    win_file_drive(int set);
 int    win_file_attr(LPCSTR path, int set, UINT attr);

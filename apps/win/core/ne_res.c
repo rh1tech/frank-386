@@ -116,9 +116,10 @@ winapp_info *win_ne_app_info(const char *path)
 {
     char desc[64];
     int has_desc = win_ne_description(path, desc, sizeof(desc));
-    winapp_icon icons[WINAPP_MAX_ICONS];
+    /* 15 KB with all: not on the task's stack */
+    winapp_icon *icons = (winapp_icon *)win_alloc(sizeof(winapp_icon) * WINAPP_MAX_ICONS);
     int count = 0;
-    for (int i = 0; i < WINAPP_MAX_ICONS; i++) {
+    for (int i = 0; icons && i < WINAPP_MAX_ICONS; i++) {
         uint8_t *d;
         uint32_t n;
         if (!group_dib(path, 0, 0, NULL, i, &d, &n))
@@ -126,17 +127,18 @@ winapp_info *win_ne_app_info(const char *path)
         count += icon_from_dib(d, n, &icons[count]);
         free(d);
     }
-    if (!has_desc && !count)
+    winapp_info *inf = has_desc || count ? (winapp_info *)win_alloc(WINAPP_INFO_SIZE(count)) : NULL;
+    if (!inf) {
+        win_free(icons);
         return NULL;
-    winapp_info *inf = (winapp_info *)win_alloc(WINAPP_INFO_SIZE(count));
-    if (!inf)
-        return NULL;
+    }
     inf->magic = WINAPP_INFO_MAGIC;
     inf->size = (uint16_t)WINAPP_INFO_SIZE(count);
     inf->icon_count = (uint16_t)count;
     lstrcpyn(inf->description, has_desc ? desc : "", sizeof(inf->description));
     if (count)
         memcpy(inf->icon, icons, sizeof(winapp_icon) * (size_t)count);
+    win_free(icons);
     return inf;
 }
 
