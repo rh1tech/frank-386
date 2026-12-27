@@ -8,6 +8,7 @@
  *   script.c   JavaScript: what a page's scripts see of it
  *   picture.c  GIF, PNG and JPEG
  *   svg.c      drawings
+ *   cache.c    files of the network on the disk
  *   text.c     letters: Unicode and Windows-1251
  *   pool.c     the memory of a page
  *
@@ -31,6 +32,32 @@ extern int (*work_goes_on)(void);
 
 /* How far a layout or a picture is, or NULL. Nothing may be served there. */
 extern void (*work_shows)(int percent);
+
+/* ----------------------------------------------------- files on the disk */
+
+enum { CACHE_NONE, CACHE_OLD, CACHE_FRESH };    /* OLD: the server has to be asked whether it is still so */
+
+/* False: there is no cache, the directory cannot be written. All of the others
+ * do nothing then. */
+bool cache_start(const char *dir, uint32_t kb);
+void cache_stop(void);
+void cache_save(void);                  /* what has changed, for the next time */
+void cache_clear(void);
+void cache_size(uint32_t *files, uint32_t *bytes);
+/* What there is of an address. The next four are about it. */
+int cache_find(const char *url);
+const char *cache_question(void);       /* for the head of a request: the answer can be 304. Or NULL */
+void cache_answer(dos_net_answer *a);   /* that of the server, then */
+/* DOS_NET_CANCELLED: by data() or the user. FAILED: it was damaged, and is gone. */
+int cache_read(int (*data)(void *context, const uint8_t *data, uint32_t len));
+void cache_renew(void);                 /* the answer was 304 */
+/* A request for this address begins, after cache_find(). What comes is kept if
+ * the server allows it. cache_end() tells whether it has been. */
+void cache_ask(const char *url);
+void cache_field(const char *line);     /* of any answer: the time is in there */
+void cache_begin(const dos_net_answer *a);
+void cache_data(const uint8_t *data, uint32_t len);     /* as it comes */
+bool cache_end(bool good);
 
 /* -------------------------------------------------------------- pictures */
 
@@ -339,5 +366,6 @@ uint32_t to_utf8(char *to, uint32_t size, const char *ansi);    /* its length */
 uint32_t from_ansi(char c);
 bool same_text(const char *a, const char *b);           /* case ignored */
 uint32_t until(const char *t, const char *set);         /* characters before one of the set */
+uint32_t text_hash(const char *t);
 const char *find_text(const char *text, const char *what);      /* case ignored */
 #endif

@@ -1224,9 +1224,23 @@ a file to save and the data of a script have 60 seconds. A file that is larger
 than its limit (a picture: 4 MB, a style sheet or script: 2 MB) or than the
 free memory is refused as soon as the server has told its length.
 
+Style sheets, scripts and pictures of the network are kept on the disk for the
+next time (`cache.c`), in the directory `WEBCACHE` of the Windows directory: up
+to 512 files with 8 MB, those not used for the longest time go first. The style
+sheets and scripts leave the memory when the page is there. What a server allows counts
+(`Cache-Control`, `Expires`, `Vary`): a file is used without asking as long as
+it is said to be good, F5 included, then the server is asked whether it has
+changed, and if it does not answer, the old one is used. The time for this is
+that of the servers, so the clock of the PC does not matter. Pages and the data
+of scripts are not kept. Keep Files on Disk in the View menu switches it off
+and on, Delete Kept Files empties the directory; Page Messages tells how many
+files of the page came from the disk, and what is there.
+
 `WINWEB.INI` in the Windows directory has `[Settings]` (`Home`, `Search`: the
-address that the words are appended to, `TextSize` 0..2, `Pictures`, `Styles`
-and `Scripts` 0 or 1) and `[Bookmarks]` (`1=title|address`). Its command line: an address, a file
+address that the words are appended to, `TextSize` 0..2, `Pictures`, `Styles`,
+`Scripts` and `Cache` 0 or 1, `CacheKB`: the most that the kept files may take,
+256..65536, `CacheDir`: another directory for them, such as `D:\WEBCACHE`) and
+`[Bookmarks]` (`1=title|address`). Its command line: an address, a file
 or words to search for. The view is best with the TrueType fonts Arial and
 Courier New ([fonts] in `WIN.INI`); without them there is one size of text.
 While it runs, DOS programs have no network.

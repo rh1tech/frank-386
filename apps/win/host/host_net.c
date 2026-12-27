@@ -6,14 +6,16 @@
  *   http://name/        INDEX.HTM there
  *   X.TO                the file X is elsewhere: this one has the address
  *   X.GZ                the file X, sent compressed
- *   X.HDR               lines of the head of the answer, besides
+ *   X.HDR               lines of the head of the answer, besides. With an ETag
+ *                       there the answer to If-None-Match is 304
  *   http://echo/...     answers what it was asked
  *   http://log/...      prints the body it was sent
  *   X.STALL             after so many bytes nothing more comes
  *   http://dead/...     does not answer
  *   http://mute/...     neither says so
  * HOSTNET_OFFLINE=1: no Wi-Fi until wifi() is called. HOSTNET_DELAY=ms: so long
- * for each 255 bytes.
+ * for each 255 bytes. HOSTNET_DATE=s: the servers' time is so much later.
+ * HOSTNET_DEAD=text: the servers with this in their names do not answer.
  *
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
@@ -21,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 #include "net_mock/ff.h"
 #include "../../../src/html.h"
@@ -195,7 +198,9 @@ static int net_request(const dos_net_host *h, const dos_net_request *r, const do
         const char *host = strstr(url, "//") + 2;
         fprintf(stderr, "host_net: %s %s%s%s", turn ? "GET" : r->method ? r->method : r->body ? "POST" : "GET", url,
                 fields ? " " : "", fields ? fields : "\n");
-        if (!strncmp(host, "dead/", 5)) {
+        const char *dead = getenv("HOSTNET_DEAD");
+        const char *is_dead = dead ? strstr(host, dead) : NULL;
+        if (!strncmp(host, "dead/", 5) || (is_dead && is_dead < strchr(host, '/'))) {
             h->print(h->context, "The server does not ");
             h->print(h->context, "answer.\r\n");
             return h->wait(h->context) ? DOS_NET_CANCELLED : DOS_NET_FAILED;
@@ -243,14 +248,24 @@ static int net_request(const dos_net_host *h, const dos_net_request *r, const do
             continue;
         }
         dos_net_answer a = { 200, type_of(name), url, 0, 0, 0, { 0, 0 } };
+        const time_t then = time(NULL) + (getenv("HOSTNET_DATE") ? atoi(getenv("HOSTNET_DATE")) : 0);
+        strftime(text, sizeof(text), "Date: %a, %d %b %Y %H:%M:%S GMT", gmtime(&then));
+        sink->field(h->context, url, text);
         snprintf(other, sizeof(other), "%s.HDR", name);
         f = fopen(other, "rb");
         while (f && fgets(text, 1000, f)) {
             text[strcspn(text, "\r\n")] = 0;
             sink->field(h->context, url, text);
+            const char *tag = fields ? strstr(fields, "If-None-Match: ") : NULL;
+            if (tag && !strncasecmp(text, "ETag: ", 6) && !strncmp(tag + 15, text + 6, strlen(text + 6)))
+                a.status = 304;
         }
         if (f)
             fclose(f);
+        if (a.status == 304) {
+            a.limited = 1;
+            return sink->begin(h->context, &a) ? DOS_NET_DONE : DOS_NET_CANCELLED;
+        }
         f = fopen(name, "rb");
         if (!f) {
             snprintf(other, sizeof(other), "%s.GZ", name);
