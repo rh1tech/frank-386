@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "winweb.h"
 #include "pool.h"
 
@@ -55,6 +56,9 @@ enum {
     S_POINTER = 64, S_COLLAPSE = 128    /* the borders of a table's cells are one */
 };
 
+/* A picture is behind it; a click goes through it */
+enum { ON_PICTURE = 1, ON_NOTHING = 2 };
+
 enum { SPACE_NORMAL, SPACE_NOWRAP, SPACE_PRE, SPACE_PRE_WRAP, SPACE_PRE_LINE };
 enum { CASE_NONE, CASE_UPPER, CASE_LOWER, CASE_TITLE };
 enum {
@@ -74,11 +78,15 @@ typedef struct style {
     int16_t indent;             /* of the first line */
     int16_t spacing;            /* between the cells of a table */
     uint8_t font, align, flags, space, letters, list;
+    uint8_t seen;               /* opacity: 0 nothing of it, 255 all */
+    uint8_t on;                 /* ON_* */
+    int8_t apart;               /* letter-spacing: pixels */
 } style;
 
 /* px + pct / 100 per cent of what is around it; px AUTO: as it comes, or none */
 typedef struct length { int16_t px, pct; } length;
-#define AUTO    (-32768)
+#define AUTO    (-32768)            /* and in pct one of FITS_*, for a width */
+enum { FITS_NOT, FITS_FREE, FITS_LONGEST, FITS_SHORTEST };
 
 enum { TOP, RIGHT, BOTTOM, LEFT };
 
@@ -106,14 +114,39 @@ typedef struct box {
     COLORREF border_colour[4];
     COLORREF back;              /* or NO_COLOUR */
     uint8_t flex, justify, items, self;
+    uint8_t items_x, self_x;    /* of what is in a grid, across */
     uint8_t clipped;            /* clip: rect(0 0 0 0) */
+    uint8_t dots, most_lines;   /* text-overflow: ellipsis; line-clamp, 0 all */
     uint16_t grow, shrink;      /* 1/100 */
     length basis, gap_x, gap_y;
     length move_x, move_y;      /* per cent: of its own size */
     int16_t order, z;
     name columns, areas;        /* of a grid, as written */
     name column, row;           /* of an item in it */
+    uint16_t trim;              /* its number, 0: nothing of that */
 } box;
+
+/* What only few boxes have */
+enum { BACK_AUTO, BACK_COVER, BACK_CONTAIN, BACK_SIZE };
+#define PAINT_UNSET     0xFFFFFFFFu     /* and NO_COLOUR */
+#define PAINT_NOTHING   0xFFFFFFFEu
+#define PAINT_TEXT      0xFFFFFFFDu     /* the colour of the text */
+typedef struct trim {
+    name image;                 /* an address, or a gradient as written */
+    name mask;                  /* an address: its shape in the colour `back` */
+    length back_w, back_h, back_x, back_y;
+    COLORREF veil;              /* 0xTTBBGGRR before the picture, 0 nothing */
+    COLORREF fill, stroke;      /* of something in an <svg>: 0xTTBBGGRR or PAINT_* */
+    int16_t stroke_width;       /* 1/100, < 0 not said */
+    uint16_t ratio;             /* width / height * 1000, 0 any */
+    uint8_t back_fit, repeat;   /* repeat: 1 across, 2 down */
+    uint8_t object_fit;         /* FIT_* */
+    uint8_t see;                /* how much one sees through `back`: 0 nothing */
+    uint8_t radius[4];          /* of the corners from the top left by the clock: pixels up to
+                                 * 200, or 200 + per cent */
+    int16_t turn;               /* degrees, by the clock */
+    uint8_t object_x, object_y; /* where the picture is in its place, per cent */
+} trim;
 
 /* ---- the tree ---- */
 
@@ -136,7 +169,20 @@ typedef struct image {
     const char *src;            /* or NULL */
     picture *pic;
     bool told;                  /* the scripts know that it has come */
+    bool styled;                /* the styles of the page are in it */
+    bool open;                  /* a drawing: something it uses was not there */
+    uint32_t made;              /* p->changes when `src` was made */
 } image;
+
+/* A picture that is the background of something */
+typedef struct backdrop {
+    name image;
+    uint8_t fit;
+    bool here;                  /* on the page as it is laid out now */
+    int w, h, y;                /* the size it is to have, 0 its own; the first place with it */
+    COLORREF under;
+    picture *pic;
+} backdrop;
 
 /* A <script>. It is RAN_PAGE if it runs in its turn, by where it stands. */
 enum { RAN_NOT, RAN_PAGE, RAN_ADDED, RAN_DONE };
@@ -227,9 +273,12 @@ struct page {
     uint32_t style_count, style_room;
     box *boxes;
     uint32_t box_count, box_room;
-    uint16_t *style_hash, *box_hash;
+    trim *trims;
+    uint32_t trim_count, trim_room;
+    uint16_t *style_hash, *box_hash, *trim_hash;
     rules *rules;
     sheet *sheets, *last_sheet;
+    const char *css_from;               /* the address of the sheet that is read, or NULL */
     COLORREF link, visited;             /* <body link=> */
 
     /* As laid out */
@@ -256,10 +305,13 @@ struct page {
     uint32_t forms;
     node *ids[64];                      /* found before */
     bool pictures_new;                  /* page_images() has others to give */
+    backdrop *backs;                    /* the first back_count are of the last layout */
+    uint32_t back_count, back_room;
 };
 
 static inline const style *style_of(const page *p, const node *n) { return &p->styles[n->style]; }
 static inline const box *box_of(const page *p, const node *n) { return &p->boxes[n->box]; }
+static inline const trim *trim_of(const page *p, const box *b) { return &p->trims[b->trim]; }
 static inline bool is(const node *n, name what) { return n->type == ELEMENT && n->name == what; }
 static inline const char *name_text(const page *p, name n) { return p->names.text[n]; }
 
@@ -300,6 +352,9 @@ void field_clear(page *p, field *f);
 void field_update(page *p, node *n);    /* its attributes are others */
 node *form_of(page *p, const node *n);
 
+/* A drawing in the page: its text is another one now */
+void drawing_stale(page *p, node *n);
+
 /* A box has another size now */
 void touch(page *p, node *n);
 
@@ -320,6 +375,7 @@ bool selector_fits(page *p, const selector *s, const node *n, const node *scope)
 /* The value of a property as getComputedStyle() gives it: false, not known */
 bool property_text(page *p, node *n, const char *what, char *to, uint32_t size);
 bool media_fits(page *p, const char *text);
+bool style_fills(const page *p);        /* they say something about what is in a drawing */
 bool style_knows(const char *what, uint32_t len);               /* there is such a property here */
 bool style_takes(page *p, const char *what, const char *value); /* and it may have this value */
 bool style_supports(page *p, const char *text);                 /* as @supports asks */
@@ -332,6 +388,10 @@ int grid_tracks(page *p, const node *n, int w, int gap, track *to, int room);
 void grid_line(page *p, name text, int count, int *at, int *span);
 bool grid_area(page *p, name areas, name what, int *row, int *rows, int *col, int *cols);
 COLORREF colour_read(const char *t);
+bool colour_alpha(const char *t, uint32_t *to);                 /* 0xTTBBGGRR, NO_COLOUR */
+bool is_gradient(const char *t);
+/* w, h: what it fills. False: it is wrong. */
+bool gradient_read(const char *t, int w, int h, gradient *g);
 
 /* ---- layout.c ---- */
 

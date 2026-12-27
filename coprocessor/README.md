@@ -862,9 +862,14 @@ was reported in the captured benchmark round.
   `apps/api/dos_js.h`, API version 28. Run on the host build: test pages
   compared with Chromium, copies of pypi.org and nodejs.org (Next.js), random
   changes of the tree under AddressSanitizer, little memory.
-- [ ] To verify on hardware: pages with scripts, how long they take, the stack
-  of 256 KB, ESC while a script runs.
-- [ ] WinWeb has no canvas, no SVG, no WebP, no fonts of the network;
+- [x] Verified on hardware: pages with style sheets and scripts.
+- [x] WinWeb draws SVG (`svg.c`), background pictures, gradients, rounded
+  corners and opacity. Run on the host build: the pages of murmulator.ru,
+  pypi.org and nodejs.org compared with Chromium element by element (place
+  and size), random pages and drawings under AddressSanitizer, little memory.
+- [ ] To verify on hardware: murmulator.ru and other sites in WinWeb, how long
+  the drawings take.
+- [ ] WinWeb has no canvas, no WebP, no fonts of the network, no shadows;
   `localStorage` is forgotten when it ends. A page's files come one after
   another, each by a connection of its own.
 

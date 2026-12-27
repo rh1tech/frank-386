@@ -1182,14 +1182,22 @@ and tables at the side, forms (GET and POST), of style attributes only the
 simple ones. `picture.c` reads GIF (the first picture), PNG and JPEG
 (progressive ones, too) and dithers them to the 6 x 6 x 6 cube or to 16
 colours; a picture is made as small as the page shows it while it is read.
-Not there: frames (their pages are links), WebP and SVG, other letters than
-those of Windows-1251. Pages (1 MB), pictures (2 MB), style sheets and scripts
+`svg.c` draws SVG, from a file or in the page: shapes, paths, gradients,
+`<use>`, smooth edges; not text, clip paths, filters and animations. The few
+plain colours a page uses most (backgrounds, letters) get palette entries of
+their own, so they are exact in 256 colours.
+Not there: frames (their pages are links), WebP, other letters than those of
+Windows-1251. Pages (1 MB), pictures (2 MB), style sheets and scripts
 (1.5 MB) stay in memory for Back; cookies are forgotten when it ends.
 
 `style.c` reads the style sheets, those of the page and those it links to:
 selectors up to `:is()` and `:not()`, variables, `calc()`, media queries;
-blocks, floats, positions, flexible boxes and grids are laid out. Rounded
-corners, shadows, transitions and fonts of the network are left out.
+blocks, floats, positions, flexible boxes and grids are laid out. Background
+pictures and gradients, rounded corners, opacity, `object-fit`,
+`aspect-ratio`, `letter-spacing`, `text-overflow` and `line-clamp` are shown;
+`rotate()` turns only lines and small boxes without a picture (crosses and
+arrows are made of these). Shadows, transitions, several columns of text,
+vertical writing and fonts of the network are left out.
 
 The scripts run in the firmware's JavaScript engine (`apps/api/dos_js.h`, slot
 127, API 28; an older firmware shows the pages without). `script.c` joins the
