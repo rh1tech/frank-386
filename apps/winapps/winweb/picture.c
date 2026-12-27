@@ -129,13 +129,13 @@ int colours_miss(COLORREF c)
     return cube < grey ? cube : grey;
 }
 
-/* The page wants these, the most important one first. What is on the screen
- * has to be drawn again. */
-void colours_own(const COLORREF *want, int n)
+/* The page wants these, the most important one first. True: there are others
+ * now, and what is on the screen has to be drawn again. */
+bool colours_own(const COLORREF *want, int n)
 {
-    bool keep[OWN] = { false };
+    bool keep[OWN] = { false }, others = false;
     if (!colours.palette)
-        return;
+        return false;
     n = n > OWN ? OWN : n;
     for (int i = 0; i < n; i++)
         for (int k = 0; k < colours.own_count; k++)
@@ -154,8 +154,9 @@ void colours_own(const COLORREF *want, int n)
         const PALETTEENTRY e = { GetRValue(want[i]), GetGValue(want[i]), GetBValue(want[i]), 0 };
         SetPaletteEntries(colours.palette, (UINT)(CUBE + GREYS + k), 1, &e);
         colours.own[k] = want[i];
-        keep[k] = true;
+        keep[k] = others = true;
     }
+    return others;
 }
 
 /* How much is added to a pixel by where it is: 0..63 */
@@ -1541,6 +1542,7 @@ bool picture_finish(picture *p)
                 free(own.mask);
             }
             any = true;
+            p->finished++;
             break;
         }
     for (const picture *o = p->others; o; o = o->next)
@@ -1598,6 +1600,12 @@ uint32_t picture_bytes(const picture *p)
     for (const picture *o = p->others; o; o = o->next)
         n += picture_bytes(o);
     return n + (p->bits ? STRIDE(p) * p->bits_h : 0) + (p->mask ? MASK_STRIDE(p) * p->bits_h : 0);
+}
+
+uint32_t picture_sum(const picture *p)
+{
+    return ((p->hash ^ (uint32_t)(uintptr_t)p->bits ^ (uint32_t)(uintptr_t)p->text) * 31 ^
+            (uint32_t)p->bits_w << 16 ^ (uint32_t)p->bits_h) * 31 + p->finished * 8 + p->state;
 }
 
 static void bits_draw(HDC dc, const picture *p, int x, int y, int w, int h)

@@ -890,7 +890,17 @@ was reported in the captured benchmark round.
 - [x] WinWeb lets the page on display go before it makes the next one: with
   little memory a link said "There is not enough memory for this page",
   though the same page opened as the first one.
-- [ ] To verify on hardware: from murmulator.ru by its links to other pages.
+- [x] Verified on hardware: from murmulator.ru by its links to other pages.
+- [x] `WEB`: a text field takes letters as soon as it is gone to; the arrows
+  and Shift+Tab go back to the link or field before, Backspace and F8 to the
+  page before and forward again; the mouse (INT 33h) for links, fields,
+  scrolling and the keys in the first and the last line.
+- [x] WinWeb by the keyboard: the address (F6, Alt+D), Tab from there to the
+  page and around, F4 for text fields, the Menu key.
+- [x] WinWeb draws only the parts of the page that look different, through a
+  bitmap in memory: while murmulator.ru is loaded, 9 times instead of 23.
+- [ ] To verify on hardware: the mouse and the fields of `WEB`; WinWeb's keys
+  and that nothing flickers while a page is loaded.
 - [ ] WinWeb has no canvas, no WebP, no fonts of the network, no shadows;
   `localStorage` is forgotten when it ends. A page's files come one after
   another.
@@ -902,6 +912,11 @@ was reported in the captured benchmark round.
 
 ## TODO: WINN programs, codecs and Win32s
 
+- [x] The Menu key: it did not leave the keyboard drivers (USB, PS/2) at all.
+  A window gets WM_CONTEXTMENU for it, an edit control shows Undo, Cut, Copy,
+  Paste, Delete and Select All.
+- [x] A scroll bar is drawn only if its range or position has changed.
+- [ ] To verify on hardware: the Menu key of a USB and of a PS/2 keyboard.
 - [x] Win16 and Win32 programs under WINN run in the fast interpreters
   (ring 3, IOPL 0) with the traces; JITMODE shows their statistics.
 - [x] System sounds, the ACM's sound formats (ADPCM, GSM, A-law, u-law),

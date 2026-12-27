@@ -136,6 +136,7 @@ typedef struct {
 #define HID_KEY_KEYPAD_0           0x62
 #define HID_KEY_KEYPAD_DECIMAL     0x63
 #define HID_KEY_EUROPE_2           0x64
+#define HID_KEY_APPLICATION        0x65
 #define HID_KEY_KEYPAD_EQUAL       0x67
 #define HID_KEY_CONTROL_LEFT       0xE0
 #define HID_KEY_SHIFT_LEFT         0xE1

@@ -121,6 +121,7 @@ static int hid_to_linux_keycode(uint8_t hid_code) {
         case 0x61: return 73;  // Keypad 9
         case 0x62: return 82;  // Keypad 0
         case 0x63: return 83;  // Keypad .
+        case 0x65: return 127; // Application (Menu key)
 
         // Modifiers (0xE0-0xE7)
         case 0xE0: return 29;  // Left Control

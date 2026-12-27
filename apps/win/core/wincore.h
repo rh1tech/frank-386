@@ -126,6 +126,7 @@ void dib_glyph8(wsurf *s, const wclip *c, int x, int y, const uint8_t *rows,
                 int h, int w, int skip_left, uint8_t color, int bold);
 /* ... any glyph: w x h, rows of pitch bytes (bit 7 the leftmost), each
  * pixel scale x scale; base > y: italic, slanted about that line */
+#define DIB_UPRIGHT (-0x7FFFFFFF)       /* base: not slanted, also above the surface's top */
 void dib_glyph(wsurf *s, const wclip *c, int x, int y, const uint8_t *rows, int pitch,
                int w, int h, int scale, int base, uint8_t color);
 

@@ -242,6 +242,7 @@ uint8_t Ps2Kbd_Mrmltr::hidCodePage1(uint8_t ps2code) {
   case 0x1f: return HID_KEY_GUI_LEFT;
   case 0x14: return HID_KEY_CONTROL_RIGHT;
   case 0x27: return HID_KEY_GUI_RIGHT;
+  case 0x2f: return HID_KEY_APPLICATION;
   case 0x4a: return HID_KEY_KEYPAD_DIVIDE;
   case 0x5a: return HID_KEY_KEYPAD_ENTER;
   case 0x69: return HID_KEY_END;

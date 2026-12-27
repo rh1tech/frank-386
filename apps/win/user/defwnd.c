@@ -68,6 +68,10 @@ LRESULT WINAPI DefWindowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             SendMessage(h, WM_CONTEXTMENU, h, MAKELPARAM(p.x, p.y));
         }
         return 0;
+    case WM_KEYUP:                      /* the Menu key; -1: no place of the mouse */
+        if (wp == VK_APPS)
+            SendMessage(h, WM_CONTEXTMENU, h, -1);
+        return 0;
     case WM_CONTEXTMENU:
         if ((w->style & WS_CHILD) && w->parent && w->parent != U.desktop)
             SendMessage(w->parent->h, WM_CONTEXTMENU, wp, lp);
@@ -134,6 +138,10 @@ LRESULT WINAPI DefWindowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SYSKEYDOWN:
     case WM_SYSKEYUP:
     case WM_SYSCHAR: {
+        if (msg == WM_SYSKEYDOWN && wp == VK_F10 && U.look95 && GetKeyState(VK_SHIFT) < 0) {
+            SendMessage(h, WM_CONTEXTMENU, h, -1);
+            return 0;
+        }
         /* keys of child windows are handled by the top-level window */
         if ((w->style & WS_CHILD) && w->parent && w->parent != U.desktop)
             return SendMessage(w->parent->h, msg, wp, lp);

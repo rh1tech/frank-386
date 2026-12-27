@@ -3373,11 +3373,39 @@ void node_rect(page *p, const node *n, RECT *r)
 
 /* ----------------------------------------------------------------- drawing */
 
+/* Without a DC (0) nothing is drawn, but everything goes into this number: what
+ * has the same number looks the same. So the window can leave it as it is. */
+static uint32_t sum;
+
+static void note(uint32_t v)
+{
+    sum = (sum ^ v) * 16777619u;
+    sum ^= sum >> 15;
+}
+
+static void note_at(int x, int y, int w, int h)
+{
+    note((uint32_t)x << 16 ^ (uint32_t)y);
+    note((uint32_t)w << 16 ^ (uint32_t)h);
+}
+
+static void note_text(const char *t, uint32_t len)
+{
+    for (uint32_t i = 0; i < len; i++)
+        sum = (sum ^ (uint8_t)t[i]) * 16777619u;
+    note(len);
+}
+
 static void fill(HDC dc, int x, int y, int w, int h, COLORREF c)
 {
     const RECT r = { x, y, x + w, y + h };
     if (w <= 0 || h <= 0)
         return;
+    if (!dc) {
+        note_at(x, y, w, h);
+        note(colours_solid(c));
+        return;
+    }
     SetBkColor(dc, colours_solid(c));
     ExtTextOut(dc, x, y, ETO_OPAQUE, &r, NULL, 0, NULL);
 }
@@ -3395,8 +3423,25 @@ static void frame(HDC dc, int x, int y, int w, int h, COLORREF light, COLORREF d
 #define BLACK   RGB(0, 0, 0)
 #define WHITE   RGB(255, 255, 255)
 
+/* What text_out() writes with */
+static void pen(HDC dc, const face *f, COLORREF c)
+{
+    if (!dc) {
+        note(c);
+        note((uint32_t)f->font ^ (uint32_t)f->apart << 16 ^ generation << 24);
+        return;
+    }
+    SetTextColor(dc, c);
+    SelectObject(dc, f->font);
+}
+
 static void text_out(HDC dc, const face *f, int x, int y, const char *t, uint32_t len)
 {
+    if (!dc) {
+        note((uint32_t)x << 16 ^ (uint32_t)y);
+        note_text(t, len);
+        return;
+    }
     if (f->apart)
         SetTextCharacterExtra(dc, f->apart);
     TextOut(dc, x, y, t, (int)len);
@@ -3411,8 +3456,7 @@ static void put_label(HDC dc, const face *f, const char *t, int x, int y, int w,
     int used = 0;
     while (t[n] && t[n] != '\r' && t[n] != '\n' && used + f->width[(uint8_t)t[n]] <= w)
         used += f->width[(uint8_t)t[n++]];
-    SetTextColor(dc, c);
-    SelectObject(dc, f->font);
+    pen(dc, f, c);
     text_out(dc, f, x, y, t, n);
 }
 
@@ -3592,6 +3636,15 @@ static void round_fill(HDC dc, int x, int y, int w, int h, const corners *c, int
 {
     const int top = LARGER(LARGER(c->y[0], c->y[1]), thick), low = LARGER(LARGER(c->y[2], c->y[3]), thick);
     corners in = *c;
+    if (!dc) {
+        note_at(x, y, w, h);
+        for (int i = 0; i < 4; i++)
+            note((uint32_t)c->x[i] << 16 ^ (uint32_t)c->y[i]);
+        note((uint32_t)thick);
+        note(colour);
+        note(mix ? under : ~under);
+        return;
+    }
     for (int i = 0; i < 4; i++) {
         in.x[i] = LARGER(0, c->x[i] - thick);
         in.y[i] = LARGER(0, c->y[i] - thick);
@@ -3630,6 +3683,10 @@ static void round_fill(HDC dc, int x, int y, int w, int h, const corners *c, int
 /* What is outside of the shape, over a picture */
 static void round_cut(HDC dc, int x, int y, int w, int h, const corners *c, COLORREF under)
 {
+    if (!dc) {
+        round_fill(dc, x, y, w, h, c, 0, under, under, false);
+        return;
+    }
     for (int row = 0; row < h; row++) {
         if (row == LARGER(c->y[0], c->y[1]))
             row = LARGER(row, h - LARGER(c->y[2], c->y[3]));
@@ -3640,6 +3697,31 @@ static void round_cut(HDC dc, int x, int y, int w, int h, const corners *c, COLO
         fill(dc, x, y + row, l, 1, under);
         fill(dc, x + w - r, y + row, r, 1, under);
     }
+}
+
+/* ---- pictures, or their numbers ---- */
+
+static void paint_veil(HDC dc, uint32_t colour, const RECT *area, const RECT *clip)
+{
+    if (dc) {
+        veil_draw(dc, colour, area, clip);
+        return;
+    }
+    note_at(area->left, area->top, area->right, area->bottom);
+    note(colour);
+}
+
+static void paint_picture(HDC dc, picture *q, int x, int y, int w, int h, COLORREF colour, COLORREF under)
+{
+    if (dc) {
+        picture_draw(dc, q, x, y, w, h, colour, under);
+        return;
+    }
+    note_at(x, y, w, h);
+    note(picture_sum(q));
+    note(under);
+    if (q->text)
+        note(colour);
 }
 
 /* ---- pictures behind something ---- */
@@ -3690,8 +3772,12 @@ static void draw_back(page *p, HDC dc, const node *n, const trim *t, const RECT 
     if (!IntersectRect(&seen, area, clip))
         return;
     if (!t->mask && is_gradient(text)) {
-        if (gradient_read(text, w, h, &g))
+        if (!dc) {
+            note_at(area->left, area->top, w, h);
+            note_text(text, (uint32_t)strlen(text));
+        } else if (gradient_read(text, w, h, &g)) {
             gradient_draw(dc, &g, area, &seen);
+        }
         return;
     }
     const backdrop *b = back_find(p, t->mask ? t->mask : t->image);
@@ -3705,21 +3791,27 @@ static void draw_back(page *p, HDC dc, const node *n, const trim *t, const RECT 
     if (t->mask) {                      /* in the middle, whatever it says */
         const int fit = SMALLER(tw, w);
         th = LARGER(1, (int)((int64_t)th * fit / tw));
-        picture_draw(dc, q, area->left + (w - fit) / 2, area->top + (h - th) / 2, fit, th,
+        paint_picture(dc, q, area->left + (w - fit) / 2, area->top + (h - th) / 2, fit, th,
                      box_of(p, n)->back | PICTURE_TINT, back);
         return;
     }
     const int x = area->left + length_px(t->back_x, 0, 0) + share(t->back_x.pct, w - tw),
               y = area->top + length_px(t->back_y, 0, 0) + share(t->back_y.pct, h - th);
-    const int saved = SaveDC(dc);
-    IntersectClipRect(dc, area->left, area->top, area->right, area->bottom);
-    if (t->repeat)
-        picture_tile(dc, q, &seen, x, y, tw, th, t->repeat & 1, t->repeat & 2, s->colour, back);
-    else
-        picture_draw(dc, q, x, y, tw, th, s->colour, back);
-    RestoreDC(dc, saved);
+    if (dc) {
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, area->left, area->top, area->right, area->bottom);
+        if (t->repeat)
+            picture_tile(dc, q, &seen, x, y, tw, th, t->repeat & 1, t->repeat & 2, s->colour, back);
+        else
+            picture_draw(dc, q, x, y, tw, th, s->colour, back);
+        RestoreDC(dc, saved);
+    } else {
+        note_at(area->left, area->top, w, h);
+        note(t->repeat);
+        paint_picture(dc, q, x, y, tw, th, s->colour, back);
+    }
     if (t->veil)
-        veil_draw(dc, t->veil, area, &seen);
+        paint_veil(dc, t->veil, area, &seen);
 }
 
 static void turned_fill(HDC dc, const RECT *all, int turn, int x, int y, int w, int h, COLORREF c)
@@ -3729,6 +3821,12 @@ static void turned_fill(HDC dc, const RECT *all, int turn, int x, int y, int w, 
     POINT at[4];
     if (w <= 0 || h <= 0)
         return;
+    if (!dc) {
+        note((uint32_t)turn);
+        note_at(all->left, all->top, all->right, all->bottom);
+        fill(dc, x, y, w, h, c);
+        return;
+    }
     for (int i = 0; i < 4; i++) {
         const float dx = (float)(x + (i == 1 || i == 2 ? w : 0)) - mx, dy = (float)(y + (i > 1 ? h : 0)) - my;
         const float to_x = mx + dx * k - dy * s, to_y = my + dx * s + dy * k;
@@ -3785,7 +3883,7 @@ static void draw_box(page *p, HDC dc, const place *at, int x, int y, const RECT 
         if (t->see) {
             RECT seen;
             if (IntersectRect(&seen, &area, clip))
-                veil_draw(dc, (uint32_t)t->see << 24 | b->back, &area, &seen);
+                paint_veil(dc, (uint32_t)t->see << 24 | b->back, &area, &seen);
         } else if (!round.any) {
             fill(dc, x, y, w, h, b->back);
         } else if (thick) {
@@ -3844,11 +3942,15 @@ static void draw_image(page *p, HDC dc, const place *at, int x, int y)
                 const bool wide = (float)h * ratio > (float)w;
                 w = wide == (t->object_fit == FIT_COVER) ? by_ratio(at->h, ratio) : at->w;
                 h = wide == (t->object_fit == FIT_COVER) ? at->h : by_ratio(at->w, 1 / ratio);
-                saved = SaveDC(dc);
-                IntersectClipRect(dc, x, y, x + at->w, y + at->h);
+                if (dc) {
+                    saved = SaveDC(dc);
+                    IntersectClipRect(dc, x, y, x + at->w, y + at->h);
+                } else {
+                    note_at(x, y, at->w, at->h);
+                }
             }
         }
-        picture_draw(dc, m->pic, x + (at->w - w) * t->object_x / 100, y + (at->h - h) * t->object_y / 100, w, h,
+        paint_picture(dc, m->pic, x + (at->w - w) * t->object_x / 100, y + (at->h - h) * t->object_y / 100, w, h,
                      s->colour,
                      s->back | (s->on & ON_PICTURE ? 0 : (uint32_t)(255 - s->seen) << 24));
         if (saved)
@@ -3948,23 +4050,6 @@ picture *back_picture(const page *p, int i, int *y)
 
 void back_set(page *p, int i, picture *pic) { p->backs[i].pic = pic; }
 
-bool back_place(const page *p, int i, uint32_t *from, RECT *r)
-{
-    for (; *from < p->count; ++*from) {
-        const place *at = &p->places[*from];
-        if (at->kind != P_BACK || at->style >= p->box_count)
-            continue;
-        const trim *t = trim_of(p, &p->boxes[at->style]);
-        if ((t->mask ? t->mask : t->image) != p->backs[i].image)
-            continue;
-        const RECT all = { at->x, at->y, at->x + at->w, at->y + at->h };
-        *r = all;
-        ++*from;
-        return true;
-    }
-    return false;
-}
-
 static node *link_of(const node *n)
 {
     for (; n; n = n->parent)
@@ -4052,8 +4137,7 @@ static void draw_text(const page *p, HDC dc, const place *at, int x, int y)
     const style *s = &p->styles[at->style];
     const face *c = face_with(s);
     const COLORREF colour = ink(s);
-    SetTextColor(dc, colour);
-    SelectObject(dc, c->font);
+    pen(dc, c, colour);
     text_out(dc, c, x, y, at->text, at->len);
     if (at->extra)
         text_out(dc, c, x + text_width(c, at->text, at->len), y, "...", 3);
@@ -4068,84 +4152,132 @@ static void draw_text(const page *p, HDC dc, const place *at, int x, int y)
         const int fx = x + text_width(c, at->text, (uint32_t)(from - at->text)),
                   fw = text_width(c, from, (uint32_t)(to - from));
         fill(dc, fx, y, fw, c->height, RGB(0, 0, 128));
-        SetTextColor(dc, WHITE);
-        SelectObject(dc, c->font);
+        pen(dc, c, WHITE);
         text_out(dc, c, fx, y, from, (uint32_t)(to - from));
     }
 }
 
-void page_draw(page *p, HDC dc, const RECT *clip, int from_x, int from_y)
+static void draw_place(page *p, HDC dc, const place *at, int x, int y, const RECT *clip)
 {
-    const int top = clip->top + from_y, bottom = clip->bottom + from_y,
-              left = clip->left + from_x, right = clip->right + from_x;
-    const HGDIOBJ old = SelectObject(dc, GetStockObject(ANSI_VAR_FONT));
-    measuring = dc;
-    SetBkMode(dc, TRANSPARENT);
-    for (uint32_t i = 0; i < p->count; i++) {
+    switch (at->kind) {
+    case P_TEXT:
+        draw_text(p, dc, at, x, y);
+        break;
+    case P_MARKER: {
+        char text[16];
+        const face *c = face_with(&p->styles[at->style]);
+        const int wide = text_width(c, text, marker_text(p, at->n, text, sizeof(text)));
+        put_label(dc, c, text, x + at->w - wide, y, wide, ink(&p->styles[at->style]));
+        break;
+    }
+    case P_BACK:
+        draw_box(p, dc, at, x, y, clip);
+        break;
+    case P_LABEL:
+        draw_link(p, dc, at, x, y);
+        break;
+    case P_BULLET: {
+        const COLORREF c = ink(&p->styles[at->style]);
+        if (at->extra == 2) {
+            fill(dc, x, y, 5, 5, c);
+            break;
+        }
+        fill(dc, x + 1, y, 3, 5, c);
+        fill(dc, x, y + 1, 5, 3, c);
+        if (at->extra)
+            fill(dc, x + 1, y + 1, 3, 3, p->styles[at->style].back);
+        break;
+    }
+    case P_IMAGE:
+        draw_image(p, dc, at, x, y);
+        break;
+    case P_FIELD:
+        draw_field(p, dc, at, x, y);
+        break;
+    default:
+        break;
+    }
+    if (p->focus && active_node(at) == p->focus && (at->kind == P_BACK) == is(p->focus, N_button)) {
+        const int in = at->kind == P_BACK ? -3 : 1;
+        const RECT r = { x - in, y - in, x + at->w + in, y + at->h + in };
+        if (dc) {
+            SetTextColor(dc, BLACK);
+            SetBkColor(dc, WHITE);
+            DrawFocusRect(dc, &r);
+        } else {
+            note_at(r.left, r.top, r.right, r.bottom);
+        }
+    }
+}
+
+/* The next place, from i on, that `in` (of the page) has something of */
+static uint32_t next_seen(page *p, uint32_t i, const RECT *in)
+{
+    for (; i < p->count; i++) {
         const place *at = &p->places[i];
-        if (!(i % BAND) && (p->bands[i / BAND].top >= bottom || p->bands[i / BAND].bottom <= top - 4)) {
+        const band *b = &p->bands[i / BAND];
+        if (!(i % BAND) && (b->top >= in->bottom || b->bottom <= in->top - 4)) {
             i += BAND - 1;
             continue;
         }
-        if (at->y >= bottom + 4 || at->y + at->h <= top - 4 || at->x >= right + 4 ||
-            at->x + at->w <= left - 4 || is_hidden(p, at))
-            continue;
-        const int x = at->x - from_x, y = at->y - from_y;
+        if (at->y < in->bottom + 4 && at->y + at->h > in->top - 4 && at->x < in->right + 4 &&
+            at->x + at->w > in->left - 4 && !is_hidden(p, at))
+            return i;
+    }
+    return p->count;
+}
+
+void page_draw(page *p, HDC dc, const RECT *clip, int from_x, int from_y)
+{
+    const RECT in = { clip->left + from_x, clip->top + from_y, clip->right + from_x, clip->bottom + from_y };
+    const HGDIOBJ old = SelectObject(dc, GetStockObject(ANSI_VAR_FONT));
+    measuring = dc;
+    SetBkMode(dc, TRANSPARENT);
+    for (uint32_t i = 0; (i = next_seen(p, i, &in)) < p->count; i++) {
+        const place *at = &p->places[i];
         int saved = 0;
         if (at->clip) {
             const RECT *c = &p->clips[at->clip];
             saved = SaveDC(dc);
             IntersectClipRect(dc, c->left - from_x, c->top - from_y, c->right - from_x, c->bottom - from_y);
         }
-        switch (at->kind) {
-        case P_TEXT:
-            draw_text(p, dc, at, x, y);
-            break;
-        case P_MARKER: {
-            char text[16];
-            const face *c = face_with(&p->styles[at->style]);
-            const int wide = text_width(c, text, marker_text(p, at->n, text, sizeof(text)));
-            put_label(dc, c, text, x + at->w - wide, y, wide, ink(&p->styles[at->style]));
-            break;
-        }
-        case P_BACK:
-            draw_box(p, dc, at, x, y, clip);
-            break;
-        case P_LABEL:
-            draw_link(p, dc, at, x, y);
-            break;
-        case P_BULLET: {
-            const COLORREF c = ink(&p->styles[at->style]);
-            if (at->extra == 2) {
-                fill(dc, x, y, 5, 5, c);
-                break;
-            }
-            fill(dc, x + 1, y, 3, 5, c);
-            fill(dc, x, y + 1, 5, 3, c);
-            if (at->extra)
-                fill(dc, x + 1, y + 1, 3, 3, p->styles[at->style].back);
-            break;
-        }
-        case P_IMAGE:
-            draw_image(p, dc, at, x, y);
-            break;
-        case P_FIELD:
-            draw_field(p, dc, at, x, y);
-            break;
-        default:
-            break;
-        }
-        if (p->focus && active_node(at) == p->focus && (at->kind == P_BACK) == is(p->focus, N_button)) {
-            const int in = at->kind == P_BACK ? -3 : 1;
-            const RECT r = { x - in, y - in, x + at->w + in, y + at->h + in };
-            SetTextColor(dc, BLACK);
-            SetBkColor(dc, WHITE);
-            DrawFocusRect(dc, &r);
-        }
+        draw_place(p, dc, at, at->x - from_x, at->y - from_y, clip);
         if (saved)
             RestoreDC(dc, saved);
     }
     SelectObject(dc, old);
+    measuring = 0;
+}
+
+void page_sums(page *p, HDC dc, int w, int h, int from_x, int from_y, uint32_t *sums)
+{
+    const RECT view = { 0, 0, w, h }, in = { from_x, from_y, from_x + w, from_y + h };
+    const int across = (w + TILE_W - 1) / TILE_W, down = (h + TILE_H - 1) / TILE_H;
+    for (int i = 0; i < across * down; i++)
+        sums[i] = colours_solid(page_back(p)) + 1;
+    measuring = dc;
+    for (uint32_t i = 0; (i = next_seen(p, i, &in)) < p->count; i++) {
+        const place *at = &p->places[i];
+        const int x = at->x - from_x, y = at->y - from_y;
+        RECT r = { x - 4, y - 4, x + at->w + 4, y + at->h + 4 };
+        sum = 2166136261u;
+        if (at->clip) {
+            RECT c = p->clips[at->clip];
+            OffsetRect(&c, -from_x, -from_y);
+            note_at(c.left, c.top, c.right, c.bottom);
+            IntersectRect(&r, &r, &c);
+        }
+        if (!IntersectRect(&r, &r, &view))
+            continue;
+        note(at->kind);
+        draw_place(p, 0, at, x, y, &view);
+        for (int ty = r.top / TILE_H; ty * TILE_H < r.bottom; ty++)
+            for (int tx = r.left / TILE_W; tx * TILE_W < r.right; tx++) {
+                uint32_t *const to = &sums[ty * across + tx];
+                *to = (*to ^ sum) * 16777619u;
+                *to = *to ? *to : 1;
+            }
+    }
     measuring = 0;
 }
 
@@ -4196,31 +4328,44 @@ bool node_hand(const page *p, const node *n)
     return n && n->type == ELEMENT && style_of(p, n)->flags & S_POINTER;
 }
 
+/* Where a link or field begins. There can be others between its places: each
+ * is gone to once, where it begins. */
+static int64_t first_place(page *p, const node *n)
+{
+    for (uint32_t i = 0; i < p->count; i++)
+        if (active_node(&p->places[i]) == n && !is_hidden(p, &p->places[i]))
+            return i;
+    return -1;
+}
+
 bool page_focus(page *p, int dir, int from, target *t)
 {
-    int64_t i = dir > 0 ? 0 : (int64_t)p->count - 1;
-    if (p->focus) {
-        while (i >= 0 && i < p->count && active_node(&p->places[i]) != p->focus)
-            i += dir;
-        if (i < 0 || i >= p->count) {   /* it is no longer there */
-            p->focus = NULL;
-            i = dir > 0 ? 0 : (int64_t)p->count - 1;
-        }
+    int64_t i = p->focus ? first_place(p, p->focus) : -1;
+    if (i < 0) {                        /* none, or it is no longer there */
+        p->focus = NULL;
+        i = dir > 0 ? -1 : (int64_t)p->count;
     }
-    for (; i >= 0 && i < p->count; i += dir) {
+    const node *known = NULL;
+    int64_t begins = -1;                /* the first place of `known` */
+    for (i += dir; i >= 0 && i < p->count; i += dir) {
         const place *at = &p->places[i];
         node *n = is_hidden(p, at) ? NULL : active_node(at);
         if (!n || n == p->focus || (!p->focus && dir > 0 && at->y < from))
             continue;
-        if (dir < 0)                    /* the first place of it */
-            while (i > 0 && active_node(&p->places[i - 1]) == n)
-                at = &p->places[--i];
+        if (n != known) {
+            known = n;
+            begins = first_place(p, n);
+        }
+        if (begins != i)
+            continue;
         p->focus = n;
         target_of(p, at, t);
         return true;
     }
     return false;
 }
+
+bool node_autofocus(const node *n) { return attribute_get(n, N_autofocus) != NULL; }
 
 node *page_focused(const page *p, target *t)
 {

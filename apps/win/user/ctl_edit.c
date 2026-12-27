@@ -7,7 +7,8 @@
  * every 8 average characters or where EM_SETTABSTOPS says; ES_CENTER and
  * ES_RIGHT place wrapped lines; EM_SETRECT gives the text a rectangle of its
  * own until the next WM_SIZE. Cut, copy and paste go through the clipboard;
- * one step of undo (a run of typing is one step), undo again redoes.
+ * one step of undo (a run of typing is one step), undo again redoes. The
+ * same is in its own menu: the Menu key, the right button in the 95 look.
  *
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
@@ -804,6 +805,44 @@ static int scroll_by(HWND h, wedit *e, int lines, int dx)
     return e->top - old;
 }
 
+/* Its own menu at a point of the screen; -1, -1: from the keyboard, below the
+ * caret. The choice is a message, as from a program's Edit menu. */
+static void context_menu(HWND h, wedit *e, int x, int y)
+{
+    static const struct { const char *text; WORD msg; } item[] = {
+        { "&Undo", WM_UNDO }, { NULL, 0 }, { "Cu&t", WM_CUT }, { "&Copy", WM_COPY }, { "&Paste", WM_PASTE },
+        { "&Delete", WM_CLEAR }, { NULL, 0 }, { "Select &All", EM_SETSEL }
+    };
+    const int ro = (estyle(h) & ES_READONLY) != 0, some = smin(e) != smax(e), seen = !e->pwchar;
+    const HMENU m = CreatePopupMenu();
+    if (!m)
+        return;
+    if (GetFocus() != h)
+        SetFocus(h);
+    for (int i = 0; i < (int)(sizeof(item) / sizeof(item[0])); i++) {
+        const WORD id = item[i].msg;
+        const int on = id == WM_UNDO ? e->u_valid && !ro : id == WM_CUT ? some && seen && !ro :
+                       id == WM_COPY ? some && seen : id == WM_CLEAR ? some && !ro :
+                       id == WM_PASTE ? !ro && IsClipboardFormatAvailable(CF_TEXT) : e->len > 0;
+        AppendMenu(m, item[i].text ? on ? MF_STRING : MF_STRING | MF_GRAYED : MF_SEPARATOR, id, item[i].text);
+    }
+    if (x == -1 && y == -1) {
+        RECT rc;
+        POINT p;
+        GetClientRect(h, &rc);
+        pos_to_xy(h, 0, e, e->caret, &x, &y);
+        p.x = x < rc.left ? rc.left : x > rc.right ? rc.right : x;
+        p.y = y + e->lh < rc.top ? rc.top : y + e->lh > rc.bottom ? rc.bottom : y + e->lh;
+        ClientToScreen(h, &p);
+        x = p.x;
+        y = p.y;
+    }
+    const UINT chosen = (UINT)TrackPopupMenu(m, TPM_RETURNCMD, x, y, 0, h, NULL);
+    DestroyMenu(m);
+    if (chosen && IsWindow(h))
+        SendMessage(h, chosen, 0, chosen == EM_SETSEL ? MAKELPARAM(0, -1) : 0);
+}
+
 /* ---------------------------------------------------------------- window procedure */
 
 LRESULT CALLBACK user_edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -1162,6 +1201,10 @@ LRESULT CALLBACK user_edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             replace_sel(h, e, "", 0);
             changed(h, e);
         }
+        return 0;
+    case WM_CONTEXTMENU:
+        if (e)
+            context_menu(h, e, (int16_t)LOWORD(lp), (int16_t)HIWORD(lp));
         return 0;
     case WM_SYSKEYDOWN:
         if (e && wp == VK_BACK) {      /* Alt+Backspace: undo */
