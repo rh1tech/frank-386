@@ -864,6 +864,7 @@ UINT    WINAPI GetDriveType(int drive);     /* 0 = A: */
 #define DRIVE_REMOVABLE 2
 #define DRIVE_FIXED     3
 #define DRIVE_REMOTE    4
+#define DRIVE_CDROM     5               /* Win32's; a Win16 program has 4 */
 UINT    WINAPI GetSystemDirectory(LPSTR buf, UINT size);
 
 /* ---------------------------------------------------------------- files */

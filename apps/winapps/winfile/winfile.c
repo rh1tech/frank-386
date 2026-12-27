@@ -576,6 +576,17 @@ static void line(HDC dc, int x0, int y0, int x1, int y1)
     LineTo(dc, x1, y1);
 }
 
+/* a CD, 10 x 10 */
+static void disc(HDC dc, int x, int y)
+{
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(WHITE_BRUSH));
+    HGDIOBJ op = SelectObject(dc, GetStockObject(BLACK_PEN));
+    Ellipse(dc, x, y, x + 10, y + 10);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    PatBlt(dc, x + 4, y + 4, 2, 2, BLACKNESS);
+}
+
 enum { G_FOLDER, G_OPEN, G_UP, G_PROGRAM, G_DOC, G_FILE };
 
 static void glyph(HDC dc, int x, int y, int g)
@@ -773,7 +784,10 @@ static void paint_drives(HWND h, fmwin *fw, HDC dc)
         COLORREF body = t == DRIVE_REMOVABLE ? RGB(192, 192, 192) : t == DRIVE_REMOTE ? RGB(0, 128, 128)
                                                                                        : RGB(128, 128, 128);
         box(dc, x, y + 2, x + 18, y + 11, body);
-        line(dc, x + 3, y + 8, x + 8, y + 8);
+        if (t == DRIVE_CDROM)
+            disc(dc, x + 4, y - 1);
+        else
+            line(dc, x + 3, y + 8, x + 8, y + 8);
         char l[2] = { (char)('a' + d), 0 };
         SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
         TextOut(dc, x + 21, (drive_h - line_h) / 2, l, 1);
@@ -1681,7 +1695,8 @@ static BOOL CALLBACK DriveProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             if (!t)
                 continue;
             char s[32];
-            wsprintf(s, "%c:  %s", 'A' + d, t == DRIVE_REMOVABLE ? "removable" : t == DRIVE_REMOTE ? "network" : "fixed");
+            wsprintf(s, "%c:  %s", 'A' + d, t == DRIVE_REMOVABLE ? "removable" : t == DRIVE_REMOTE ? "network" :
+                     t == DRIVE_CDROM ? "CD-ROM" : "fixed");
             int i = (int)SendMessage(lb, LB_ADDSTRING, 0, (LPARAM)(intptr_t)s);
             if (d == drive_pick)
                 SendMessage(lb, LB_SETCURSEL, (WPARAM)i, 0);

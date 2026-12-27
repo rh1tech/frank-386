@@ -472,6 +472,10 @@ static BOOL write_profile(const char *section, const char *key, const char *valu
         put(out, &o, "\r\n", 2);
     }
     out[o] = 0;
+    if (cache_text && o == len && !memcmp(out, text, (size_t)o)) {
+        win_free(out);                              /* as it is: no write to the card */
+        return TRUE;
+    }
 
     FILE *f = fopen(cache_path, "wb");
     int ok = f && (int)fwrite(out, 1, (size_t)o, f) == o;

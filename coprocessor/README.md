@@ -891,6 +891,11 @@ was reported in the captured benchmark round.
   (not only as the loading ends), the pointer's smoothness, a click made
   between two polls, sound during file reads (now by 4 KB pieces,
   `dos_set_io_service()`).
+- [ ] Try on a board: a setup program that makes its group by DDE under
+  PROG98 and under the Program Manager (Mind Games from the CD, started from
+  File Manager, that closed meanwhile); the CD-ROM as such in File Manager
+  and My Computer, no letters without a drive (needs the firmware's DOS of
+  the same version).
 - [ ] A busy program's menu bar, scroll bars and MDI child windows still
   wait until it looks at its messages.
 - [ ] A click on a minimized program's icon does not open its system menu

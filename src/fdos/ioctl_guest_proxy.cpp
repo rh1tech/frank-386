@@ -95,8 +95,7 @@ extern "C" UWORD fdos_ioctl_dhdr_attr(dos_far_ptr p)
 
 extern "C" BOOL fdos_ioctl_cds_flags(unsigned drive, UWORD *flags)
 {
-    dos_far_ptr base;
-    UBYTE last;
+    dos_far_ptr entry;
 
     if (drive == 0)
         drive = (unsigned)fdos_ioctl_default_drive() + 1u;
@@ -104,12 +103,13 @@ extern "C" BOOL fdos_ioctl_cds_flags(unsigned drive, UWORD *flags)
         return FALSE;
     --drive;
 
-    last = pload8(lol_linear() + offsetof(lol, lastdrive));
-    base = far_load(lol_linear() + offsetof(lol, CDSp));
-    if (drive >= last || far_is_null(base))
+    /* a letter up to LASTDRIVE with nothing on it has a CDS too: not valid,
+       no drive (get_cds1() of the original) */
+    entry = get_cds(drive);
+    if (far_is_null(entry))
         return FALSE;
 
-    *flags = pload16(far_linear(base) + (uint32_t)drive * sizeof(cds) + offsetof(cds, cdsFlags));
+    *flags = pload16(far_linear(entry) + offsetof(cds, cdsFlags));
     return TRUE;
 }
 

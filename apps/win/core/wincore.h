@@ -495,6 +495,7 @@ void   task_init(void);
 wtask *task_current(void);
 int     task_in_send_message(void);
 wtask *task_set_dispatch_owner(wtask *owner); /* returns previous owner */
+void   task_lend(wtask *owner, int n);      /* SendMessage's: see wtask's lent */
 wtask *task_kernel(void);
 BOOL   task_ne_image_in_use(LPCSTR absolute_path);
 HTASK  task_next(HTASK h);                  /* 0: the first; 0 after the last */
@@ -573,6 +574,7 @@ int    win_file_getcwd(int drive, LPSTR out, int size);
 extern int win_exec_keep_dir;              /* WinExec: the caller's directory, not the program's; once */
 BOOL   win_file_chdir(LPCSTR path);
 int    win_file_drive(int set);
+void   win_file_mscdex(uint16_t *ax, uint16_t *bx, uint16_t *cx);
 int    win_file_attr(LPCSTR path, int set, UINT attr);
 BOOL   win_file_time(HFILE f, int set, WORD *date, WORD *time_);
 int    win_file_environment(char *buf, int size);

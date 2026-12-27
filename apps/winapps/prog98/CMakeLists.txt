@@ -29,4 +29,4 @@ win_app(PROG98 prog98.c p98bar.c p98menu.c p98fold.c p98file.c p98link.c ../prog
     DESCRIPTION "PROG98"
     ICON prog98.icon computer.icon folder.icon document.icon program.icon drive.icon floppy.icon
          programs.icon docs.icon settings.icon help.icon run.icon shutdown.icon taskbar.icon
-         start.icon ../control/volume.icon recycle.icon recyfull.icon arrow.icon)
+         start.icon ../control/volume.icon recycle.icon recyfull.icon arrow.icon cdrom.icon)

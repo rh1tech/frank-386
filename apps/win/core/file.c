@@ -804,8 +804,45 @@ int WINAPI GetCurrentDirectoryN(LPSTR buf, int size)
     return win_file_getcwd(0, buf, size);
 }
 
-/* KERNEL: 0 no such drive, DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_REMOTE
- * (drive 0 is A:). */
+/* INT 2Fh 15xxh, MSCDEX's (SHSUCDX's), what there is without a buffer: 1500h
+ * the number of CD-ROM drives (BX) and the first (CX), 150Bh whether CX is
+ * one, 150Ch the version. The registers as without anyone to answer
+ * otherwise. */
+void win_file_mscdex(uint16_t *ax, uint16_t *bx, uint16_t *cx)
+{
+#ifndef FILE_HOST
+    union REGS r = { 0 };
+    r.w.ax = *ax;
+    r.w.bx = *bx;
+    r.w.cx = *cx;
+    int386(0x2F, &r, &r);
+    *ax = r.w.ax;
+    *bx = r.w.bx;
+    *cx = r.w.cx;
+#else
+    if (*ax == 0x1500)
+        *bx = 0;
+    (void)cx;
+#endif
+}
+
+#ifndef FILE_HOST
+static int is_cdrom(int drive)
+{
+    uint16_t ax = 0x1500, bx = 0, cx = 0;
+    win_file_mscdex(&ax, &bx, &cx);
+    if (!bx)
+        return 0;
+    ax = 0x150B;
+    bx = 0;
+    cx = (uint16_t)drive;
+    win_file_mscdex(&ax, &bx, &cx);
+    return bx == 0xADAD && ax != 0;
+}
+#endif
+
+/* KERNEL: 0 no such drive, DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_REMOTE,
+ * DRIVE_CDROM (drive 0 is A:). */
 UINT WINAPI GetDriveType(int drive)
 {
 #ifdef FILE_HOST
@@ -822,8 +859,8 @@ UINT WINAPI GetDriveType(int drive)
      * that the drive exists, much less that it has fixed media. */
     if (r.x.cflag && r.w.ax == 0x0f)    /* invalid drive */
         return 0;
-    if (!r.x.cflag && (r.w.dx & 0x1000))
-        return DRIVE_REMOTE;
+    if (!r.x.cflag && (r.w.dx & 0x1000))    /* a CD-ROM's is as the network's to DOS */
+        return is_cdrom(drive) ? DRIVE_CDROM : DRIVE_REMOTE;
     memset(&r, 0, sizeof(r));
     r.w.ax = 0x4408;                        /* removable media? */
     r.h.bl = (uint8_t)(drive + 1);

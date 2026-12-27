@@ -16,6 +16,10 @@ OWLOAD: a window whose program, when it is clicked, does not look at its
     and its window painted): what is done to its frame meanwhile, and that
     WM_SIZE, WM_MOVE and WM_PAINT come after that: "early 0"
 
+OWSETUP: a setup program as many of 1992-95: a group and its items made
+    through DDE's messages, sent to the Program Manager; that activates the
+    group's window, and this program yields in its WM_NCACTIVATE: "done 5"
+
 OWWIN: a window of its own class: painting, clicks counted, closing; the
     exit code is the number of clicks
 
@@ -415,6 +419,156 @@ PROGRAMS = {
             '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
             '00000000000000000000000000000000000000000000000000000000000000000000e701e701000000000000'
             '00000000000000000000000000000000000000000000000000000000'
+        )),
+    'OWSETUP': (
+        # wcl -bt=windows -l=windows -ms owsetup.c
+        # #include <windows.h>
+        # #include <dde.h>
+        #
+        # /* A setup program as many of 1992-95: its group and items through DDE's
+        #  * messages to the Program Manager, sent, not posted. The group's window
+        #  * takes the activation from this one while the message is being sent: that
+        #  * comes back here (WM_NCACTIVATE), and this program yields there. */
+        # static HWND shell;
+        # static int  acks, yields;
+        #
+        # LRESULT CALLBACK __export WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+        # {
+        #     PAINTSTRUCT ps;
+        #     char s[60];
+        #
+        #     switch (m) {
+        #     case WM_DDE_ACK:
+        #         if (!shell)
+        #             shell = (HWND)wp;
+        #         else
+        #             acks += (LOWORD(lp) & 0x8000) != 0;
+        #         return 0;
+        #     case WM_NCACTIVATE:
+        #         if (shell) {
+        #             PostMessage(HWND_BROADCAST, WM_NULL, 0, 0L);    /* work for the others */
+        #             Yield();
+        #             yields++;
+        #         }
+        #         break;
+        #     case WM_PAINT:
+        #         BeginPaint(w, &ps);
+        #         TextOut(ps.hdc, 10, 4, s, wsprintf(s, "done %d, yields %s", acks, (LPSTR)(yields ? "yes" : "no")));
+        #         EndPaint(w, &ps);
+        #         return 0;
+        #     case WM_DESTROY:
+        #         PostQuitMessage(0);
+        #         return 0;
+        #     }
+        #     return DefWindowProc(w, m, wp, lp);
+        # }
+        #
+        # static void execute(HWND w, LPCSTR cmd)
+        # {
+        #     HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE, lstrlen(cmd) + 1);
+        #     lstrcpy(GlobalLock(h), cmd);
+        #     GlobalUnlock(h);
+        #     SendMessage(shell, WM_DDE_EXECUTE, (WPARAM)w, MAKELONG(0, h));
+        #     GlobalFree(h);
+        # }
+        #
+        # int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR line, int show)
+        # {
+        #     WNDCLASS c;
+        #     MSG m;
+        #     HWND w;
+        #     ATOM a = GlobalAddAtom("PROGMAN");
+        #
+        #     c.style = 0;
+        #     c.lpfnWndProc = WndProc;
+        #     c.cbClsExtra = c.cbWndExtra = 0;
+        #     c.hInstance = inst;
+        #     c.hIcon = 0;
+        #     c.hCursor = LoadCursor(0, IDC_ARROW);
+        #     c.hbrBackground = COLOR_WINDOW + 1;
+        #     c.lpszMenuName = 0;
+        #     c.lpszClassName = "OwSetup";
+        #     RegisterClass(&c);
+        #     w = CreateWindow("OwSetup", "OWSETUP", WS_OVERLAPPEDWINDOW, 0, 316, 220, 52, 0, 0, inst, 0);
+        #     ShowWindow(w, show);
+        #     UpdateWindow(w);
+        #     SendMessage(HWND_BROADCAST, WM_DDE_INITIATE, (WPARAM)w, MAKELONG(a, a));
+        #     GlobalDeleteAtom(a);
+        #     if (shell) {
+        #         execute(w, "[CreateGroup(\"Setup Test\",TEST.GRP)]");
+        #         execute(w, "[ShowGroup(\"Setup Test\",1)]");
+        #         execute(w, "[AddItem(NOTEPAD.EXE, One)]");
+        #         execute(w, "[AddItem(CLOCK.EXE, Two)][AddItem(CALC.EXE, Three)]");
+        #         execute(w, "[DeleteItem(One)]");
+        #         PostMessage(shell, WM_DDE_TERMINATE, (WPARAM)w, 0L);
+        #     }
+        #     InvalidateRect(w, 0, TRUE);
+        #     while (GetMessage(&m, 0, 0, 0)) {
+        #         TranslateMessage(&m);
+        #         DispatchMessage(&m);
+        #     }
+        #     return m.wParam;
+        # }
+        bytes.fromhex(
+            '4d5a80000100000004000000ffff0000b8000000000000004000000000000000000000000000000000000000'
+            '00000000000000000000000000000000800000000e1fba0e00b409cd21b8014ccd2154686973206973206120'
+            '57696e646f77732031362d6269742065786563757461626c650d0a240000000000000000000000004e450501'
+            '7c000700000000000203020000040020f202010000000200020003000f0040005000500065006b0003010000'
+            '000001000000020000000000000000038900ec05400dec051404da01410ce001074f57534554555000000757'
+            '4e4450524f43010000010006000d00000455534552064b45524e454c03474449010129080000000b6f777365'
+            '7475702e657865000000ccebfd90909090001e5890455589e51e8ed8b87600e8a702565783ec5c8b760c8b7e'
+            '0e83fe0f7211766181fee403741181fe86007432e9b20083fe02744be9aa00833ede010075088b460aa3de01'
+            'eb11f64607807405b80100eb0231c00106dc0131c031d2e99300833ede01007418b8ffff5031c0505050509a'
+            'ffff00009affff0000ff06da01eb62eb55578d56da1e529affff0000ff76dab80a0050b80400508d569e1e52'
+            '833eda01007405b81000eb03b814001e50ff36dc011eb81700508d569e1e529affff000083c40e509affff00'
+            '00578d56da1e529affff0000eb8131c0509affff0000e976ff5756ff760aff7608ff76069affff00008d66fa'
+            '5f5e1f5d4dca0a005589e550b81800e8af015852565783ec025089df894ef8b802205051539affff00004099'
+            '52509affff000089c6509affff00005250ff76f8579affff0000569affff0000ff36de01b8e80350ff76f656'
+            '31c0509affff0000569affff00008d66fa5f5e5a5dc35589e5b85400e84a01565783ec2e8b760c1eb82a0050'
+            '9affff000089c7c746ce0000c746d0ffffc746d2ffff31c08946d68946d48976d88946da5050b8007f509aff'
+            'ff00008946dcc746de060031c08946e08946e2c746e432008c5ee68d56ce1e529affff00001eb83200501eb8'
+            '3a0050b8cf005031c05050b83c0150b8dc0050b834005031c050505650509affff000089c68946fa50ff7604'
+            '9affff0000569affff0000b8ffff50b8e003505689f857509affff0000579affff0000833ede01007444bb42'
+            '008cd989f0e8ccfebb67008cd989f0e8c2febb83008cd989f0e8b8febb9f008cd989f0e8aefebbd3008cd989'
+            'f0e8a4feff36de01b8e103505631c050509affff0000ff76fa31c05050b80100509affff00008d56e81e5231'
+            'c05050509affff000085c074168d56e81e529affff00008d56e81e529affff0000ebd78b46ec8d66fc5f5e5d'
+            'c20a00008c16f200c33bc473132bc4f7d83b060a0077068cd03b06f2007401c30e5ab8e102bb0100e9b20153'
+            '7461636b204f766572666c6f77210000eb0203009affff00000bc0750e5033c0ba0f00e86a0258b44ccd218c'
+            '06f800575606535253bee001893613018c1e1501268a078804464384c075f589360a005b2bc0509affff0000'
+            '57579affff0000fc1e07b9e001bfda012bcf32c0f3aab83c04a30f01b8ffffa31101b430cd21a2fa008826fb'
+            '009affff0000a2fc008826fd0086e0a3fe0054583bc475120f01e0a90100740ab001a20001b003a201011ebf'
+            '1b0157b89000509affff0000b81b01893e17018c1e1901b8ff00e86b01e8bafde9f9004f70656e2057617463'
+            '6f6d20432f432b2b31362052756e2d54696d652073797374656d2e20436f7079726967687420286329204f70'
+            '656e20576174636f6d20436f6e7472696275746f727320323030322d323032362e20506f7274696f6e732043'
+            '6f7079726967687420284329205379626173652c20496e632e20313938382d323030322e00c3cb005589e551'
+            '565781ec800089c689df8d9e7aff8cd98ec2268a0484c074173c0d74138d46f939c3730c268a048ec1462688'
+            '0743ebe031c08ec15026c607001e8d9e7aff531eb8e6005031c0509affff000089f8e94400515689c189d6e8'
+            '330185c0750689c889f2eb9889d8e92c0000c3c3535289c3833ed201007404ff16d201ff16ac01baff00b810'
+            '00e8a800ff16ac01ff16ae0189d8e928fe5289c2ff16ac01ff16ae0189d0e918fe5589e5535289c3833f0075'
+            '078d66fc5a5b5dc31eff171febf35589e5535289c38b47028b1785c0750485d274df1eff1f1febd95589e553'
+            '5152565789c11ee813ffbfda0189fabbd40189fe88c839fb7316803f02750583c306ebf23a470172f689de8a'
+            '4701ebef39fe74158d4402803c007508e88affc60402ebcbe89bffebf61f8d66f65f5e5a595b5dc35589e553'
+            '51565789c11ee8bcfe88d5bfda0189fabbda0189fe88c839fb7316803f02750583c306ebf23a470177f689de'
+            '8a4701ebef39fe741c3a6c017305c60402ebd18d4402803c007505e827ffebeee83bffebe91f8d66f85f5eeb'
+            '9f803eb00100750331c0c35250cceb0657564944454fb8010083c404c300250003017a0001006e0003017f00'
+            '02001d0003019200010027000301c6000100a4010301cf00030021000301da00010028000301e40001000600'
+            '0301f70001006b000301240102005a0003012d0102000f000301350102001200030140010200580003014601'
+            '0200130003015a0101006f0003016001020011000301830101000c0105009101010008000200960101000800'
+            '0301ad010100ad000301cf01010039000301f901010029000301070201002a0003010d0201007c0003011f02'
+            '01006f000301250201000d010301700201006e000301800201007d0003018f0201006c0003019d0201007100'
+            '0301a702010072000301f70202005b000301360302001e0003013d0301000500020057030100f20203016803'
+            '0200030003019a030200310003018a040100010000000000050000000000000000000000796573006e6f0064'
+            '6f6e652025642c207969656c64732025730050524f474d414e004f775365747570004f575345545550005b43'
+            '726561746547726f7570282253657475702054657374222c544553542e475250295d005b53686f7747726f75'
+            '70282253657475702054657374222c31295d005b4164644974656d284e4f54455041442e4558452c204f6e65'
+            '295d005b4164644974656d28434c4f434b2e4558452c2054776f295d5b4164644974656d2843414c432e4558'
+            '452c205468726565295d005b44656c6574654974656d284f6e65295d00004f70656e20576174636f6d000000'
+            'ffff00000000000000000000000c000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000ad04ad040000000000000000000000000000000000000000000000000000000000000000'
+            '000000000020ba020000'
         )),
     'OWLOAD': (
         # wcl -bt=windows -l=windows -ms owload.c

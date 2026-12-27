@@ -207,8 +207,8 @@ static uint8_t bcd(unsigned v) { return (uint8_t)((v / 10u % 10u) << 4 | v % 10u
 
 /* INT 2Fh, the multiplex, as Windows 3.1 in 386 enhanced mode answers a
  * program: Windows there (its version GetVersion's), the idle calls, no
- * virtual devices' API, no XMS, no CD-ROM extensions; the rest as without
- * anyone to answer */
+ * virtual devices' API, no XMS, which drives are CD-ROMs; the rest as
+ * without anyone to answer */
 static void multiplex(win_ne_dos_regs *r)
 {
     uint16_t version = (uint16_t)GetVersion();          /* 0A03h: 3.10 */
@@ -233,8 +233,10 @@ static void multiplex(win_ne_dos_regs *r)
     case 0x1686:                        /* in protected mode */
         r->ax = 0;
         break;
-    case 0x1500:                        /* MSCDEX: no drives */
-        r->bx = 0;
+    case 0x1500:                        /* MSCDEX: its drives, one of them, */
+    case 0x150b:                        /* the version */
+    case 0x150c:
+        win_file_mscdex(&r->ax, &r->bx, &r->cx);
         break;
     case 0x4300:                        /* XMS: none for a Windows program */
     case 0x1a00:                        /* ANSI.SYS: none */
