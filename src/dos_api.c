@@ -17,6 +17,7 @@
 #if defined(PICO_RP2350) && PICO_RP2350 && defined(__arm__)
 extern const dos_frank_api *dos_api_frank(void);
 extern const dos_net_api *dos_api_net(void);
+extern const struct dos_js_api *dos_api_js(void);
 extern const struct pmapp_services *dos_api_picomite(void);
 #endif
 #ifdef MURM_EXT_HOST
@@ -578,5 +579,7 @@ unsigned long __in_systable() __aligned(4096) dos_api_table_ptrs[] = {
 #endif
     /* Native API v27 */
     (unsigned long)dos_api_net, /* 126: the network, see apps/api/dos_net.h */
+    /* Native API v28 */
+    (unsigned long)dos_api_js, /* 127: JavaScript, see apps/api/dos_js.h */
     0
 };

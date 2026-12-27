@@ -151,7 +151,8 @@ static int api_request(const dos_net_host *host, const dos_net_request *request,
     static const dos_net_sink own = { call_begin, call_data, call_field };
     struct call c = { .host = host, .request = request, .sink = sink };
     const struct netdrv_shell shell = shell_for(&c);
-    dos_net_request r = *request;
+    dos_net_request r = { 0 };
+    memcpy(&r, request, request->size < sizeof(r) ? request->size : sizeof(r));
     r.fields = call_fields;
     return netdrv_http_get(&shell, &r, &own);
 }
@@ -195,7 +196,9 @@ static const dos_net_api api = {
     .charset_of = html_charset_of,
     .to_unicode = html_to_unicode,
     .utf8_put = html_utf8_put,
-    .utf8_get = html_utf8_get
+    .utf8_get = html_utf8_get,
+    .html_open = html_open,
+    .html_attributes = html_attributes
 };
 
 const dos_net_api *dos_api_net(void) { return &api; }

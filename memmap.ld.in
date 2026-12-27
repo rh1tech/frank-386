@@ -114,6 +114,10 @@ SECTIONS
         *net_api.c.obj(.text* .rodata*)
         *net_api.c.o(.text* .rodata*)
 
+        /* The JavaScript engine, for programs */
+        *js_api.c.obj(.text* .rodata*)
+        *js_api.c.o(.text* .rodata*)
+
         /* JITMODE and JITMEM */
         *jit_shell.c.obj(.text* .rodata*)
         *jit_shell.c.o(.text* .rodata*)

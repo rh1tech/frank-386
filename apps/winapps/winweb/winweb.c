@@ -5,10 +5,14 @@
  *   WINWEB [address or file]
  *
  * One loop, run(), does all that takes long, one thing after another: a page,
- * then its pictures. While it waits for the network it serves the messages,
- * and what the user does then only leaves a wish (`wanted`) and stops the
- * work. So nothing else calls the network, and no page disappears under a
- * window procedure.
+ * its style sheets, its scripts, what they ask for, its pictures. While it
+ * waits for the network it serves the messages, and what the user does then
+ * only leaves a wish (`wanted`) and stops the work. So nothing else calls the
+ * network, and no page disappears under a window procedure.
+ *
+ * Scripts run from that loop, too, or while it waits. The messages are served
+ * while a script runs, but what it could get to know of them, keys and clicks,
+ * is kept until it has ended: kept[], deliver().
  *
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
@@ -27,8 +31,17 @@
 #define MAX_MARKS   40
 #define COPIES_SIZE (1024u * 1024u)     /* pages to go back to without the network */
 #define PICTURES_SIZE (2048u * 1024u)
+#define TEXTS_SIZE  (1536u * 1024u)     /* style sheets, scripts */
 #define MAX_PICTURE (4096u * 1024u)     /* a file */
+#define MAX_TEXT    (2048u * 1024u)
 #define MAX_REFRESHES 5                 /* one after another without the user */
+#define STORE_SIZE  (256u * 1024u)      /* localStorage, sessionStorage of all servers */
+#define LOG_SIZE    8192                /* the messages of the scripts */
+#define FIELDS_SIZE 6000                /* of the head of a request */
+#ifndef WINAPP_STACK                    /* STACK in CMakeLists.txt */
+#define WINAPP_STACK (256u * 1024u)
+#endif
+#define STACK_LEFT  (WINAPP_STACK / 16 * 5)     /* what is not for scripts: a layout may need it */
 
 #define TOOLS       32                  /* the height of the tool bar */
 #define BUTTON      26
@@ -39,7 +52,7 @@ enum {
     IDM_BACK, IDM_FORWARD, IDM_HOME, IDM_STOP, IDM_RELOAD, IDM_SMALL, IDM_MEDIUM, IDM_LARGE,
     IDM_PICTURES, IDM_SET_HOME, IDM_ADD_MARK, IDM_EDIT_MARKS, IDM_KEYS, IDM_ABOUT, IDM_ADDRESS,
     IDM_LINK_OPEN, IDM_LINK_SAVE, IDM_LINK_COPY, IDM_PICTURE_SHOW, IDM_PICTURE_SAVE,
-    IDM_PICTURE_COPY, IDM_MARK = 200
+    IDM_PICTURE_COPY, IDM_STYLES, IDM_SCRIPTS, IDM_MESSAGES, IDM_MARK = 200
 };
 
 enum { ID_ADDRESS = 1, ID_VIEW, ID_EDITOR, ID_CHOICES };
@@ -64,14 +77,16 @@ static UINT find_message;
 static bool closing;                    /* the user wants to end the program */
 static bool stop;                       /* what goes on now */
 static bool working;
-static bool pictures_on = true, pictures_stopped;
+static bool pictures_on = true, styles_on = true, scripts_on = true;
+static bool rest_stopped;               /* nothing more that belongs to this page */
 static int text_size = FONT_MEDIUM;
+static uintptr_t stack_end;             /* the lowest address of it that may be used */
 
 /* ----------------------------------------------------------------- strings */
 
-static bool blank(char c) { return c == ' ' || (c >= 9 && c <= 13); }
+static bool is_blank(char c) { return c == ' ' || (c >= 9 && c <= 13); }
 
-static bool begins(const char *t, const char *with)
+static bool begins(const char *t, const char *with)      /* with: in lower case */
 {
     for (; *with; t++, with++)
         if ((*t >= 'A' && *t <= 'Z' ? *t + 0x20 : *t) != *with)
@@ -101,15 +116,6 @@ static void put(char *to, uint32_t size, const char *t)
 {
     to[0] = 0;
     append(to, size, t);
-}
-
-/* Windows-1251 in UTF-8 */
-static void to_utf8(char *to, uint32_t size, const char *t)
-{
-    char *at = to;
-    for (; *t && at + 5 < to + size; t++)
-        at = net->utf8_put(at, from_ansi(*t));
-    *at = 0;
 }
 
 /* ---------------------------------------------------------- the status line */
@@ -177,6 +183,16 @@ static struct {
     uint32_t next;                      /* when to show the progress again */
     bool transfers;
     int picture, pictures;
+    /* The request that is under way */
+    bool busy;
+    bool with_timers;                   /* those of the page may run meanwhile */
+    bool dropped;                       /* the script does not want it any more */
+    bool foreign;                       /* another server than the page's: no cookies */
+    const char *lines;                  /* a script's: more for the head */
+    char *head;                         /* of the answer: "Name: value\n" ... */
+    uint32_t head_len, head_room;
+    bool heads;                         /* they are wanted */
+    int asked;                          /* a script's request, its number */
 } line;
 
 /* The last line of what the driver has said */
@@ -229,6 +245,10 @@ static void say_progress(void)
     say(t);
 }
 
+static void serve(bool timers);
+static bool leaves(void);
+static void scripts_forget(void);
+
 static int net_wait(void *context)
 {
     (void)context;
@@ -236,7 +256,10 @@ static int net_wait(void *context)
         line.next = GetTickCount() + 400;
         say_progress();
     }
-    return goes_on();
+    if (goes_on())
+        return 1;
+    serve(line.with_timers);
+    return stop || closing || line.dropped || leaves();
 }
 
 static const dos_net_host host = { sizeof(dos_net_host), NULL, net_print, net_wait, NULL };
@@ -284,6 +307,7 @@ typedef struct cookie {
     struct cookie *next;
     char *host, *path, *pair;           /* pair: name=value */
     bool exact, secure;
+    bool hidden;                        /* HttpOnly: not for scripts */
 } cookie;
 
 static cookie *cookies;
@@ -322,11 +346,11 @@ static void cookie_free(cookie *c)
 /* A copy of n characters without the blanks around them */
 static char *piece(const char *t, uint32_t n)
 {
-    while (n && blank(*t)) {
+    while (n && is_blank(*t)) {
         t++;
         n--;
     }
-    while (n && blank(t[n - 1]))
+    while (n && is_blank(t[n - 1]))
         n--;
     char *to = (char *)malloc(n + 1);
     if (to) {
@@ -336,25 +360,45 @@ static char *piece(const char *t, uint32_t n)
     return to;
 }
 
-static int net_field(void *context, const char *url, const char *text)
+/* b.com of a.b.com, b.co.uk of a.b.co.uk */
+static const char *site_of(const char *name)
+{
+    const char *part[3] = { name, name, name };         /* where the last ones begin */
+    for (const char *t = name; *t; t++)
+        if (*t == '.' && t[1]) {
+            part[0] = part[1];
+            part[1] = part[2];
+            part[2] = t + 1;
+        }
+    if (*part[2] >= '0' && *part[2] <= '9')             /* 192.168.1.1 */
+        return name;
+    return strlen(part[2]) == 2 && part[2] - part[1] <= 4 ? part[0] : part[1];
+}
+
+static bool same_site(const char *a, const char *b)
+{
+    char one[128], two[128];
+    host_of(a, one, sizeof(one));
+    host_of(b, two, sizeof(two));
+    return !strcmp(site_of(one), site_of(two));
+}
+
+/* What stands after "Set-Cookie:", or document.cookie= of a script */
+static void cookie_take(const char *url, const char *text, bool script)
 {
     char name[128];
-    (void)context;
-    if (!begins(text, "set-cookie:"))
-        return 1;
     const char *const path = host_of(url, name, sizeof(name));
     if (!path || !name[0])
-        return 1;
+        return;
     cookie *c = (cookie *)calloc(1, sizeof(cookie));
     if (!c)
-        return 1;
+        return;
     cookie_count++;
-    text += 11;
     c->pair = piece(text, until(text, ";"));
     c->exact = true;
     bool dead = false;
     for (text += until(text, ";"); *text == ';'; text += until(text, ";")) {
-        for (text++; blank(*text); text++) {}
+        for (text++; is_blank(*text); text++) {}
         const uint32_t n = until(text, ";");
         if (begins(text, "domain=")) {
             const uint32_t dot = text[7] == '.' ? 8 : 7;
@@ -375,6 +419,8 @@ static int net_field(void *context, const char *url, const char *text)
             c->path = piece(text + 5, n - 5);
         } else if (begins(text, "secure")) {
             c->secure = true;
+        } else if (begins(text, "httponly")) {
+            c->hidden = true;
         } else if (begins(text, "max-age=")) {
             dead = text[8] == '0' || text[8] == '-';
         } else if (begins(text, "expires=") && n > 20) {
@@ -392,9 +438,9 @@ static int net_field(void *context, const char *url, const char *text)
                 last = i;
         c->path = *path == '/' ? piece(path, last) : copy_text("/");
     }
-    if (!c->pair || !c->host || !c->path || !c->pair[0]) {
+    if (!c->pair || !c->host || !c->path || !c->pair[0] || (script && c->hidden)) {
         cookie_free(c);
-        return 1;
+        return;
     }
     /* It replaces the one of the same name */
     const uint32_t n = until(c->pair, "=") + 1;
@@ -402,6 +448,10 @@ static int net_field(void *context, const char *url, const char *text)
         cookie *old = *at;
         if (!strncmp(old->pair, c->pair, n) && !strcmp(old->host, c->host) &&
             !strcmp(old->path, c->path)) {
+            if (script && old->hidden) {
+                cookie_free(c);
+                return;
+            }
             *at = old->next;
             cookie_free(old);
         } else {
@@ -410,7 +460,7 @@ static int net_field(void *context, const char *url, const char *text)
     }
     if (dead) {
         cookie_free(c);
-        return 1;
+        return;
     }
     c->next = cookies;
     cookies = c;
@@ -421,34 +471,78 @@ static int net_field(void *context, const char *url, const char *text)
         cookie_free(*at);
         *at = NULL;
     }
+}
+
+/* "a=b; c=d" of an address: how long */
+static uint32_t cookies_of(const char *url, char *to, uint32_t size, bool script)
+{
+    char name[128];
+    uint32_t used = 0;
+    const char *const path = host_of(url, name, sizeof(name));
+    to[0] = 0;
+    for (const cookie *c = path ? cookies : NULL; c; c = c->next) {
+        const uint32_t n = (uint32_t)strlen(c->pair);
+        if (c->exact ? strcmp(name, c->host) != 0 : !host_in(name, c->host))
+            continue;
+        if ((c->secure && !begins(url, "https:")) || (script && c->hidden) ||
+            (strcmp(c->path, "/") && strncmp(path, c->path, strlen(c->path))) || used + n + 3 > size)
+            continue;
+        if (used) {
+            strcpy(to + used, "; ");
+            used += 2;
+        }
+        strcpy(to + used, c->pair);
+        used += n;
+    }
+    return used;
+}
+
+static int net_field(void *context, const char *url, const char *text)
+{
+    const uint32_t n = (uint32_t)strlen(text);
+    static char from[128];              /* a redirection has a head of its own */
+    (void)context;
+    if (line.heads) {
+        if (strncmp(from, url, sizeof(from) - 1)) {
+            put(from, sizeof(from), url);
+            line.head_len = 0;
+        }
+        if (line.head_len + n + 2 > line.head_room) {
+            char *more = (char *)realloc(line.head, line.head_len + n + 1024);
+            if (!more)
+                return 1;
+            line.head = more;
+            line.head_room = line.head_len + n + 1024;
+        }
+        memcpy(line.head + line.head_len, text, n);
+        line.head_len += n;
+        line.head[line.head_len++] = '\n';
+        line.head[line.head_len] = 0;
+    }
+    if (!line.foreign && begins(text, "set-cookie:"))
+        cookie_take(url, text + 11, false);
     return 1;
 }
 
 static const char *net_fields(void *context, const char *url)
 {
     static char *fields;
-    char name[128];
     uint32_t used = 0;
     (void)context;
-    const char *const path = host_of(url, name, sizeof(name));
-    if (!path || (!fields && !(fields = (char *)malloc(2400))))
-        return NULL;
-    for (const cookie *c = cookies; c; c = c->next) {
-        const uint32_t n = (uint32_t)strlen(c->pair);
-        if (c->exact ? strcmp(name, c->host) != 0 : !host_in(name, c->host))
-            continue;
-        if ((c->secure && !begins(url, "https:")) ||
-            (strcmp(c->path, "/") && strncmp(path, c->path, strlen(c->path))) || used + n + 16 > 2400)
-            continue;
-        strcpy(fields + used, used ? "; " : "Cookie: ");
-        used += used ? 2 : 8;
-        memcpy(fields + used, c->pair, n);
-        used += n;
+    if (!fields && !(fields = (char *)malloc(FIELDS_SIZE)))
+        return line.lines;
+    if (line.lines && strlen(line.lines) < FIELDS_SIZE - 20) {
+        strcpy(fields, line.lines);
+        used = (uint32_t)strlen(fields);
     }
-    if (!used)
-        return NULL;
-    strcpy(fields + used, "\r\n");
-    return fields;
+    if (!line.foreign) {
+        strcpy(fields + used, "Cookie: ");
+        const uint32_t n = cookies_of(url, fields + used + 8, FIELDS_SIZE - used - 12, false);
+        used += n ? n + 8 : 0;
+        strcpy(fields + used, n ? "\r\n" : "");
+        used += n ? 2 : 0;
+    }
+    return used ? fields : NULL;
 }
 
 /* ---------------------------------------------------------------- addresses */
@@ -536,7 +630,7 @@ static bool has_scheme(const char *t)
 /* to: URL_SIZE. False: this is not for a browser to open. */
 static bool resolve(char *to, const char *base, const char *link)
 {
-    while (blank(*link))
+    while (is_blank(*link))
         link++;
     const char *const fragment = link + until(link, "#");
     if (begins(link, "about:") || begins(link, SOURCE_OF)) {
@@ -578,6 +672,7 @@ typedef struct visit {
     int x, y;
     uint32_t id;                        /* of the document: that of its copy */
     uint32_t source_of;                 /* view-source: the document it is of */
+    char *state;                        /* history.pushState(), or NULL */
 } visit;
 
 static visit *visits[MAX_VISITS];
@@ -603,6 +698,7 @@ static struct wish {
     int how;
     bool guessed;                       /* https: the user has typed no scheme */
     bool automatic;                     /* <meta> has asked for it */
+    bool instead;                       /* of the page on display, in the history */
 } wanted;
 
 static page *now;
@@ -611,8 +707,10 @@ static int view_w, view_h;              /* what the window shows; view_w: of the
 static int at_x, at_y, unit = 1;        /* unit: pixels a step of the scroll bar */
 static int refreshes;
 static uint32_t work_count;             /* the time, in pages */
+static bool again;                      /* the page on display once more, from its copy */
 
 static picture *pictures;
+static bool by_script;                  /* what is done now is not the user's wish */
 
 static void visit_free(visit *v)
 {
@@ -620,6 +718,7 @@ static void visit_free(visit *v)
         return;
     free(v->url);
     free(v->body);
+    free(v->state);
     free(v);
 }
 
@@ -692,15 +791,70 @@ static bool picture_drop(void)          /* one that no page on display has */
     return true;
 }
 
+/* Style sheets and scripts: many pages of a server have the same ones */
+typedef struct text {
+    struct text *next;
+    char *url;                          /* that was asked for */
+    char *from;                         /* where it has come from in the end */
+    char *data;                         /* UTF-8, with a 0 at the end */
+    uint32_t len, used;
+} text;
+
+static text *texts;
+
+static void text_free(text *t)
+{
+    free(t->url);
+    free(t->from);
+    free(t->data);
+    free(t);
+}
+
+/* old: only one that the page on display has not had */
+static bool text_drop(bool old)
+{
+    text **oldest = NULL;
+    for (text **t = &texts; *t; t = &(*t)->next)
+        if ((!old || (*t)->used != work_count) && (!oldest || (*t)->used < (*oldest)->used))
+            oldest = t;
+    if (!oldest)
+        return false;
+    text *t = *oldest;
+    *oldest = t->next;
+    text_free(t);
+    return true;
+}
+
+static text *text_find(const char *url)
+{
+    for (text *t = texts; t; t = t->next)
+        if (!strcmp(t->url, url)) {
+            t->used = work_count;
+            return t;
+        }
+    return NULL;
+}
+
+/* Something goes that is only kept in case it is wanted again. False: there is
+ * nothing more. */
+static bool make_room(void)
+{
+    return text_drop(true) || copy_drop() || picture_drop() || js_drop();
+}
+
+static bool leaves(void) { return (wanted.url || wanted.how == CONNECT) && !(now && js_busy(now)); }
+
 static void wish(const char *url, char *body, int how)
 {
+    /* A script goes on if it is its own wish, and if the page stays */
+    const bool goes = now && js_busy(now) && (by_script || how == SAVE || how == CONNECT);
     free(wanted.url);
     free(wanted.body);
     memset(&wanted, 0, sizeof(wanted));
     wanted.url = copy_text(url);
     wanted.body = body;
     wanted.how = how;
-    stop = true;
+    stop = stop || !goes;
     refreshes = 0;
     KillTimer(hmain, 1);
 }
@@ -761,10 +915,10 @@ static void go_typed(const char *text)
 {
     char *url = (char *)malloc(URL_SIZE), *utf8 = (char *)malloc(URL_SIZE);
     char path[260];
-    while (blank(*text))
+    while (is_blank(*text))
         text++;
     put(path, sizeof(path), text);
-    for (uint32_t n = (uint32_t)strlen(path); n && blank(path[n - 1]); )
+    for (uint32_t n = (uint32_t)strlen(path); n && is_blank(path[n - 1]); )
         path[--n] = 0;
     if (!url || !utf8 || !*path) {
         /* nothing to do */
@@ -791,7 +945,7 @@ static void go_typed(const char *text)
         wish(url, NULL, NEW);
     } else {
         to_utf8(utf8, URL_SIZE, text);
-        for (uint32_t n = (uint32_t)strlen(utf8); n && blank(utf8[n - 1]); )
+        for (uint32_t n = (uint32_t)strlen(utf8); n && is_blank(utf8[n - 1]); )
             utf8[--n] = 0;
         const bool scheme = has_scheme(utf8) && find_text(utf8, "://");
         if (scheme || begins(utf8, "about:") || begins(utf8, SOURCE_OF)) {
@@ -847,6 +1001,9 @@ static void work(bool on)
 static int most_y(void) { return now && page_height(now) > view_h ? page_height(now) - view_h : 0; }
 static int most_x(void) { return now && page_width(now) > view_w ? page_width(now) - view_w : 0; }
 
+static bool scrolled, resized;          /* the scripts are to hear of it */
+static char *messages;                  /* of the page's scripts, Windows-1251 */
+
 static void scroll_to(int x, int y)
 {
     x = x > most_x() ? most_x() : x;
@@ -855,6 +1012,7 @@ static void scroll_to(int x, int y)
     y = y < 0 ? 0 : y;
     if (x == at_x && y == at_y)
         return;
+    scrolled = true;
     const int dx = at_x - x, dy = at_y - y;
     at_x = x;
     at_y = y;
@@ -880,7 +1038,7 @@ static void show(void)
     const uint32_t start = GetTickCount();
     const char *const mark = at_y ? page_mark(now, at_y, &below) : NULL;
     HDC dc = GetDC(hview);
-    page_layout(now, dc, view_w > 60 ? view_w : 60);
+    page_layout(now, dc, view_w > 60 ? view_w : 60, view_h);
     ReleaseDC(hview, dc);
     const int marked = mark ? page_marked(now, mark) : -1;
     if (marked >= 0)
@@ -946,54 +1104,94 @@ static void redraw(const RECT *in_page)
 
 /* -------------------------------------------------------- fields being edited */
 
-static node *edited;                    /* the field that heditor or hchoices is for */
 static bool choosing;                   /* by the arrow keys: the list stays open */
+static bool typed;                      /* the page has not got it yet */
+static bool came;                       /* an event: the page has to show its effect now */
+static bool telling;                    /* deliver() is at work: scripts may hear of it */
+static char *typed_from;                /* what was in the field when it was opened */
+
+/* The field gets what is in the window over it. True: that is something new. */
+static bool editor_sync(void)
+{
+    node *const n = now && heditor ? page_edited(now) : NULL;
+    field *f = n ? node_field(n) : NULL;
+    const int size = f ? GetWindowTextLength(heditor) + 1 : 0;
+    char *t = f ? (char *)malloc((size_t)size) : NULL;
+    typed = false;
+    if (!t)
+        return false;
+    GetWindowText(heditor, t, size);
+    const bool other = strcmp(t, field_area(now, f)) != 0;
+    if (other)
+        field_set(now, f, t);
+    free(t);
+    return other;
+}
 
 /* keep: what has been typed, or chosen */
 static void editor_close(bool keep)
 {
-    field *f = edited ? node_field(edited) : NULL;
+    node *const n = now ? page_edited(now) : NULL;
+    field *f = n ? node_field(n) : NULL;        /* NULL: a script has taken it away */
     HWND h = heditor ? heditor : hchoices;
-    if (!h || !f)
+    if (!h)
         return;
-    if (heditor && keep) {
-        const int n = GetWindowTextLength(h) + 1;
-        char *t = (char *)malloc((size_t)n);
-        if (t) {
-            GetWindowText(h, t, n);
-            field_set(f, t);
-            free(t);
-        }
+    bool changed = false, chosen = false;
+    if (!f) {
+        /* only the window goes */
+    } else if (heditor && keep) {
+        editor_sync();
+        changed = typed_from && strcmp(typed_from, field_area(now, f));
+    } else if (heditor) {               /* a script may have got what was typed */
+        if (typed_from && strcmp(typed_from, field_area(now, f)))
+            field_set(now, f, typed_from);
     } else if (hchoices && keep) {
         const int one = f->many ? 0 : (int)SendMessage(h, LB_GETCURSEL, 0, 0);
-        int i = 0;
-        for (option *o = f->options; o; o = o->next, i++)
-            o->chosen = f->many ? SendMessage(h, LB_GETSEL, (WPARAM)i, 0) > 0 : i == one;
+        int count = 0;
+        for (const option *o = field_options(now, f); o; o = o->next)
+            count++;
+        for (int i = 0; i < count; i++) {
+            const bool on = f->many ? SendMessage(h, LB_GETSEL, (WPARAM)i, 0) > 0 : i == one;
+            const option *o = field_options(now, f);
+            for (int k = i; o && k; k--)
+                o = o->next;
+            chosen = chosen || (o && o->f->on != on);
+            if (f->many || on)
+                field_choose(now, f, i, on);
+        }
     }
+    free(typed_from);
+    typed_from = NULL;
+    typed = false;
     heditor = hchoices = 0;             /* its WM_COMMANDs from now on are of no interest */
-    edited = NULL;
+    if (now)
+        page_edit(now, NULL);
     const bool had_focus = GetFocus() == h;
     DestroyWindow(h);
     if (had_focus)
         SetFocus(hview);
     InvalidateRect(hview, NULL, FALSE);
+    if (telling && (changed || chosen))
+        js_tell(now, "change", n, chosen ? n : NULL);   /* a list: "input" as well */
 }
 
-static void editor_open(const target *t)
+static void editor_open(node *n)
 {
-    field *f = node_field(t->field);
-    RECT r = t->rect;
+    field *f = node_field(n);
+    RECT r;
     HWND h;
     editor_close(true);
+    if (field_off(f) || !node_place(now, n, &r))
+        return;
     OffsetRect(&r, -at_x, -at_y);
     int height;
     HDC dc = GetDC(hview);
-    const HFONT font = page_font(dc, now, t->field, &height);
+    const HFONT font = page_font(dc, now, n, &height);
     ReleaseDC(hview, dc);
     if (f->type == FIELD_SELECT) {
         int count = 0, chosen = 0;
-        for (const option *o = f->options; o; o = o->next, count++)
-            if (o->chosen)
+        for (const option *o = field_options(now, f); o; o = o->next, count++)
+            if (o->f->on)
                 chosen = count;
         int top = r.bottom;
         height = (count > 12 ? 12 : count ? count : 1) * (height + 1) + 2;
@@ -1009,11 +1207,11 @@ static void editor_open(const target *t)
         if (!h)
             return;
         SendMessage(h, WM_SETFONT, (WPARAM)font, 0);
-        for (const option *o = f->options; o; o = o->next)
+        for (const option *o = field_options(now, f); o; o = o->next)
             SendMessage(h, LB_ADDSTRING, 0, (LPARAM)(LPCSTR)o->text);
         int i = 0;
-        for (const option *o = f->options; f->many && o; o = o->next, i++)
-            if (o->chosen)
+        for (const option *o = field_options(now, f); f->many && o; o = o->next, i++)
+            if (o->f->on)
                 SendMessage(h, LB_SETSEL, TRUE, i);
         if (!f->many)
             SendMessage(h, LB_SETCURSEL, (WPARAM)chosen, 0);
@@ -1029,26 +1227,29 @@ static void editor_open(const target *t)
             return;
         SendMessage(h, WM_SETFONT, (WPARAM)font, 0);
         SendMessage(h, EM_LIMITTEXT, (WPARAM)(f->limit > 0 ? f->limit : area ? 30000 : 2000), 0);
-        SetWindowText(h, field_text(f));
+        SetWindowText(h, field_area(now, f));
         SendMessage(h, EM_SETSEL, 0, MAKELPARAM(0, area ? 0 : -1));
+        typed_from = copy_text(field_area(now, f));
         heditor = h;
     }
-    edited = t->field;
+    page_edit(now, n);
     ShowWindow(h, SW_SHOW);
     SetFocus(h);
 }
 
-static void submit(form *f, const field *by)
+static void submit(node *form, const field *by)
 {
-    char *data = f ? form_data(now, f, by) : NULL;
+    char *data = form ? form_data(now, form, by, page_charset(now)) : NULL;
+    const char *action = form ? form_action(form) : NULL;
     if (!data)
         return;
-    if (f->post) {
-        go(f->action, data, NEW);
+    if (form_posts(form)) {
+        go(action, data, NEW);
         return;
     }
     char *url = (char *)malloc(URL_SIZE);
-    const char *const action = *f->action ? f->action : here_url();
+    if (!*action)
+        action = here_url();
     const uint32_t n = until(action, "?#");
     if (url && n + strlen(data) + 2 < URL_SIZE) {
         memcpy(url, action, n);
@@ -1064,16 +1265,20 @@ static void submit(form *f, const field *by)
     free(data);
 }
 
-/* A click on it, or Enter */
-static void activate(const target *t)
+/* What a link, a field, a button do by themselves: n is node_active()'s */
+static void activate(node *n)
 {
-    field *f = t->field ? node_field(t->field) : NULL;
-    page_focus_on(now, f ? t->field : t->link);
+    field *f = node_field(n);
+    page_focus_on(now, n);
     if (!f) {
-        if (t->link)
-            go(link_address(t->link), NULL, NEW);
+        if (node_toggle(now, n))
+            show();
+        else if (*link_address(n))
+            go(link_address(n), NULL, NEW);
         return;
     }
+    if (field_off(f))
+        return;
     switch (f->type) {
     case FIELD_CHECK:
     case FIELD_RADIO:
@@ -1082,26 +1287,42 @@ static void activate(const target *t)
         break;
     case FIELD_SUBMIT:
     case FIELD_IMAGE:
-        submit(f->form, f);
+        submit(field_form(now, n), f);
         break;
     case FIELD_RESET:
-        form_reset(now, f->form);
+        form_reset(now, field_form(now, n));
         InvalidateRect(hview, NULL, FALSE);
         break;
-    case FIELD_OTHER:
-        MessageBeep(0);
+    case FIELD_BUTTON:
         break;
     default:
-        editor_open(t);
+        editor_open(n);
         break;
     }
+}
+
+static int with_keys;                   /* WITH_*: those that were down then */
+
+/* A click on it at a point of the window, or Enter */
+static void click(node *at, int x, int y, int times)
+{
+    if (at && telling) {                /* the scripts first, host_activate() does the rest */
+        js_click(now, at, x, y, with_keys, times);
+        return;
+    }
+    node *const n = at ? node_active(now, at) : NULL;
+    if (n)
+        activate(n);
 }
 
 static void focus_next(int dir)
 {
     target old, t;
-    const bool had = page_focused(now, &old) != NULL;
     editor_close(true);
+    node *const last = page_focused(now, &old);
+    const bool had = last != NULL;
+    if (last && telling)
+        js_tell(now, "blur", last, NULL);
     if (!page_focus(now, dir, at_y, &t)) {
         page_focus_on(now, NULL);
         InvalidateRect(hview, NULL, FALSE);
@@ -1115,7 +1336,9 @@ static void focus_next(int dir)
     if (t.field) {
         const uint8_t type = node_field(t.field)->type;
         if (type == FIELD_TEXT || type == FIELD_PASSWORD || type == FIELD_AREA)
-            editor_open(&t);
+            editor_open(t.field);
+        if (telling)
+            js_tell(now, "focus", t.field, NULL);
     } else if (t.link) {
         char *url = (char *)malloc(URL_SIZE);
         if (url)
@@ -1139,6 +1362,7 @@ static struct {
     uint8_t kind;
     int charset;
     uint32_t status;
+    char *from;                         /* the address after redirections */
     struct wish *of;
     visit *visit;                       /* of the history */
 } in;
@@ -1151,7 +1375,7 @@ static bool collect(const uint8_t *data, uint32_t len)
         uint32_t room = in.room + in.room / 2 + len + 8192;
         uint8_t *more = NULL;
         if (in.len + len <= in.limit)
-            while (!(more = (uint8_t *)realloc(in.data, room)) && (copy_drop() || picture_drop())) {}
+            while (!(more = (uint8_t *)realloc(in.data, room)) && make_room()) {}
         if (!more) {
             free(in.data);
             in.data = NULL;
@@ -1237,17 +1461,32 @@ static void place_keep(void)            /* of the page on display, for its visit
     visits[here]->y = at_y;
 }
 
+static uint32_t last_bytes;             /* the memory of the last page, for about:scripts */
+static bool leaving;                    /* the scripts can only put something by now */
+
 /* The page on display goes, another one is coming. url: where it is from. */
 static bool page_begin(const char *url, uint8_t kind, int charset)
 {
-    page *p = page_new(charset, kind != KIND_TEXT);
-    while (!p && (copy_drop() || picture_drop()))
-        p = page_new(charset, kind != KIND_TEXT);
+    if (now && js_runs(now) && !js_busy(now)) {
+        leaving = true;
+        js_tell(now, "leave", NULL, NULL);
+        leaving = false;
+    }
+    if (now && !begins(url, "about:"))
+        last_bytes = 0;
+    else if (now && !begins(here_url(), "about:"))
+        last_bytes = page_bytes(now);
+    page *p = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML);
+    while (!p && make_room())
+        p = page_new(charset, kind != KIND_TEXT, styles_on, scripts_on && kind == KIND_HTML);
     if (!p)
         return false;
     editor_close(false);
     if (hover[0])
         say_hover("");
+    scripts_forget();
+    if (messages && !begins(url, "about:"))
+        messages[0] = 0;
     page_free(now);
     now = p;
     in.kind = kind;
@@ -1271,6 +1510,18 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
         here = in.of->how;
     } else if (in.reload && here >= 0) {
         visits[here]->id = now_id;
+    } else if (in.of->instead && here >= 0) {
+        visit *const v = visits[here];
+        char *to = copy_text(url);
+        if (to) {
+            free(v->url);
+            v->url = to;
+        }
+        free(v->body);
+        free(v->state);
+        v->body = v->state = NULL;
+        v->title[0] = 0;
+        v->id = now_id;
     } else {
         const uint32_t source = here >= 0 ? visits[here]->id : 0;
         visit_new(url, in.of->body, now_id);
@@ -1280,7 +1531,7 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
     }
     free(full);
     at_x = at_y = 0;
-    pictures_stopped = false;
+    rest_stopped = false;
     show_title();
     show_address();
     tools_changed();
@@ -1293,7 +1544,7 @@ static int net_begin(void *context, const dos_net_answer *answer)
 {
     (void)context;
     const char *type = answer->type;
-    while (blank(*type))
+    while (is_blank(*type))
         type++;
     in.status = answer->status;
     if (in.to_page) {
@@ -1311,69 +1562,45 @@ static int net_begin(void *context, const dos_net_answer *answer)
         if (in.download || !page_begin(answer->url, kind, net->charset_of(type)))
             return 0;
     }
+    if (!in.to_page) {
+        free(in.from);
+        in.from = copy_text(answer->url);
+        in.charset = net->charset_of(type);
+    }
     line.transfers = true;
     return !answer->gzip || packed_begin();
 }
 
 static const dos_net_sink sink = { net_begin, net_data, net_field };
 
-static int fetch(const char *url, const char *body, const char *accept)
+static int fetch_as(const dos_net_request *r)
 {
-    dos_net_request r = { sizeof(r), url, body, net_fields, accept };
     in.packed = false;
     line.said[0] = 0;
-    line.transfers = false;
+    line.transfers = line.dropped = false;
+    line.head_len = 0;
+    line.busy = true;
     int result = net_open();
     if (result == DOS_NET_DONE) {
-        result = net->request(&host, &r, &sink);
+        result = net->request(&host, r, &sink);
         if (result == DOS_NET_OFFLINE || result == DOS_NET_BUSY) {  /* open() again next time */
             net->close(&host);
             line.open = false;
         }
     }
-    line.transfers = false;
+    line.transfers = line.busy = false;
+    line.lines = NULL;
     return result;
 }
 
-/* ----------------------------------------------------------------- pictures */
-
-/* All of the page's: those that are here already are shown, the others wait */
-static void pictures_want(void)
+/* Something that belongs to the page has no cookies if it is of another site */
+static int fetch(const char *url, const char *body, const char *accept)
 {
-    char *url = (char *)malloc(URL_SIZE);
-    if (!url || !now)
-        return;
-    for (node *n = NULL; (n = page_images(now, n)) != NULL; ) {
-        picture *p;
-        int w, h;
-        if (!resolve(url, base_url(), image_address(n)))
-            continue;
-        url[until(url, "#")] = 0;
-        image_size(now, n, &w, &h);
-        for (p = pictures; p && strcmp(p->url, url); p = p->next) {}
-        if (!p) {
-            if (!pictures_on && !begins(url, "file:"))
-                continue;
-            p = (picture *)calloc(1, sizeof(picture));
-            if (!p || !(p->url = copy_text(url))) {
-                free(p);
-                break;
-            }
-            p->want_w = w;
-            p->want_h = h;
-            p->most_w = view_w - 16;
-            p->under = image_under(now, n);
-            p->next = pictures;
-            pictures = p;
-        } else if (p->state == PIC_WAITS) {
-            /* For several places: the largest of them; 0 is its own size */
-            p->want_w = p->want_w && w ? (w > p->want_w ? w : p->want_w) : 0;
-            p->want_h = p->want_h && h ? (h > p->want_h ? h : p->want_h) : 0;
-        }
-        p->used = now_id;
-        image_set(now, n, p);
-    }
-    free(url);
+    const dos_net_request r = { sizeof(r), url, body, net_fields, accept, NULL, NULL, 0 };
+    line.foreign = !in.to_page && in.put == collect && !same_site(url, here_url());
+    line.with_timers = !in.to_page;
+    line.heads = false;
+    return fetch_as(&r);
 }
 
 static bool file_read(const char *url)
@@ -1395,9 +1622,300 @@ static bool file_read(const char *url)
 static void in_clear(void)
 {
     free(in.data);
+    free(in.from);
     dos_net_inflate *z = in.z;
     memset(&in, 0, sizeof(in));
     in.z = z;
+}
+
+static int digit(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' && (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : -1;
+}
+
+/* data:image/gif;base64,...: malloc, or NULL */
+static uint8_t *data_decode(const char *url, uint32_t *len)
+{
+    uint32_t n = 0, bits = 0;
+    int have = 0;
+    const char *t = url + until(url, ",");
+    const char *const mark = find_text(url, ";base64");
+    const bool coded = mark && mark < t;
+    if (!*t++)
+        return NULL;
+    uint8_t *to = (uint8_t *)malloc(strlen(t) + 1);
+    while (!to && make_room())
+        to = (uint8_t *)malloc(strlen(t) + 1);
+    for (; to && *t; t++) {
+        char c = *t;
+        if (c == '%' && digit(t[1]) >= 0 && digit(t[2]) >= 0) {
+            c = (char)(digit(t[1]) * 16 + digit(t[2]));
+            t += 2;
+        }
+        if (coded) {
+            const char l = c | 0x20;
+            const int v = l >= 'a' && l <= 'z' && c != '[' && c != '@' ? (c & 0x20 ? c - 'a' + 26 : c - 'A') :
+                          c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' || c == '-' ? 62 :
+                          c == '/' || c == '_' ? 63 : -1;
+            if (v < 0)
+                continue;
+            bits = bits << 6 | (uint32_t)v;
+            have += 6;
+            if (have < 8)
+                continue;
+            have -= 8;
+            c = (char)(bits >> have);
+        }
+        to[n++] = (uint8_t)c;
+    }
+    *len = n;
+    return to;
+}
+
+static bool data_read(const char *url)
+{
+    uint32_t len;
+    uint8_t *all = data_decode(url, &len);
+    const bool good = all && in.put(all, len);
+    in.charset = net->charset_of(url);
+    free(all);
+    return good;
+}
+
+/* ------------------------------------------------- style sheets and scripts */
+
+static void pictures_want(void);
+static void pictures_tell(void);
+
+/* What has been collected, as UTF-8 with a 0 at the end */
+static char *in_text(uint32_t *len)
+{
+    const uint8_t *from = in.data;
+    uint32_t n = in.len, used = 0;
+    int charset = in.charset >= 0 ? in.charset : now ? page_charset(now) : DOS_NET_UTF8;
+    if (n >= 3 && from[0] == 0xEF && from[1] == 0xBB && from[2] == 0xBF) {
+        from += 3;
+        n -= 3;
+        charset = DOS_NET_UTF8;
+    }
+    if (charset != DOS_NET_UTF8)
+        for (uint32_t i = 0; i < n; i++)
+            used += from[i] < 0x80 ? 0 : 2;
+    char *to = (char *)malloc(n + used + 1);
+    while (!to && make_room())
+        to = (char *)malloc(n + used + 1);
+    if (!to)
+        return NULL;
+    if (charset == DOS_NET_UTF8) {
+        memcpy(to, from, n);
+        *len = n;
+    } else {
+        char *at = to;
+        for (uint32_t i = 0; i < n; i++)
+            if (from[i] < 0x80)
+                *at++ = (char)from[i];
+            else
+                at = net->utf8_put(at, net->to_unicode(charset, from[i]));
+        *len = (uint32_t)(at - to);
+    }
+    to[*len] = 0;
+    return to;
+}
+
+/* Those that only count the visitors and show advertisements: no page needs
+ * their scripts, and each of them would take many seconds */
+static bool only_watches(const char *url)
+{
+    static const char *const known[] = {
+        "google-analytics.com", "googletagmanager.com", "doubleclick.net", "googlesyndication.com",
+        "googleadservices.com", "googletagservices.com", "connect.facebook.net", "mc.yandex.ru", "an.yandex.ru",
+        "top-fwz1.mail.ru", "counter.yadro.ru", "scorecardresearch.com", "hotjar.com", "clarity.ms",
+        "js-agent.newrelic.com", "nr-data.net", "amazon-adsystem.com", "adnxs.com", "criteo.com", "criteo.net",
+        "taboola.com", "outbrain.com", "quantserve.com", "chartbeat.com", "mixpanel.com"
+    };
+    char name[128];
+    host_of(url, name, sizeof(name));
+    for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+        if (host_in(name, known[i]))
+            return true;
+    return false;
+}
+
+/* A style sheet or a script: from memory, a file or the network. NULL: it has
+ * not come. result: DOS_NET_*. */
+static const text *text_load(const char *link, const char *base, const char *accept, int *result)
+{
+    char *url = NULL;
+    text *t;
+    *result = DOS_NET_FAILED;
+    if (begins(link, "data:")) {
+        url = copy_text(link);
+    } else {
+        url = (char *)malloc(URL_SIZE);
+        if (url && !resolve(url, base, link)) {
+            free(url);
+            return NULL;
+        }
+        if (url)
+            url[until(url, "#")] = 0;
+    }
+    if (!url)
+        return NULL;
+    *result = DOS_NET_DONE;
+    if ((t = text_find(url)) != NULL) {
+        free(url);
+        return t;
+    }
+    if (line.busy || only_watches(url)) {       /* busy: a script wants it while something else comes */
+        *result = DOS_NET_FAILED;
+        free(url);
+        return NULL;
+    }
+    in_clear();
+    in.put = collect;
+    in.limit = MAX_TEXT;
+    in.charset = -1;
+    if (begins(url, "data:"))
+        *result = data_read(url) ? DOS_NET_DONE : DOS_NET_FAILED;
+    else if (begins(url, "file:"))      /* a page of the network has no business there */
+        *result = begins(base, "file:") && file_read(url) ? DOS_NET_DONE : DOS_NET_FAILED;
+    else
+        *result = fetch(url, NULL, accept);
+    if (*result != DOS_NET_DONE || in.lost || stop || closing || in.status >= 400 ||
+        !(t = (text *)calloc(1, sizeof(text)))) {
+        *result = *result == DOS_NET_DONE ? DOS_NET_FAILED : *result;
+        free(url);
+        in_clear();
+        return NULL;
+    }
+    t->url = url;
+    t->from = in.from ? in.from : copy_text(url);
+    in.from = NULL;
+    t->data = in_text(&t->len);
+    t->used = work_count;
+    in_clear();
+    if (!t->data || !t->from) {
+        text_free(t);
+        *result = DOS_NET_FAILED;
+        return NULL;
+    }
+    uint32_t sum = t->len;
+    for (const text *o = texts; o; o = o->next)
+        sum += o->len;
+    while (sum > TEXTS_SIZE && text_drop(true)) {
+        sum = t->len;
+        for (const text *o = texts; o; o = o->next)
+            sum += o->len;
+    }
+    t->next = texts;
+    texts = t;
+    return t;
+}
+
+/* After a request for something that belongs to the page. False: that is all
+ * for now, the user has stopped it or wants another page. */
+static bool step_ended(int result)
+{
+    if (closing || leaves())
+        return false;
+    if (stop || result == DOS_NET_OFFLINE || result == DOS_NET_CANCELLED || result == DOS_NET_BUSY) {
+        rest_stopped = true;            /* the others would fail, too */
+        say(stop ? "Stopped." : "There is no connection.");
+        return false;
+    }
+    return true;
+}
+
+/* The next style sheet that is still missing. False: none is. */
+static bool sheet_next(void)
+{
+    sheet *const s = now && !rest_stopped ? page_sheet(now) : NULL;
+    int result;
+    if (!s)
+        return false;
+    char *link = copy_text(s->url), *base = copy_text(s->of && s->of->full ? s->of->full : base_url());
+    node *const n = s->n;
+    stop = false;
+    work(true);
+    if (link && base) {
+        say("Loading style sheets...");
+        const text *t = text_load(link, base, "text/css,*/*;q=0.1", &result);
+        if (!step_ended(result)) {
+            /* the others would fail, too */
+        } else if (page_sheet(now) == s && !strcmp(s->url, link)) {
+            sheet_ready(now, s, t ? t->data : NULL, t ? t->len : 0, t ? t->from : NULL);
+            if (!page_sheet(now)) {
+                pictures_want();
+                show();
+            } else {
+                show_some();
+            }
+            if (n && js_runs(now))
+                js_event(now, n, t ? "load" : "error");
+        }
+    }
+    free(link);
+    free(base);
+    return true;
+}
+
+/* ----------------------------------------------------------------- pictures */
+
+/* All of the page's: those that are here already are shown, the others wait */
+static void pictures_want(void)
+{
+    char *url = (char *)malloc(URL_SIZE);
+    if (!url || !now)
+        return;
+    for (node *n = NULL; (n = page_images(now, n)) != NULL; ) {
+        picture *p;
+        int w, h;
+        const char *address = image_address(n);
+        if (!begins(address, "data:")) {
+            if (!*address || !resolve(url, base_url(), address) ||
+                (begins(url, "file:") && !begins(here_url(), "file:")))
+                continue;
+            url[until(url, "#")] = 0;
+            address = url;
+        }
+        image_size(now, n, &w, &h);
+        for (p = pictures; p && strcmp(p->url, address); p = p->next) {}
+        if (!p) {
+            if (!pictures_on && !begins(address, "file:"))
+                continue;
+            p = (picture *)calloc(1, sizeof(picture));
+            if (!p || !(p->url = copy_text(address))) {
+                free(p);
+                break;
+            }
+            p->want_w = w;
+            p->want_h = h;
+            p->most_w = view_w - 16;
+            p->under = image_under(now, n);
+            p->next = pictures;
+            pictures = p;
+        } else if (p->state == PIC_WAITS) {
+            /* For several places: the largest of them; 0 is its own size */
+            p->want_w = p->want_w && w ? (w > p->want_w ? w : p->want_w) : 0;
+            p->want_h = p->want_h && h ? (h > p->want_h ? h : p->want_h) : 0;
+        }
+        p->used = now_id;
+        image_set(now, n, p);
+    }
+    free(url);
+}
+
+/* Scripts get "load" for each */
+static void pictures_tell(void)
+{
+    if (!js_runs(now))
+        return;
+    /* A script may change the tree: from the beginning again */
+    for (node *n = NULL; !leaves() && (n = page_images(now, n)) != NULL; )
+        if (image_tell(n)) {
+            js_event(now, n, image_picture(n)->state == PIC_GOOD ? "load" : "error");
+            n = NULL;
+        }
 }
 
 /* One picture that is still missing, those in sight first. False: none is. */
@@ -1405,8 +1923,12 @@ static bool picture_next(void)
 {
     picture *p = NULL, *first = NULL;
     uint32_t seen = 0, waiting = 0;
-    if (!now || pictures_stopped)
+    if (!now || rest_stopped)
         return false;
+    if (page_images_new(now)) {
+        pictures_want();
+        pictures_tell();
+    }
     for (node *n = NULL; (n = page_images(now, n)) != NULL; ) {
         picture *q = image_picture(n);
         if (!q)
@@ -1421,11 +1943,8 @@ static bool picture_next(void)
             p = q;
     }
     p = p ? p : first;
-    if (!p) {
-        if (page_changed(now))
-            show();
+    if (!p)
         return false;
-    }
     stop = false;
     work(true);
     in_clear();
@@ -1434,18 +1953,18 @@ static bool picture_next(void)
     line.pictures = (int)seen;
     line.picture = (int)(seen - waiting + 1);
     int result = DOS_NET_DONE;
-    if (begins(p->url, "file:")) {
-        if (!file_read(p->url))
+    if (begins(p->url, "file:") || begins(p->url, "data:")) {
+        if (!(p->url[0] == 'f' ? file_read(p->url) : data_read(p->url)))
             result = DOS_NET_FAILED;
     } else {
         say("Loading pictures...");
         result = fetch(p->url, NULL, "image/png,image/jpeg,image/gif");
     }
     line.pictures = 0;
-    if (closing || (stop && wanted.how != SAVE && wanted.url))
-        return true;
+    if (closing || leaves())
+        return true;                    /* the same one again after SAVE */
     if (stop && !wanted.url) {          /* by the user: no more pictures of this page */
-        pictures_stopped = true;
+        rest_stopped = true;
         say("Stopped.");
         return true;
     }
@@ -1455,12 +1974,12 @@ static bool picture_next(void)
     if (result == DOS_NET_DONE && in.data && (!in.status || in.status == 200)) {
         if (!picture_read(p, in.data, in.len) && stop) {
             p->state = PIC_WAITS;
-            pictures_stopped = !wanted.url;
+            rest_stopped = !wanted.url;
             return true;
         }
     } else if (result == DOS_NET_OFFLINE || result == DOS_NET_CANCELLED || result == DOS_NET_BUSY) {
         p->state = PIC_WAITS;
-        pictures_stopped = true;        /* the others would fail, too */
+        rest_stopped = true;        /* the others would fail, too */
     }
     in_clear();
     uint32_t sum = 0;
@@ -1475,10 +1994,11 @@ static bool picture_next(void)
         if (image_picture(n) == p) {
             RECT r;
             image_ready(now, n);
-            if (image_place(now, n, &r))
+            if (node_place(now, n, &r))
                 redraw(&r);
         }
     show_some();
+    pictures_tell();
     return true;
 }
 
@@ -1497,8 +2017,8 @@ static const char home_text[] =
     "<li><a href=https://github.com/DnCraptor/murm386>murm386</a> - this project</ul>"
     "<p>An address goes into the line above: <b>F6</b>. Words with a space between them are "
     "searched for. <b>C:\\DIR\\X.HTM</b> is a file."
-    "<p><font size=2>There are no scripts and no style sheets here, so not every page looks as it "
-    "should, or works. The modem encrypts HTTPS, but it does not check who the server is: this is "
+    "<p><font size=2>Pages come faster without their scripts and style sheets: the <b>View</b> menu. "
+    "There are only a few megabytes for a page; the scripts of a large one may stop. The modem encrypts HTTPS, but it does not check who the server is: this is "
     "no place for passwords. DOS programs have the network again after WinWeb ends.</font>";
 
 static const char keys_text[] =
@@ -1510,7 +2030,7 @@ static const char keys_text[] =
     "<tr><td>Alt+Right<td>Forward again"
     "<tr><td>F6, Ctrl+L<td>Another address"
     "<tr><td>F5, Ctrl+R<td>Loads the page again"
-    "<tr><td>ESC<td>Stops loading"
+    "<tr><td>ESC<td>Stops loading, and the scripts"
     "<tr><td>Ctrl+F, F3<td>Finds text in the page, and the next place with it"
     "<tr><td>Ctrl+D<td>A bookmark for this page"
     "<tr><td>Ctrl+O, Ctrl+S<td>Opens a file, saves the page as one"
@@ -1524,6 +2044,19 @@ static void feed_text(const char *t)
     for (; *t; t++) {
         char c[2] = { *t, 0 };
         feed(*t == '<' ? "&lt;" : *t == '&' ? "&amp;" : *t == '\n' ? "<br>" : c);
+    }
+}
+
+static void feed_own(const char *url)
+{
+    if (begins(url, "about:scripts")) {
+        feed("<title>Script Messages</title><h2>What the scripts of the last page have said</h2><pre>");
+        feed_text(messages && messages[0] ? messages : "Nothing.");
+        char t[60];
+        wsprintf(t, "</pre><p>The page took %lu KB of memory.", (unsigned long)(last_bytes / 1024));
+        feed(t);
+    } else {
+        feed(begins(url, "about:keys") ? keys_text : home_text);
     }
 }
 
@@ -1593,6 +2126,40 @@ static void page_place(int how)
         if (y >= 0)
             scroll_to(0, y);
     }
+}
+
+static char *went_from;                 /* the scripts are to hear that the address was this one */
+
+/* Another place in the page that is there */
+static void place_go(const char *url, int how, bool instead)
+{
+    char *const old = copy_text(here_url());
+    if (how >= 0) {
+        here = how;
+    } else if (instead) {
+        visit *const v = visits[here];
+        char *to = copy_text(url);
+        if (to) {
+            free(v->url);
+            v->url = to;
+        }
+        free(v->state);
+        v->state = NULL;
+    } else {
+        const int from = here;
+        visit_new(url, NULL, now_id);
+        if (here != from || visit_count == MAX_VISITS)
+            put(visits[here]->title, sizeof(visits[here]->title), page_title(now));
+    }
+    show_address();
+    show_title();
+    tools_changed();
+    page_place(how);
+    if (went_from || !js_runs(now)) {
+        free(old);
+        return;
+    }
+    went_from = old;
 }
 
 static void copy_show(const copy *c, const char *url, uint8_t kind)
@@ -1689,7 +2256,7 @@ static void load(void)                  /* what is wanted */
     if (w.how == CONNECT) {
         if (connect_wifi())
             say("Connected.");
-        pictures_stopped = false;
+        rest_stopped = false;
     } else if (!w.url || w.how >= visit_count) {
         /* there was no memory for it, or the page that came first has ended
          * the way forward */
@@ -1699,22 +2266,11 @@ static void load(void)                  /* what is wanted */
         visit *const v = w.how >= 0 ? visits[w.how] : NULL;
         editor_close(true);
         place_keep();
-        const bool known = v && v->id == now_id;
+        const bool known = v && v->id == now_id && !again;
+        again = false;
         if (now && (known || (w.how == NEW && !w.body && here >= 0 && w.url[until(w.url, "#")] &&
                               same_document(w.url, here_url())))) {
-            /* Another place in the page that is there */
-            if (known) {
-                here = w.how;
-            } else {
-                const int from = here;
-                visit_new(w.url, NULL, now_id);
-                if (here != from || visit_count == MAX_VISITS)
-                    put(visits[here]->title, sizeof(visits[here]->title), page_title(now));
-            }
-            show_address();
-            show_title();
-            tools_changed();
-            page_place(w.how);
+            place_go(w.url, w.how, w.instead);
         } else {
             const char *body = v ? v->body : w.how == AGAIN && here >= 0 ? visits[here]->body : w.body;
             const copy *c = v ? copy_find(v->id) : NULL;
@@ -1743,7 +2299,7 @@ static void load(void)                  /* what is wanted */
                     in.data = NULL;
             } else if (begins(w.url, "about:")) {
                 if (page_begin(w.url, KIND_HTML, DOS_NET_UTF8))
-                    feed(begins(w.url, "about:keys") ? keys_text : home_text);
+                    feed_own(w.url);
             } else if (begins(w.url, "file:")) {
                 char path[260];
                 file_path(w.url, path, sizeof(path));
@@ -1809,7 +2365,7 @@ static void load(void)                  /* what is wanted */
                 else
                     say(stop ? "Stopped." : "Done.");
                 /* What the user has stopped stays so */
-                pictures_stopped = stop && !wanted.url;
+                rest_stopped = stop && !wanted.url;
             }
             in_clear();
         }
@@ -1818,30 +2374,965 @@ static void load(void)                  /* what is wanted */
     free(w.body);
 }
 
+/* ----------------------------------------- what script.c wants of the window */
+
+/* UTF-8 as the window has it */
+static void put_utf8(char *to, uint32_t size, const char *t)
+{
+    uint32_t n = 0, c;
+    while (n + 5 < size && (c = net->utf8_get(&t)) != 0) {
+        if (c == '\n')
+            to[n++] = '\n';
+        else
+            n += (uint32_t)to_ansi(c, to + n);
+    }
+    to[n] = 0;
+}
+
+int host_goes_on(void)
+{
+    static uint32_t since, last;        /* it is called all the time while one runs */
+    const uint32_t t = GetTickCount();
+    if (t - last > 500)
+        since = t;
+    last = t;
+    if (t - since > 1500) {
+        work(true);
+        say("A script is running. ESC stops it.");
+    }
+    return goes_on();
+}
+
+uint32_t host_stack_left(void)
+{
+    const uintptr_t at = (uintptr_t)__builtin_frame_address(0);
+    return at > stack_end ? (uint32_t)(at - stack_end) : 0;
+}
+
+uint32_t host_stack(void) { return host_stack_left() > 2 * STACK_LEFT ? host_stack_left() - STACK_LEFT : STACK_LEFT; }
+
+/* ---- the console ---- */
+
+void host_log(const char *text)
+{
+    char *t = (char *)malloc(1024);
+    if (!messages && (messages = (char *)malloc(LOG_SIZE)) != NULL)
+        messages[0] = 0;
+    if (t && messages) {
+        put_utf8(t, 1000, text);
+        append(t, 1024, "\n");
+        const uint32_t n = (uint32_t)strlen(t), had = (uint32_t)strlen(messages);
+        if (had + n + 1 > LOG_SIZE) {   /* the oldest ones go */
+            uint32_t from = had + n + 1 - LOG_SIZE;
+            from += until(messages + from, "\n") + 1;
+            memmove(messages, messages + (from > had ? had : from), had - (from > had ? had : from) + 1);
+        }
+        append(messages, LOG_SIZE, t);
+    }
+    free(t);
+}
+
+void host_say(const char *text)
+{
+    char t[160];
+    put_utf8(t, sizeof(t), text);
+    say(t);
+}
+
+/* ---- alert(), confirm(), prompt() ---- */
+
+enum { IDC_TYPED = 310 };
+static char *prompt_text;               /* URL_SIZE; what is typed */
+
+static BOOL CALLBACK PromptProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)lp;
+    if (msg == WM_INITDIALOG) {
+        SetDlgItemText(dlg, IDC_TYPED, prompt_text);
+        SendDlgItemMessage(dlg, IDC_TYPED, EM_SETSEL, 0, MAKELPARAM(0, -1));
+        SetFocus(GetDlgItem(dlg, IDC_TYPED));
+        return FALSE;
+    }
+    if (msg != WM_COMMAND || (wp != IDOK && wp != IDCANCEL))
+        return FALSE;
+    if (wp == IDOK)
+        GetDlgItemText(dlg, IDC_TYPED, prompt_text, URL_SIZE);
+    EndDialog(dlg, (int)wp);
+    return TRUE;
+}
+
+static int dialogs;                     /* how many this page has shown */
+
+bool host_dialog(int kind, const char *text, const char *old, char **typed_text)
+{
+    char *t = (char *)malloc(URL_SIZE);
+    bool yes = false;
+    if (!t || dialogs < 0 || leaving) {
+        free(t);
+        return false;
+    }
+    put_utf8(t, 1200, text);
+    dialogs++;
+    if (kind == 2) {
+        static const DLGTEMPLATE_N tpl = {
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME, 4, 30, 30, 220, 84,
+            NULL, NULL, "WinWeb", 0, NULL,
+        };
+        const DLGITEM_N items[] = {
+            { 6, 6, 208, 36, -1, SS_LEFT | WS_VISIBLE, "STATIC", t },
+            { 6, 46, 208, 12, IDC_TYPED, ES_LEFT | ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP | WS_VISIBLE,
+              "EDIT", "" },
+            { 110, 64, 50, 14, IDOK, BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE, "BUTTON", "OK" },
+            { 164, 64, 50, 14, IDCANCEL, BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, "BUTTON", "Cancel" },
+            { 0, 0, 0, 0, -1, 0, "STATIC", "" },
+        };
+        prompt_text = (char *)malloc(URL_SIZE);
+        if (prompt_text) {
+            put_utf8(prompt_text, URL_SIZE, old);
+            yes = DialogBoxIndirectN(hinst, &tpl, items, hmain, PromptProc) == IDOK;
+            if (yes && (*typed_text = (char *)malloc(strlen(prompt_text) * 3 + 8)) != NULL)
+                to_utf8(*typed_text, (uint32_t)strlen(prompt_text) * 3 + 8, prompt_text);
+        }
+        free(prompt_text);
+        prompt_text = NULL;
+    } else {
+        const bool many = dialogs > 4 && !kind;
+        if (many)
+            append(t, URL_SIZE, "\n\n(Cancel: this page may not show such messages any more.)");
+        yes = MessageBox(hmain, t, "WinWeb", kind == 1 ? MB_OKCANCEL | MB_ICONQUESTION :
+                         many ? MB_OKCANCEL | MB_ICONINFORMATION : MB_OK | MB_ICONINFORMATION) == IDOK;
+        if (many && !yes)
+            dialogs = -1;
+    }
+    free(t);
+    return yes;
+}
+
+/* ---- where the page is ---- */
+
+const char *host_url(void) { return here_url(); }
+const char *host_base(void) { return base_url(); }
+const char *host_referrer(void) { return ""; }
+int host_visits(void) { return visit_count; }
+const char *host_state(void) { return here >= 0 ? visits[here]->state : NULL; }
+
+const char *host_agent(void)
+{
+    return "Mozilla/5.0 (Windows NT 3.1; murm386) WinWeb/2.0";
+}
+
+char *host_join_to(const char *base, const char *url)
+{
+    char *to = (char *)malloc(begins(url, "data:") ? strlen(url) + 1 : URL_SIZE);
+    if (to && begins(url, "data:")) {
+        strcpy(to, url);
+    } else if (to && !resolve(to, base, url)) {
+        free(to);
+        to = NULL;
+    }
+    return to;
+}
+
+char *host_join(const char *url) { return host_join_to(base_url(), url); }
+
+char *host_cookies(void)
+{
+    char *to = (char *)malloc(FIELDS_SIZE);
+    if (to)
+        cookies_of(here_url(), to, FIELDS_SIZE, true);
+    return to;
+}
+
+void host_cookie(const char *text) { cookie_take(here_url(), text, true); }
+
+void host_titled(void)
+{
+    if (here < 0)
+        return;
+    put(visits[here]->title, sizeof(visits[here]->title), page_title(now));
+    show_title();
+}
+
+static int script_wishes;               /* one after another without the user */
+
+/* False: scripts have sent the user from page to page often enough */
+static bool may_go(void)
+{
+    if (leaving)
+        return false;
+    if (script_wishes < 8) {
+        script_wishes++;
+        return true;
+    }
+    say("A script keeps going to other pages: stopped.");
+    return false;
+}
+
+void host_go(const char *url, bool replace)
+{
+    if (leaving)
+        return;
+    if (url[until(url, "#")] && same_document(url, here_url())) {
+        /* It does not take back the wish for another page */
+        if (!wanted.url && strcmp(url, here_url())) {
+            place_keep();
+            place_go(url, NEW, replace);
+        }
+        return;
+    }
+    if (!may_go())
+        return;
+    by_script = true;
+    if (go(url, NULL, NEW))
+        wanted.instead = replace;
+    by_script = false;
+}
+
+void host_reload(void)
+{
+    if (here < 0 || !may_go())
+        return;
+    by_script = true;
+    wish(here_url(), visits[here]->body ? copy_text(visits[here]->body) : NULL, AGAIN);
+    by_script = false;
+}
+
+void host_back(int steps)
+{
+    by_script = true;
+    if (may_go())
+        go_back(steps);
+    by_script = false;
+}
+
+void host_put_state(const char *url, const char *state, bool push)
+{
+    if (here < 0 || leaving)
+        return;
+    if (push) {
+        char title[80];
+        const int from = here;
+        put(title, sizeof(title), visits[here]->title);
+        place_keep();
+        visit_new(url, NULL, now_id);
+        if (here == from && visit_count != MAX_VISITS)
+            return;
+        put(visits[here]->title, sizeof(title), title);
+    } else {
+        char *to = copy_text(url);
+        if (!to)
+            return;
+        free(visits[here]->url);
+        visits[here]->url = to;
+    }
+    free(visits[here]->state);
+    visits[here]->state = state ? copy_text(state) : NULL;
+    show_address();
+    tools_changed();
+}
+
+/* ---- the window ---- */
+
+void host_layout(void)
+{
+    if (now && page_changed(now) && host_stack_left() > STACK_LEFT / 2)
+        show();
+}
+
+void host_view(int to[6])
+{
+    to[0] = view_w;
+    to[1] = view_h;
+    to[2] = at_x;
+    to[3] = at_y;
+    to[4] = GetSystemMetrics(SM_CXSCREEN);
+    to[5] = GetSystemMetrics(SM_CYSCREEN);
+}
+
+void host_scroll(int x, int y) { scroll_to(x, y); }
+
+static bool takes_text(const field *f)
+{
+    return f && (f->type == FIELD_TEXT || f->type == FIELD_PASSWORD || f->type == FIELD_AREA);
+}
+
+void host_focus(node *n)
+{
+    RECT r;
+    if (n && n == page_edited(now))
+        return;
+    host_layout();
+    if (n && takes_text(node_field(n)) && GetFocus() != haddress && node_place(now, n, &r)) {
+        reveal(&r);
+        editor_open(n);
+    } else if (heditor || hchoices) {
+        editor_close(true);
+    }
+    page_focus_on(now, n);
+    InvalidateRect(hview, NULL, FALSE);
+}
+
+void host_activate(node *n)
+{
+    host_layout();
+    activate(n);
+}
+
+void host_submit(node *form, node *by)
+{
+    by_script = !telling;
+    if (telling || may_go())
+        submit(form, by ? node_field(by) : NULL);
+    by_script = false;
+}
+
+/* The window over it has another text now, too */
+void host_field(node *n)
+{
+    RECT r;
+    if (heditor && n == page_edited(now)) {
+        const int size = GetWindowTextLength(heditor) + 1;
+        char *t = (char *)malloc((size_t)size);
+        if (t)
+            GetWindowText(heditor, t, size);
+        if (t && strcmp(t, field_area(now, node_field(n)))) {
+            SetWindowText(heditor, field_area(now, node_field(n)));
+            SendMessage(heditor, EM_SETSEL, 0, MAKELPARAM(0x7FFF, 0x7FFF));
+        }
+        free(t);
+        typed = false;
+    } else if (node_place(now, n, &r)) {
+        redraw(&r);
+    }
+}
+
+/* ---- localStorage and sessionStorage: until WinWeb ends ---- */
+
+typedef struct stored {
+    struct stored *next;
+    int kind;
+    char *of, *key, *value;             /* of: "https://host" */
+} stored;
+
+static stored *all_stored;
+static uint32_t stored_bytes;
+
+/* "https://host:81" of an address */
+static void origin_of(const char *url, char *to, uint32_t size)
+{
+    const uint32_t scheme = until(url, ":");
+    put(to, size, url);
+    if (strncmp(url + scheme, "://", 3)) {
+        put(to, size, "null");
+        return;
+    }
+    const uint32_t end = scheme + 3 + until(url + scheme + 3, "/?#");
+    if (end < size)
+        to[end] = 0;
+    AnsiLower(to);
+}
+
+static bool same_origin(const char *a, const char *b)
+{
+    char one[160], two[160];
+    origin_of(a, one, sizeof(one));
+    origin_of(b, two, sizeof(two));
+    return !strcmp(one, two);
+}
+
+const void *host_stored(int kind, const void *after, const char **key, const char **value)
+{
+    char of[160];
+    origin_of(here_url(), of, sizeof(of));
+    for (const stored *s = after ? ((const stored *)after)->next : all_stored; s; s = s->next)
+        if (s->kind == kind && !strcmp(s->of, of)) {
+            *key = s->key;
+            *value = s->value;
+            return s;
+        }
+    return NULL;
+}
+
+static void stored_free(stored *s)
+{
+    if (s->key && s->value)
+        stored_bytes -= (uint32_t)(strlen(s->key) + strlen(s->value) + sizeof(stored));
+    free(s->of);
+    free(s->key);
+    free(s->value);
+    free(s);
+}
+
+bool host_store(int kind, const char *key, const char *value)
+{
+    char of[160];
+    origin_of(here_url(), of, sizeof(of));
+    for (stored **at = &all_stored; *at; at = &(*at)->next) {
+        stored *s = *at;
+        if (s->kind != kind || strcmp(s->of, of) || strcmp(s->key, key))
+            continue;
+        if (value && stored_bytes - strlen(s->value) + strlen(value) > STORE_SIZE)
+            return false;
+        *at = s->next;
+        stored_free(s);
+        break;
+    }
+    if (!value)
+        return true;
+    const uint32_t bytes = (uint32_t)(strlen(key) + strlen(value) + sizeof(stored));
+    stored *s = stored_bytes + bytes <= STORE_SIZE ? (stored *)calloc(1, sizeof(stored)) : NULL;
+    if (!s)
+        return false;
+    s->kind = kind;
+    s->of = copy_text(of);
+    s->key = copy_text(key);
+    s->value = copy_text(value);
+    if (!s->of || !s->key || !s->value) {
+        free(s->value);
+        s->value = NULL;
+        stored_free(s);
+        return false;
+    }
+    stored_bytes += bytes;
+    s->next = all_stored;
+    all_stored = s;
+    return true;
+}
+
+/* ---- files, requests ---- */
+
+const char *host_text(const char *url, uint32_t *len, const char **from)
+{
+    int result;
+    say("Loading scripts...");
+    const text *t = text_load(url, here_url(), "*/*", &result);
+    if (!t)
+        return NULL;
+    *len = t->len;
+    *from = t->from;
+    return t->data;
+}
+
+uint8_t *host_data(const char *url, uint32_t *len) { return data_decode(url, len); }
+
+typedef struct ask {                    /* one that waits for its turn */
+    struct ask *next;
+    request r;
+} ask;
+
+static ask *asks;
+
+static void ask_free(ask *a)
+{
+    free((void *)a->r.method);
+    free((void *)a->r.url);
+    free((void *)a->r.head);
+    free((void *)a->r.type);
+    free((void *)a->r.body);
+    free(a);
+}
+
+static void ask_drop(ask *a)            /* for want of memory: 0, it has failed */
+{
+    ask **at = &asks;
+    while (*at)
+        at = &(*at)->next;
+    *at = a;
+}
+
+void host_request(const request *r)
+{
+    ask *a = (ask *)calloc(1, sizeof(ask));
+    if (!a)
+        return;
+    a->r = *r;
+    a->r.method = copy_text(r->method);
+    a->r.url = copy_text(r->url);
+    a->r.head = copy_text(r->head);
+    a->r.type = copy_text(r->type);
+    uint8_t *body = r->body ? (uint8_t *)malloc(r->length + 1) : NULL;
+    if (body) {
+        memcpy(body, r->body, r->length);
+        body[r->length] = 0;
+    }
+    a->r.body = body;
+    ask_drop(a);
+}
+
+void host_cancel(int id)
+{
+    if (line.busy && line.asked == id)
+        line.dropped = true;
+    for (ask **at = &asks; *at; at = &(*at)->next)
+        if ((*at)->r.id == id) {
+            ask *a = *at;
+            *at = a->next;
+            ask_free(a);
+            return;
+        }
+}
+
+void host_reply_done(reply *a)
+{
+    free(a->url);
+    free(a->head);
+    free(a->data);
+    memset(a, 0, sizeof(*a));
+}
+
+/* The value of a field in "Name: value\n" ..., or NULL */
+static const char *head_value(const char *head, const char *name)
+{
+    const uint32_t n = (uint32_t)strlen(name);
+    for (const char *t = head; t && *t; t += until(t, "\n"), t += *t == '\n')
+        if (begins(t, name) && t[n] == ':') {
+            for (t += n + 1; *t == ' '; t++) {}
+            return t;
+        }
+    return NULL;
+}
+
+/* Another server has to say that this page may read what it answers */
+static bool allowed(const char *head, const char *origin, bool credentials)
+{
+    const char *t = head_value(head, "access-control-allow-origin");
+    const uint32_t n = (uint32_t)strlen(origin);
+    return t && ((*t == '*' && !credentials) || (!strncmp(t, origin, n) && (t[n] < '.')));
+}
+
+/* Something that a form or a picture could not ask for, too */
+static bool unusual(const request *r)
+{
+    if (strcmp(r->method, "GET") && strcmp(r->method, "HEAD") && strcmp(r->method, "POST"))
+        return true;
+    if (r->body && r->type[0] && !begins(r->type, "text/plain") && !begins(r->type, "multipart/form-data") &&
+        !begins(r->type, "application/x-www-form-urlencoded"))
+        return true;
+    for (const char *t = r->head; *t; t += until(t, "\n"), t += *t == '\n')
+        if (!begins(t, "accept") && !begins(t, "content-language"))
+            return true;
+    return false;
+}
+
+/* The names in r->head, for the question before the request */
+static void head_names(const request *r, char *to, uint32_t size)
+{
+    to[0] = 0;
+    if (r->body && r->type[0])
+        append(to, size, "content-type");
+    for (const char *t = r->head; *t; t += until(t, "\n"), t += *t == '\n') {
+        char name[80];
+        put(name, sizeof(name), t);
+        name[until(name, ":\r\n")] = 0;
+        if (to[0])
+            append(to, size, ",");
+        append(to, size, name);
+    }
+}
+
+static int ask_now(const request *r, reply *to)
+{
+    char origin[160];
+    dos_net_request q = { sizeof(q), r->url, (const char *)r->body, net_fields, NULL, r->method,
+                          r->type[0] ? r->type : "text/plain", r->length };
+    char *lines = (char *)malloc(FIELDS_SIZE);
+    const bool cross = !same_origin(r->url, here_url());
+    int result = DOS_NET_FAILED;
+    memset(to, 0, sizeof(*to));
+    if (!lines || line.busy || !begins(r->url, "http") || only_watches(r->url)) {
+        free(lines);
+        return DOS_NET_DONE;            /* the line is all right, but there is no answer */
+    }
+    origin_of(here_url(), origin, sizeof(origin));
+    bool good = true;
+    line.with_timers = r->id != 0;
+    line.asked = r->id;
+    if (cross && unusual(r)) {
+        char *names = (char *)malloc(1000);
+        dos_net_request before = { sizeof(before), r->url, NULL, net_fields, "*/*", "OPTIONS", NULL, 0 };
+        if (names) {
+            head_names(r, names, 1000);
+            wsprintf(lines, "Origin: %s\r\nAccess-Control-Request-Method: %s\r\n", (LPSTR)origin, (LPSTR)r->method);
+            if (names[0]) {
+                append(lines, FIELDS_SIZE, "Access-Control-Request-Headers: ");
+                append(lines, FIELDS_SIZE, names);
+                append(lines, FIELDS_SIZE, "\r\n");
+            }
+        }
+        free(names);
+        in_clear();
+        in.put = collect;
+        in.limit = MAX_TEXT;
+        line.lines = lines;
+        line.foreign = line.heads = true;
+        result = fetch_as(&before);
+        good = result == DOS_NET_DONE && in.status < 300 && allowed(line.head, origin, r->credentials == 2);
+    }
+    if (good && !line.dropped) {
+        put(lines, FIELDS_SIZE, r->head);
+        if (!head_value(lines, "accept"))
+            append(lines, FIELDS_SIZE, "Accept: */*\r\n");
+        if (cross || (strcmp(r->method, "GET") && strcmp(r->method, "HEAD"))) {
+            append(lines, FIELDS_SIZE, "Origin: ");
+            append(lines, FIELDS_SIZE, origin);
+            append(lines, FIELDS_SIZE, "\r\n");
+        }
+        if (begins(origin, "http")) {
+            append(lines, FIELDS_SIZE, "Referer: ");
+            append(lines, FIELDS_SIZE, origin);
+            append(lines, FIELDS_SIZE, "/\r\n");
+        }
+        in_clear();
+        in.put = collect;
+        in.limit = MAX_TEXT;
+        line.lines = lines;
+        line.foreign = !r->credentials || (r->credentials == 1 && cross);
+        line.heads = true;
+        result = fetch_as(&q);
+        good = result == DOS_NET_DONE && !in.lost && in.status &&
+               (!cross || allowed(line.head, origin, r->credentials == 2));
+        if (cross && result == DOS_NET_DONE && !good) {
+            put(lines, 400, "The server does not let this page read ");
+            append(lines, 400, r->url);
+            host_log(lines);
+        }
+    } else if (cross) {
+        good = false;
+    }
+    if (good) {
+        to->status = in.status;
+        to->url = in.from;
+        to->head = line.head;
+        to->data = in.data;
+        to->len = in.len;
+        in.from = NULL;
+        in.data = NULL;
+        line.head = NULL;
+        line.head_room = 0;
+    }
+    in_clear();
+    free(lines);
+    return result;
+}
+
+void host_request_now(const request *r, reply *to) { ask_now(r, to); }
+
+/* The next request of the scripts. False: there is none. */
+static bool request_next(void)
+{
+    ask *const a = asks;
+    reply to;
+    if (!a || !now || rest_stopped)
+        return false;
+    asks = a->next;
+    a->next = NULL;
+    stop = false;
+    work(true);
+    say("Loading data...");
+    memset(&to, 0, sizeof(to));
+    const int result = a->r.method && a->r.url && a->r.head && a->r.type ? ask_now(&a->r, &to) : DOS_NET_DONE;
+    if (!line.dropped && !step_ended(result) && !rest_stopped && wanted.how == SAVE) {
+        a->next = asks;                 /* once more, after that */
+        asks = a;
+    } else {
+        if (!line.dropped && !leaves() && !closing)
+            js_answer(now, a->r.id, &to);
+        ask_free(a);
+    }
+    host_reply_done(&to);
+    return true;
+}
+
+/* ---- the scripts of the page ---- */
+
+static char *script_wanted;             /* js_next() has asked for it, a relative address */
+
+/* The next step of them. False: nothing is to be done. */
+static bool script_next(void)
+{
+    const char *url;
+    int result = DOS_NET_DONE;
+    if (!now || rest_stopped)
+        return false;
+    stop = false;
+    if (!script_wanted) {
+        if (!js_next(now, &url))
+            return false;
+        script_wanted = url ? copy_text(url) : NULL;
+        if (url && !script_wanted)
+            js_loaded(now, NULL, 0, NULL);
+    }
+    if (script_wanted) {
+        work(true);
+        say("Loading scripts...");
+        const text *t = text_load(script_wanted, base_url(), "*/*", &result);
+        if (!step_ended(result) && !t)
+            return true;                /* the page goes, or it waits for the line */
+        if (t)
+            say("Running scripts...");
+        free(script_wanted);
+        script_wanted = NULL;
+        js_loaded(now, t ? t->data : NULL, t ? t->len : 0, t ? t->from : NULL);
+    }
+    return true;
+}
+
+/* ---- keys and clicks, for the scripts first ---- */
+
+typedef struct kept { MSG m; int with; } kept;
+static kept kept_ones[24];
+static int kept_count;
+
+static bool field_key(HWND h, int vk);
+
+static bool scrolls(int vk)             /* and nothing else, if no script wants it */
+{
+    return vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_PRIOR ||
+           vk == VK_NEXT || vk == VK_HOME || vk == VK_END;
+}
+
+/* Whether scripts may get to know of the message */
+static bool for_scripts(const MSG *m)
+{
+    const int vk = (int)m->wParam;
+    if (!now || !js_runs(now) || !m->hwnd || (m->hwnd != hview && m->hwnd != heditor && m->hwnd != hchoices))
+        return false;
+    switch (m->message) {
+    case WM_KEYDOWN:
+        if (vk == VK_ESCAPE && (js_busy(now) || (working && m->hwnd == hview)))
+            return false;
+        return js_watches(now, WATCH_KEYS) || (m->hwnd == hview ? !scrolls(vk) :
+               vk == VK_RETURN || vk == VK_TAB || vk == VK_ESCAPE);
+    case WM_KEYUP:
+        return js_watches(now, WATCH_KEYS);
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONUP:
+    case WM_USER:
+        return m->hwnd == hview;
+    case WM_MOUSEMOVE:
+        return m->hwnd == hview && js_watches(now, WATCH_MOVE);
+    default:
+        return false;
+    }
+}
+
+static void keep_message(const MSG *m)
+{
+    kept *last = kept_count ? &kept_ones[kept_count - 1] : NULL;
+    if (m->message != WM_MOUSEMOVE)
+        script_wishes = 0;              /* the user is there */
+    if (!last || m->message != WM_MOUSEMOVE || last->m.message != WM_MOUSEMOVE) {
+        if (kept_count == (int)(sizeof(kept_ones) / sizeof(kept_ones[0])))
+            return;                     /* as a full keyboard buffer */
+        last = &kept_ones[kept_count++];
+    }
+    last->m = *m;
+    last->with = (GetKeyState(VK_CONTROL) < 0 ? WITH_CTRL : 0) | (GetKeyState(VK_SHIFT) < 0 ? WITH_SHIFT : 0) |
+                 (GetKeyState(VK_MENU) < 0 ? WITH_ALT : 0);
+}
+
+/* The character of a key as far as scripts want to know it: of an English keyboard */
+static uint32_t key_character(int vk, int with)
+{
+    static const char plain[] = ";=,-./`", upper[] = ":+<_>?~", more[] = "[\\]'", more_upper[] = "{|}\"",
+                      digits[] = ")!@#$%^&*(";
+    const bool shift = (with & WITH_SHIFT) != 0;
+    if (vk >= 'A' && vk <= 'Z')
+        return (uint32_t)(shift != ((GetKeyState(VK_CAPITAL) & 1) != 0) ? vk : vk + 0x20);
+    if (vk >= '0' && vk <= '9')
+        return (uint32_t)(shift ? digits[vk - '0'] : vk);
+    if (vk >= 0x60 && vk <= 0x69)       /* the numeric pad */
+        return (uint32_t)(vk - 0x60 + '0');
+    if (vk >= 0xBA && vk <= 0xC0)
+        return (uint8_t)(shift ? upper : plain)[vk - 0xBA];
+    if (vk >= 0xDB && vk <= 0xDE)
+        return (uint8_t)(shift ? more_upper : more)[vk - 0xDB];
+    return vk == VK_SPACE ? ' ' : 0;
+}
+
+/* What has been typed since the last time */
+static void typed_tell(void)
+{
+    node *const n = typed && heditor && now ? page_edited(now) : NULL;
+    if (typed && editor_sync() && n && js_runs(now))
+        js_tell(now, "input", n, NULL);
+}
+
+static void deliver(const kept *k)
+{
+    MSG m = k->m, c;
+    target t;
+    const HWND h = m.hwnd;
+    const int x = (int16_t)LOWORD(m.lParam), y = (int16_t)HIWORD(m.lParam), vk = (int)m.wParam;
+    if (h != hview && h != heditor && h != hchoices)
+        return;                         /* the field is not there any more */
+    with_keys = k->with;
+    node *at = NULL;
+    if (m.message >= WM_MOUSEFIRST && m.message <= WM_MOUSELAST)
+        at = page_at(now, x + at_x, y + at_y, &t) ? t.at : NULL;
+    switch (m.message) {
+    case WM_KEYDOWN:
+        typed_tell();
+        if (js_watches(now, WATCH_KEYS) &&
+            !js_key(now, page_edited(now) ? page_edited(now) : page_focused(now, &t), "keydown", vk,
+                    key_character(vk, k->with), k->with, (m.lParam & 0x40000000) != 0))
+            return;
+        if ((h != hview && h != heditor && h != hchoices) || (h != hview && field_key(h, vk)))
+            return;
+        TranslateMessage(&m);
+        DispatchMessage(&m);
+        while (h == heditor && PeekMessage(&c, h, WM_CHAR, WM_CHAR, PM_REMOVE))
+            DispatchMessage(&c);
+        typed_tell();
+        return;
+    case WM_KEYUP:
+        DispatchMessage(&m);
+        js_key(now, page_edited(now) ? page_edited(now) : page_focused(now, &t), "keyup", vk,
+               key_character(vk, k->with), k->with, false);
+        return;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        if (at)
+            js_mouse(now, at, "mousedown", x, y, 0);
+        node *const had = page_edited(now) ? page_edited(now) : page_focused(now, &t);
+        DispatchMessage(&m);            /* it closes the editor */
+        at = page_at(now, x + at_x, y + at_y, &t) ? t.at : NULL;
+        if (had && page_focused(now, &t) == had && (!at || node_active(now, at) != had)) {
+            page_focus_on(now, NULL);
+            js_tell(now, "blur", had, NULL);
+        }
+        return;
+    }
+    case WM_LBUTTONUP:
+        if (at)
+            js_mouse(now, at, "mouseup", x, y, 0);
+        break;
+    case WM_MOUSEMOVE:
+        js_mouse(now, at, "mousemove", x, y, 0);
+        return;
+    default:
+        break;
+    }
+    DispatchMessage(&m);
+}
+
+/* All that has been kept, and with `timers` those that are due */
+static void serve(bool timers)
+{
+    static uint32_t last;               /* the timers must not hold up the network */
+    if (!now || js_busy(now) || telling)
+        return;
+    telling = true;
+    while (kept_count && js_runs(now) && !closing && !leaves()) {
+        const kept k = kept_ones[0];
+        memmove(kept_ones, kept_ones + 1, (size_t)--kept_count * sizeof(kept));
+        deliver(&k);
+        came = true;
+    }
+    if (!leaves())
+        typed_tell();
+    if (went_from) {
+        char *const from = went_from;
+        went_from = NULL;
+        if (js_runs(now) && !leaves())
+            js_went(now, visits[here]->state, from, here_url());
+        free(from);
+    }
+    if (js_runs(now) && (scrolled || resized)) {
+        const bool size = resized;
+        if (scrolled && !leaves() && js_watches(now, WATCH_SCROLL))
+            js_moved(now, false);
+        scrolled = resized = false;
+        if (size && !leaves())
+            js_moved(now, true);
+    }
+    telling = false;
+    if (timers && js_runs(now) && !leaves() && !closing && js_wait(now) == 0 && GetTickCount() - last > 60) {
+        js_tick(now);
+        last = GetTickCount();
+    }
+}
+
+/* The page on display goes: so does what was meant for it */
+static void scripts_forget(void)
+{
+    kept_count = 0;
+    typed = scrolled = resized = false;
+    dialogs = 0;
+    free(went_from);
+    went_from = NULL;
+    free(script_wanted);
+    script_wanted = NULL;
+    while (asks) {
+        ask *a = asks;
+        asks = a->next;
+        ask_free(a);
+    }
+}
+
+/* ---- the loop ---- */
+
 static void hover_again(void);
+
+/* How long until the page should be laid out again: a long one takes time */
+static int until_show(void)
+{
+    const uint32_t since = GetTickCount() - shown_at, pause = came ? 0 : 100 + shown_for * 2;
+    return !now || !page_changed(now) ? -1 : since >= pause ? 0 : (int)(pause - since);
+}
 
 static void run(void)
 {
     MSG m;
-    bool loaded = false, pictures_came = false;
+    bool loaded = false, came_more = false;
+    int how = NEW, placed = 0;
     while (!closing) {
         if (wanted.url || wanted.how == CONNECT) {
+            how = wanted.how;
             load();                     /* it says how that has ended */
+            placed = at_y;
             loaded = true;
-            pictures_came = false;
-        } else if (picture_next()) {
-            pictures_came = true;
-        } else {
-            if (pictures_came && !pictures_stopped)
-                say("Done.");
-            if (loaded || pictures_came)
-                hover_again();
-            loaded = pictures_came = false;
-            work(false);
-            if (!GetMessage(&m, 0, 0, 0))
-                break;
-            handle(&m);
+            came_more = false;
+            continue;
         }
+        stop = false;
+        serve(true);
+        if (leaves() || closing)
+            continue;
+        if (until_show() == 0 && !page_sheet(now)) {
+            show();
+            came = false;
+        }
+        if (sheet_next() || script_next() || request_next() || picture_next()) {
+            came_more = true;
+            continue;
+        }
+        if (came_more && !rest_stopped)
+            say("Done.");
+        if (loaded && now && at_y == placed && how != SAVE && how != CONNECT) {
+            if (page_changed(now))
+                show();
+            page_place(how);            /* it may be elsewhere now */
+        }
+        if (loaded || came_more)
+            hover_again();
+        loaded = came_more = false;
+        work(false);
+        int pause = now ? js_wait(now) : -1;
+        const int next = until_show();
+        pause = pause < 0 || (next >= 0 && next < pause) ? next : pause;
+        if (pause == 0) {
+            pump();
+            continue;
+        }
+        if (pause > 0)                  /* WM_TIMER only ends GetMessage() */
+            SetTimer(hmain, 2, (UINT)(pause > 60000 ? 60000 : pause), NULL);
+        if (!GetMessage(&m, 0, 0, 0))
+            break;
+        KillTimer(hmain, 2);
+        handle(&m);
+        pump();
     }
 }
 
@@ -2050,6 +3541,15 @@ static void set_text_size(int size)
     show();
 }
 
+/* The page on display with other settings: without the network, if possible */
+static void page_again(void)
+{
+    if (here < 0)
+        return;
+    wish(here_url(), NULL, copy_find(visits[here]->id) || begins(here_url(), "about:") ? here : AGAIN);
+    again = true;
+}
+
 static void link_wish(const char *address, int how)
 {
     char *url = (char *)malloc(URL_SIZE);
@@ -2144,6 +3644,8 @@ static void command(int id)
     case IDM_STOP:
         KillTimer(hmain, 1);
         stop = true;
+        if (now && (working || js_busy(now)))
+            js_stop(now);
         break;
     case IDM_RELOAD:
         if (here >= 0 && (!visits[here]->body ||
@@ -2160,12 +3662,25 @@ static void command(int id)
         pictures_on = !pictures_on;
         set_number("Pictures", pictures_on);
         if (pictures_on) {
-            pictures_stopped = false;
+            rest_stopped = false;
             pictures_want();
         } else {
-            pictures_stopped = true;
+            rest_stopped = true;
             stop = stop || (working && line.pictures);
         }
+        break;
+    case IDM_STYLES:
+        styles_on = !styles_on;
+        set_number("Styles", styles_on);
+        page_again();
+        break;
+    case IDM_SCRIPTS:
+        scripts_on = !scripts_on;
+        set_number("Scripts", scripts_on);
+        page_again();
+        break;
+    case IDM_MESSAGES:
+        wish("about:scripts", NULL, NEW);
         break;
     case IDM_SET_HOME:
         if (here >= 0)
@@ -2182,7 +3697,7 @@ static void command(int id)
         break;
     case IDM_ABOUT:
         MessageBox(hmain, "WinWeb\nNative Windows 3.x API for murm386.\n\n"
-                          "HTML with tables and forms; GIF, PNG and JPEG.\n"
+                          "HTML with tables and forms, CSS, JavaScript; GIF, PNG and JPEG.\n"
                           "HTTP and HTTPS through the modem.",
                    "About WinWeb", MB_OK | MB_ICONINFORMATION);
         break;
@@ -2285,7 +3800,7 @@ static void view_hover(int x, int y)
         free(url);
         return;
     }
-    SetCursor(t.field && node_field(t.field)->type >= FIELD_SUBMIT ? hand : arrow);
+    SetCursor((t.field && node_field(t.field)->type >= FIELD_SUBMIT) || node_hand(now, t.at) ? hand : arrow);
     say_hover("");
 }
 
@@ -2304,6 +3819,7 @@ static bool view_key(int vk)
 {
     const bool shift = GetKeyState(VK_SHIFT) < 0;
     target t;
+    node *n;
     switch (vk) {
     case VK_UP:
         scroll_to(at_x, at_y - LINE);
@@ -2324,8 +3840,8 @@ static bool view_key(int vk)
         scroll_to(at_x, at_y + view_h - LINE);
         break;
     case VK_SPACE:
-        if (now && page_focused(now, &t) && t.field) {
-            activate(&t);
+        if (now && (n = page_focused(now, &t)) != NULL && node_field(n)) {
+            click(n, 0, 0, 0);
             break;
         }
         scroll_to(at_x, shift ? at_y - view_h + LINE : at_y + view_h - LINE);
@@ -2341,8 +3857,8 @@ static bool view_key(int vk)
             focus_next(shift ? -1 : 1);
         break;
     case VK_RETURN:
-        if (now && page_focused(now, &t))
-            activate(&t);
+        if (now && (n = page_focused(now, &t)) != NULL)
+            click(n, 0, 0, 0);
         break;
     case VK_BACK:
         go_back(shift ? 1 : -1);
@@ -2358,8 +3874,8 @@ static bool view_key(int vk)
 
 static LRESULT CALLBACK ViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    static target pressed;
-    static bool is_pressed;
+    static const node *pressed;         /* only compared, the page may have gone meanwhile */
+    static int presses;                 /* 2: a double click */
     const int x = (int16_t)LOWORD(lp), y = (int16_t)HIWORD(lp);
     target t;
     switch (msg) {
@@ -2410,15 +3926,16 @@ static LRESULT CALLBACK ViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDBLCLK:
         editor_close(true);
         SetFocus(h);
-        is_pressed = now && page_at(now, x + at_x, y + at_y, &pressed);
+        pressed = NULL;
+        presses = msg == WM_LBUTTONDBLCLK ? 2 : 1;
+        if (now && page_at(now, x + at_x, y + at_y, &t))
+            pressed = node_active(now, t.at) ? node_active(now, t.at) : t.at;
         return 0;
     case WM_LBUTTONUP:
-        /* Both on the same one; `pressed` is only compared, the page may have
-         * gone meanwhile */
-        if (is_pressed && now && page_at(now, x + at_x, y + at_y, &t) && t.link == pressed.link &&
-            t.field == pressed.field)
-            activate(&t);
-        is_pressed = false;
+        if (pressed && now && page_at(now, x + at_x, y + at_y, &t) &&
+            (node_active(now, t.at) ? node_active(now, t.at) : t.at) == pressed)
+            click(t.at, x, y, presses);
+        pressed = NULL;
         return 0;
     case WM_RBUTTONUP:
         editor_close(true);
@@ -2429,8 +3946,10 @@ static LRESULT CALLBACK ViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             (hchoices && (HWND)LOWORD(lp) == hchoices && HIWORD(lp) == LBN_KILLFOCUS))
             PostMessage(h, WM_USER, wp, lp);            /* it is still busy */
         else if (hchoices && (HWND)LOWORD(lp) == hchoices && HIWORD(lp) == LBN_SELCHANGE &&
-                 edited && !node_field(edited)->many && !choosing)
+                 now && page_edited(now) && !node_field(page_edited(now))->many && !choosing)
             PostMessage(h, WM_USER, wp, lp);
+        else if (heditor && (HWND)LOWORD(lp) == heditor && HIWORD(lp) == EN_CHANGE)
+            typed = true;
         return 0;
     case WM_USER:
         editor_close(true);
@@ -2466,17 +3985,23 @@ static bool field_key(HWND h, int vk)
         }
         return true;
     }
-    if (!edited || (h != heditor && h != hchoices))
+    if (!now || !page_edited(now) || (h != heditor && h != hchoices))
         return false;
-    field *const f = node_field(edited);
+    field *const f = node_field(page_edited(now));
     if (vk == VK_TAB) {
         focus_next(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
     } else if (vk == VK_ESCAPE) {
         editor_close(false);
     } else if (vk == VK_RETURN && f->type != FIELD_AREA) {
+        node *const n = f->n, *const form = field_form(now, n);
+        const bool sends = f->type != FIELD_SELECT;
         editor_close(true);
-        if (h != 0 && f->type != FIELD_SELECT)
-            submit(f->form, NULL);
+        if (sends && form && form_button(now, form))
+            click(form_button(now, form), 0, 0, 0);
+        else if (sends && form && telling)
+            js_tell(now, "submit", form, NULL);
+        else if (sends && form)
+            submit(form, NULL);
     } else {
         /* The arrows in a list do not choose yet */
         choosing = h == hchoices;
@@ -2494,10 +4019,15 @@ static void handle(MSG *m)
         command(IDM_ADDRESS);           /* all of it: usually another one comes */
         return;
     }
-    if (m->message == WM_KEYDOWN && field_key(m->hwnd, (int)m->wParam))
+    const bool scripts = for_scripts(m);
+    if (!scripts && m->message == WM_KEYDOWN && field_key(m->hwnd, (int)m->wParam))
         return;
     if (TranslateAccelerator(hmain, keys, m))
         return;
+    if (scripts) {
+        keep_message(m);                /* serve() */
+        return;
+    }
     TranslateMessage(m);
     DispatchMessage(m);
 }
@@ -2600,6 +4130,7 @@ static void main_size(int w, int h)
     InvalidateRect(hmain, NULL, FALSE);
     if (w && width != view_w) {         /* always with room for the scroll bar */
         view_w = width;
+        resized = true;
         show();
     }
 }
@@ -2669,11 +4200,15 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         EnableMenuItem(m, IDM_FORWARD, here + 1 < visit_count ? MF_ENABLED : MF_GRAYED);
         EnableMenuItem(m, IDM_STOP, working ? MF_ENABLED : MF_GRAYED);
         CheckMenuItem(m, IDM_PICTURES, pictures_on ? MF_CHECKED : MF_UNCHECKED);
+        CheckMenuItem(m, IDM_STYLES, styles_on ? MF_CHECKED : MF_UNCHECKED);
+        CheckMenuItem(m, IDM_SCRIPTS, scripts_on ? MF_CHECKED : MF_UNCHECKED);
         for (int i = 0; i < 3; i++)
             CheckMenuItem(m, (UINT)(IDM_SMALL + i), i == text_size ? MF_CHECKED : MF_UNCHECKED);
         return 0;
     }
     case WM_TIMER:
+        if (wp != 1)
+            return 0;
         KillTimer(h, 1);
         if (now && !working) {
             int seconds;
@@ -2761,7 +4296,11 @@ static void menu_make(void)
     AppendMenu(m, MF_STRING, IDM_LARGE, "&Large Text");
     AppendMenu(m, MF_SEPARATOR, 0, NULL);
     AppendMenu(m, MF_STRING, IDM_PICTURES, "Load &Pictures");
+    AppendMenu(m, MF_STRING, IDM_STYLES, "Use St&yle Sheets");
+    AppendMenu(m, MF_STRING, IDM_SCRIPTS, "Run S&cripts");
+    AppendMenu(m, MF_SEPARATOR, 0, NULL);
     AppendMenu(m, MF_STRING, IDM_SOURCE, "S&ource");
+    AppendMenu(m, MF_STRING, IDM_MESSAGES, "Script Messa&ges");
     m = popup(bar, "&Go");
     AppendMenu(m, MF_STRING, IDM_BACK, "&Back\tAlt+Left");
     AppendMenu(m, MF_STRING, IDM_FORWARD, "&Forward\tAlt+Right");
@@ -2793,6 +4332,7 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
     TEXTMETRIC tm;
     (void)prev;
     hinst = inst;
+    stack_end = (uintptr_t)__builtin_frame_address(0) - WINAPP_STACK + 4096;
     net = dos_net();                    /* its reader of tags is needed for files, too */
     if (!net) {
         MessageBox(0, "The firmware of murm386 is too old for WinWeb, or has been built without "
@@ -2823,6 +4363,8 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
     text_size = (int)GetPrivateProfileInt("Settings", "TextSize", FONT_MEDIUM, INI);
     text_size = text_size > FONT_LARGE ? FONT_MEDIUM : text_size;
     pictures_on = GetPrivateProfileInt("Settings", "Pictures", 1, INI) != 0;
+    styles_on = GetPrivateProfileInt("Settings", "Styles", 1, INI) != 0;
+    scripts_on = GetPrivateProfileInt("Settings", "Scripts", 1, INI) != 0;
     page_fonts(text_size);
 
     small_font = (HFONT)GetStockObject(ANSI_VAR_FONT);
@@ -2877,7 +4419,7 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
     page_free(now);
     now = NULL;
     now_id = 0;
-    while (copy_drop() || picture_drop()) {}
+    while (make_room() || text_drop(false)) {}
     while (visit_count)
         visit_free(visits[--visit_count]);
     while (cookies) {
@@ -2885,8 +4427,16 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show_how)
         cookies = c->next;
         cookie_free(c);
     }
+    while (all_stored) {
+        stored *o = all_stored;
+        all_stored = o->next;
+        stored_free(o);
+    }
+    scripts_forget();
+    free(messages);
     in_clear();
     free(in.z);
+    free(line.head);
     page_fonts_free();
     if (colours_palette())
         DeleteObject(colours_palette());

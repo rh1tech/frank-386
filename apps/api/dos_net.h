@@ -21,7 +21,8 @@
 
 #pragma pack(push, 8)
 
-#define DOS_NET_API_VERSION 27u         /* the first DOS_API_VERSION with it */
+#define DOS_NET_API_VERSION 28u         /* 27: the first DOS_API_VERSION with it; 28: what is
+                                         * marked so here. dos_net_has() tells. */
 #define DOS_NET_URL_SIZE    2200u       /* the longest address, with its 0 */
 
 enum {
@@ -85,6 +86,10 @@ typedef struct dos_net_request {
     const char *(*fields)(void *context, const char *url);
     /* What the server gets to know as Accept, or NULL */
     const char *accept;
+    /* Since 28, all of them may be left out by the size: */
+    const char *method;                 /* "PUT"; NULL: POST if there is a body, else GET */
+    const char *type;                   /* of the body, NULL: that of a form */
+    uint32_t length;                    /* of the body, 0: up to its 0 */
 } dos_net_request;
 
 /* Character sets */
@@ -109,6 +114,16 @@ typedef struct dos_net_html_events {
     /* The attributes that are of interest, up to a NULL. NULL: all of them. */
     const char *const *attributes;
 } dos_net_html_events;
+
+/* The same for html_open(), with what a page with scripts needs besides */
+typedef struct dos_net_html_reader {
+    uint32_t size;                      /* sizeof(dos_net_html_reader) */
+    void (*text)(void *context, uint32_t c);
+    void (*tag)(void *context, const char *name, int closing);
+    const char *const *attributes;
+    void (*raw)(void *context, uint32_t c);     /* the text in <script> and <style>, or NULL */
+    void (*comment)(void *context, uint32_t c); /* in a comment, 0 at its end; or NULL */
+} dos_net_html_reader;
 
 /* Append-only block. X(return type, name, parameters). */
 #define DOS_NET_API_FIELDS(X) \
@@ -143,7 +158,8 @@ typedef struct dos_net_html_events {
                          void *context, int charset)) \
     X(void, html_feed, (dos_net_html *html, const void *data, uint32_t len)) \
     X(void, html_end, (dos_net_html *html)) \
-    X(const char *, html_attribute, (const dos_net_html *html, const char *name)) /* or NULL */ \
+    X(const char *, html_attribute, (const dos_net_html *html, const char *name)) /* or NULL; \
+                         * since 28 the name "/" is there if the tag ends in "/>" */ \
     X(void, html_skip, (dos_net_html *html)) \
     X(int, html_charset, (const dos_net_html *html)) \
     /* "text/html; charset=koi8-r", or -1 */ \
@@ -152,7 +168,13 @@ typedef struct dos_net_html_events {
     /* The end of what was written, up to 4 bytes without a 0; the next \
      * character, or 0 at the end */ \
     X(char *, utf8_put, (char *to, uint32_t c)) \
-    X(uint32_t, utf8_get, (const char **from))
+    X(uint32_t, utf8_get, (const char **from)) \
+    /* Since 28. As html_start(); size: of the memory at `html`, html_size() at \
+     * least. More of it is room for the attributes of one tag, 6 KB else. */ \
+    X(void, html_open, (dos_net_html *html, uint32_t size, const dos_net_html_reader *events, \
+                        void *context, int charset)) \
+    /* All attributes of the tag: name, 0, value, 0, the next name ... */ \
+    X(const char *, html_attributes, (const dos_net_html *html, uint32_t *size))
 
 typedef struct dos_net_api {
     uint32_t version, size;
@@ -161,6 +183,10 @@ typedef struct dos_net_api {
 #undef DOS_NET_FIELD
 } dos_net_api;
 #pragma pack(pop)
+
+/* An older firmware has a shorter table: dos_net_has(net, html_open) */
+#define dos_net_has(net, name) \
+    ((net)->size >= offsetof(dos_net_api, name) + sizeof((net)->name))
 
 #ifndef DOS_OS_API_SYS_TABLE_BASE
 #define DOS_OS_API_SYS_TABLE_BASE ((void *)(0x10100000ul))

@@ -2450,7 +2450,7 @@ static void on_print(void *context, const char *text)
 static bool load(const char *body, bool replace, bool save)
 {
     static const dos_net_sink sink = { on_begin, on_data, NULL };
-    dos_net_request request = { sizeof(request), w->target.url, body, NULL, NULL };
+    dos_net_request request = { .size = sizeof(request), .url = w->target.url, .body = body };
     int result;
     for (unsigned i = 0;; ++i) {
         w->loading = true;

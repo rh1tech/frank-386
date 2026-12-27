@@ -855,13 +855,18 @@ was reported in the captured benchmark round.
 - [x] What `WGET` and `WEB` consist of is open to programs: slot 126 of the
   table, `apps/api/dos_net.h`, API version 27.
 - [x] WinWeb (`apps/winapps/winweb`), a graphical browser for WINN, uses it.
-  Run on the host build with files for the network; WINWEB.EXE is 80 KB.
-- [ ] To verify on hardware: WinWeb with pages of the Internet (pictures, a
-  form, Stop, saving a file, the question about Wi-Fi), how long large
-  pictures take, `WEB` and `WGET` after it, `WGET` when a program has ended
-  without `close()`.
-- [ ] WinWeb has no style sheets, no scripts, no WebP and no SVG. A page's
-  pictures come one after another, each by a connection of its own.
+- [x] Verified on hardware: WinWeb with pages of the Internet.
+- [x] WinWeb takes style sheets (`style.c`, `layout.c`) and runs scripts
+  (`script.c`, `prelude.js`). The JavaScript engine is QuickJS-ng in the upper
+  flash block (383 KB), open to programs: slot 127 of the table,
+  `apps/api/dos_js.h`, API version 28. Run on the host build: test pages
+  compared with Chromium, copies of pypi.org and nodejs.org (Next.js), random
+  changes of the tree under AddressSanitizer, little memory.
+- [ ] To verify on hardware: pages with scripts, how long they take, the stack
+  of 256 KB, ESC while a script runs.
+- [ ] WinWeb has no canvas, no SVG, no WebP, no fonts of the network;
+  `localStorage` is forgotten when it ends. A page's files come one after
+  another, each by a connection of its own.
 
 ## TODO: OSD
 

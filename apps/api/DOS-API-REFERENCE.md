@@ -44,7 +44,8 @@ Important public slots:
 | 123 | physical VRAM access | `dos_video_raw.h` |
 | 124 | FRANK Dev service block: `dos_frank()` | `dos_frank.h` |
 | 125 | PicoMite service block: `dos_picomite()` | `dos_picomite.h` |
-| 126 | network service block: `dos_net()` (API v27) | `dos_net.h` |
+| 126 | network service block: `dos_net()` (API v27, more in v28) | `dos_net.h` |
+| 127 | JavaScript engine: `dos_js()` (API v28) | `dos_js.h` |
 
 API v26 compatibility blocks are available to RP2350 ARM native children
 requesting API v26 or later and at least `DOS_COMPAT_STACK_SIZE` (64 KiB)
@@ -323,7 +324,7 @@ on a firmware before API v27 or built without the modem.
 |---|---|
 | `state` | modem, connection, name of the network, IP and DNS address |
 | `wifi`, `ping` | the commands `WIFI` and `PING`; their arguments, their ERRORLEVEL |
-| `open`, `request`, `close`, `progress` | GET and POST by HTTP and HTTPS, with redirections |
+| `open`, `request`, `close`, `progress` | GET, POST and (API v28) other methods by HTTP and HTTPS, with redirections |
 | `url_join`, `url_file_name` | an address relative to another; an 8.3 name for a file |
 | `inflate_size`, `inflate_start`, `inflate_feed` | gzip, zlib and raw deflate, piece by piece |
 | `html_*` | a reader of HTML: text in Unicode, tags, attributes |
@@ -360,10 +361,56 @@ int get(FILE *file)
   goes through `inflate_start()` and `inflate_feed()`.
 - The memory of `inflate_*` and `html_*` is the program's: `inflate_size()`
   (34 KB) and `html_size()` bytes, aligned to 4.
+- API v28 adds `method`, `type` and `length` to `dos_net_request` (the `size`
+  tells the firmware whether they are there) and two functions at the end of
+  the block: `html_open()` is `html_start()` with callbacks for comments and
+  for the text of scripts and style sheets, `html_attributes()` gives all
+  attributes of a tag. `dos_net_has(net, html_open)` asks for them.
 - The modem encrypts HTTPS, but does not check the server's certificate.
 - Core 0, thread context only.
 
-## 13. API boundary
+## 13. JavaScript
+
+The firmware has the engine QuickJS-ng (`src/quickjs`, MIT License) in the
+upper part of its flash. `dos_js.h` leads to it; the program needs one more
+source file, `dos-api-js.S`, and calls the functions of `quickjs.h` by their
+names. `apps/winapps/winweb` runs the scripts of web pages with it.
+
+```c
+static void *zeroed(void *pool, size_t n, size_t size) { return calloc(n, size); }
+static void *get(void *pool, size_t size) { return malloc(size); }
+static void put(void *pool, void *at) { free(at); }
+static void *resize(void *pool, void *at, size_t size) { return realloc(at, size); }
+static const JSMallocFunctions memory = { zeroed, get, put, resize, NULL };
+
+int main(void)
+{
+    static const char text[] = "[1, 2, 3].map(x => x * x).join()";
+    if (!dos_js_start())
+        return 1;                       /* a firmware before API v28 */
+    JSRuntime *rt = JS_NewRuntime2(&memory, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue v = JS_Eval(ctx, text, sizeof(text) - 1, "main.js", JS_EVAL_TYPE_GLOBAL);
+    const char *t = JS_ToCString(ctx, v);
+    puts(t ? t : "?");                  /* 1,4,9 */
+    JS_FreeCString(ctx, t);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return 0;
+}
+```
+
+- All memory is the program's. A context takes about 130 KB in a great many
+  small blocks; WinWeb has a pool of its own for them (`pool.c`).
+- Each JavaScript function that calls another takes 200 to 700 bytes of
+  stack, the compiler takes it as well. The program asks for a large one by
+  `__native_ez_process_requirements` (a WINN application: `STACK` of
+  `win_app()`) and tells the engine its size: `JS_SetMaxStackSize()`.
+- Text for `JS_Eval()` ends with a 0 that its length does not count.
+- Core 0, thread context only.
+
+## 14. API boundary
 
 `apps/api` contains platform/DOS/runtime interfaces reusable by unrelated native
 applications.
