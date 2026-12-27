@@ -90,6 +90,9 @@ void *jit16_table(void);                /* cpu_state.f16.table */
 #ifndef JIT32_BATCH
 #define JIT32_BATCH 2048u
 #endif
+#ifndef JIT32_PERIOD
+#define JIT32_PERIOD (arena_size < JIT32_TIGHT ? 3072u : 6144u)
+#endif
 /* The tables of fast32's traces, for its helpers: as jit16_tables, but heat
  * is not always before the counts */
 extern struct jit32_place { uint16_t *heat; jit16_slot_t *slot; uint32_t slots; /* that less 1 */ } jit32_place;
@@ -121,6 +124,7 @@ uint32_t jit32_rest(uint32_t ret);      /* of a trace, after the call that retur
  * epoch ends when the page table may be another one. */
 void *jit32_piece(uint32_t host, uint32_t offset, uint32_t size, uint32_t epoch);
 bool jit32_has_code(uint32_t physical, uint32_t size);          /* pages */
+bool jit32_near_code(uint32_t physical, uint32_t size);         /* only while fast32p is in its arena */
 uint32_t f32p_look(uint32_t offset);    /* fast32p.inl */
 uint8_t *f32p_direct_edge(uint32_t offset, uint32_t size, bool store);
 uint32_t f32p_plain(uint32_t offset, bool *writable);

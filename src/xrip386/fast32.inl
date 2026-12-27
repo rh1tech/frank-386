@@ -90,7 +90,7 @@ static inline void f32_x87(uint32_t *tables, const uint32_t *handlers)
 }
 /* One that needs more than the host's single precision, by fpu.c: D8 to DF
  * less D8. False: XRIP does it (#UD, or it uses EFLAGS). */
-uint32_t F32_CODE(f32_fpu)(uint32_t opcode, uint32_t modrm, uint32_t address)
+static inline __attribute__((always_inline)) uint32_t f32_fpu_body(uint32_t opcode, uint32_t modrm, uint32_t address)
 {
     CPU *const c = active_cpu;
     const uint32_t group = modrm >> 3 & 7u, st = modrm & 7u;
@@ -107,6 +107,7 @@ uint32_t F32_CODE(f32_fpu)(uint32_t opcode, uint32_t modrm, uint32_t address)
     }
     return fpu_exec1(c->fpu, c, (int)opcode, (int)group, st);
 }
+uint32_t F32_CODE(f32_fpu)(uint32_t opcode, uint32_t modrm, uint32_t address) { return f32_fpu_body(opcode, modrm, address); }
 
 /* Another stack segment for fast32: with base 0 and ESP, or the handlers of
  * fast32_own_stack, and other traces. */
@@ -415,7 +416,7 @@ static inline __attribute__((always_inline)) void f32_fill(uint8_t *d, uint32_t 
 /* PSRAM gives the lines of the cache twice as fast one behind the other as
  * here and there: from it to it 64 bytes at once, not a word from here and one
  * to there. How many bytes that were: */
-static uint32_t F32_CODE(f32_copy_blocks)(uint8_t *d, const uint8_t *s, uint32_t bytes)
+static inline __attribute__((always_inline)) uint32_t f32_copy_body(uint8_t *d, const uint8_t *s, uint32_t bytes)
 {
     uint32_t v[16], k = 0;
 #if F32_PAST_CACHE
@@ -431,17 +432,19 @@ static uint32_t F32_CODE(f32_copy_blocks)(uint8_t *d, const uint8_t *s, uint32_t
     }
     return k;
 }
+static uint32_t F32_CODE(f32_copy_blocks)(uint8_t *d, const uint8_t *s, uint32_t bytes) { return f32_copy_body(d, s, bytes); }
+static uint32_t F32_PAGED(f32p_copy_blocks)(uint8_t *d, const uint8_t *s, uint32_t bytes) { return f32_copy_body(d, s, bytes); }
 #if F32_PAST_PAGES      /* (memory by either address) */
 #define F32_SAME_CHIP(d, s) (PHYSICAL(d) < 0x1000000u && ((uintptr_t)(d) >> 24 == (uintptr_t)(s) >> 24 || (uintptr_t)(d) - (uintptr_t)(s) + 0x1000000u - PAST_ALIAS < 0x2000000u || (uintptr_t)(s) - (uintptr_t)(d) + 0x1000000u - PAST_ALIAS < 0x2000000u))
 #else
 #define F32_SAME_CHIP(d, s) ((uintptr_t)(d) >> 24 == (uintptr_t)(s) >> 24)
 #endif
-/* MOVS of a block that does not start within what it is copied from */
-static inline __attribute__((always_inline)) void f32_copy(uint8_t *d, const uint8_t *s, uint32_t bytes)
+/* MOVS of a block that does not start within what it is copied from; near: fast32p asks, and is there */
+static inline __attribute__((always_inline)) void f32_copy(uint8_t *d, const uint8_t *s, uint32_t bytes, bool near)
 {
     uint32_t k = 0;
     if (bytes >= 64u && F32_SAME_CHIP(d, s))
-        k = f32_copy_blocks(d, s, bytes);
+        k = near ? f32p_copy_blocks(d, s, bytes) : f32_copy_blocks(d, s, bytes);
     if (!(d < s && d + 4 > s))
         for (; k + 4u <= bytes; k += 4u) {
             uint32_t v;
@@ -479,7 +482,7 @@ static inline __attribute__((always_inline)) bool f32_blocks(uint32_t opcode, ui
             f32_fill(d, v, bytes);
             moved = bytes;
         } else if (d && !(di > si && di < si + bytes) && (s = f32_direct(si, bytes))) {
-            f32_copy(d, s, bytes);
+            f32_copy(d, s, bytes, false);
             moved = bytes;
         } else if (!d && kind == 0xA4 && n > 1u && di - 0xA0000u < 0x10000u) {
             /* the device takes the block at once, or whole elements of a part of it */

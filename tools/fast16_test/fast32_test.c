@@ -1019,7 +1019,7 @@ static bool block_test(void)
             f32_fill(is + d, v, bytes);
         } else {
             memmove(want + d, is + s, bytes);
-            f32_copy(is + d, is + s, bytes);
+            f32_copy(is + d, is + s, bytes, turn & 32u);
         }
         if (!memcmp(want, is, SIZE)) continue;
         printf("%s of %u bytes from %x to %x differs\n", turn & 16u ? "fill" : "copy", bytes, s, d);

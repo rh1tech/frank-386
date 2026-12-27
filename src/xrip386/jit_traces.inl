@@ -10,13 +10,14 @@
  *   MOVE_FACTS(k, to)  that goes with its code, to word to of the arena
  *   HOT              so many jumps to an address, and its path is recorded
  *   BATCH            words that make room at once
+ *   PERIOD           the heat halves after so many times 1024 instructions
  *   HEAD             bytes before the code of a trace, the first two its number
  *   STATS            jit16_stats_t
  *   UNLINKED(at, x)  the code of an exit at address at whose trace x goes
  *   SKIP(hw2, to)    halfwords of data after a branch
  */
-/* So many jumps to an address within JIT16_PERIOD * 1024 instructions make
- * a trace; the heat halves then. */
+/* So many jumps to an address within PERIOD * 1024 instructions make a
+ * trace; the heat halves then. */
 #ifndef JIT16_HOT
 #define JIT16_HOT 200u
 #endif
@@ -272,7 +273,7 @@ static void forget_all(void)
 static void tick(uint32_t count)
 {
     ticks += count > 1024u ? count / 1024u : 1u;
-    if (ticks < JIT16_PERIOD)
+    if (ticks < PERIOD)
         return;
     ticks = 0;
     memset(COUNTS, 256u - HOT, N_COUNTS);

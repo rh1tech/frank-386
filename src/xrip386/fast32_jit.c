@@ -35,8 +35,10 @@
 #include "platform.h"
 #if defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)         /* with fast32: only while that is loaded (fast32.inl) */
 #define JIT32_SRAM(name) __attribute__((noinline, used, section(".fast32.both"))) name
+#define JIT32_PAGED(name) __attribute__((noinline, used, section(".fast32p.text"))) name
 #else
 #define JIT32_SRAM(name) name
+#define JIT32_PAGED(name) name
 #endif
 #include "cpu.h"
 #include "fast16_jit.h"
@@ -368,6 +370,7 @@ _Static_assert(sizeof(struct jit32_memory) <= JIT32_MEMORY, "");
 
 #define HOT (max_traces > JIT16_TRACES ? JIT32_HOT : JIT16_HOT)
 #define BATCH (max_traces > JIT16_TRACES ? JIT32_BATCH : JIT16_BATCH)
+#define PERIOD (max_traces > JIT16_TRACES ? JIT32_PERIOD : JIT16_PERIOD)
 #define HEAD 8u                 /* its number, its EIP */
 #define STATS jit32_stats
 #define UNLINKED(at, x) branch_bits(at, (uint32_t)(uintptr_t)H->link, true)
@@ -402,7 +405,7 @@ static void mark(uint32_t lo, uint32_t hi)              /* EIPs */
 }
 #define BIT(map, k) ((map)[(k) >> 5] >> ((k) & 31u) & 1u)
 #define SET(map, k) ((map)[(k) >> 5] |= 1u << ((k) & 31u))
-bool jit32_has_code(uint32_t physical, uint32_t size)
+static inline __attribute__((always_inline)) bool has_code(uint32_t physical, uint32_t size)
 {
     if (!paged || !jit32_code_size || physical >= jit32_code + jit32_code_size || physical + size <= jit32_code) return false;
     for (uint32_t at = 0; at < size; at += 0x1000u) {
@@ -411,6 +414,8 @@ bool jit32_has_code(uint32_t physical, uint32_t size)
     }
     return false;
 }
+bool jit32_has_code(uint32_t physical, uint32_t size) { return has_code(physical, size); }
+bool JIT32_PAGED(jit32_near_code)(uint32_t physical, uint32_t size) { return has_code(physical, size); }     /* the same, for fast32p */
 /* A bound that fits an immediate: 8 significant bits */
 static uint32_t rounded(uint32_t v, bool up)
 {
@@ -3350,14 +3355,14 @@ bool JIT32_SRAM(jit32_ready)(uint32_t extended)
 }
 static __attribute__((noinline)) void cool_down(void)
 {
-    ticks = JIT16_PERIOD;
+    ticks = PERIOD;
     tick(0);
     for (unsigned k = 0; k < n_traces; ++k) TRACE_AT(k)->misses >>= 1;
 }
 void JIT32_SRAM(jit32_tick)(uint32_t count)
 {
     ticks += count > 1024u ? count / 1024u : 1u;
-    if (ticks >= JIT16_PERIOD && J) cool_down();
+    if (ticks >= PERIOD && J) cool_down();
 }
 void jit32_abandon(void) { if (J) rec.on = false; }
 #if F32_PAST_PAGES

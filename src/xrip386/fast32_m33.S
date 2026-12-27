@@ -139,7 +139,9 @@
 #define T_0F      1024          /* from 80h to BFh */
 #define T_EA      1280
 
-/* Rare instructions are in flash (COLD): the room is worth more to traces. */
+/* Rare instructions are in flash (COLD): the room is worth more to traces.
+ * Those that programs with paging often have between the traces are in SRAM
+ * there, too (WARM): from flash they mostly come through a miss of the cache. */
 .set cold, 0
 #if defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
 #ifdef F32_PAGED
@@ -163,6 +165,17 @@
 .macro COLD
     .set cold, 1
     .section .text.fast32_cold, "ax", %progbits
+.endm
+.macro WARM
+#ifdef F32_PAGED
+    HOT
+#endif
+.endm
+.macro WARM_ENDS
+#ifdef F32_PAGED
+    .ltorg
+    COLD
+#endif
 .endm
 .macro GO to, op=b              /* a branch or call to .L\to, from both */
     .if cold
@@ -313,9 +326,13 @@ fast32_cold:
 .endm
 /* Reads the ModR/M byte; goes on here with a register operand, at m with
  * the address of a memory operand. */
-.macro MODRM m
+.macro MODRM m, far             /* far: m is in the other section */
     ldrb    r1, [r4], #1
+    .ifb \far
     adr.w   r2, \m + 1
+    .else
+    ldr     r2, =\m + 1
+    .endif
     cmp     r1, #0xC0
     it      lo
     ldrlo.w pc, [lr, r1, lsl #2]
@@ -1759,7 +1776,9 @@ fast32p_sync:
     ldr     r1, =jit32_place
     ldr     r1, [r1]
     ldrh    r3, [r1, r2, lsl #1]
-    adds    r3, r3, #(JIT32_RUN / 64)
+    cmp     r3, #0xF000         /* (it never becomes FREE) */
+    it      lo
+    addlo   r3, r3, #(JIT32_RUN / 64)
     strh    r3, [r1, r2, lsl #1]
     ldrb    r3, [lr, #-9]
     add     r8, r8, r3
@@ -2325,6 +2344,7 @@ fast32p_sync:
     WR32
 1:  NEXT
 
+    WARM
 .Lo_sahf:
     GO      flags_out, bl
     ldrb    r0, [r5, #C_AX + 1]
@@ -2336,6 +2356,7 @@ fast32p_sync:
     GO      flags_in, bl
     add     lr, r7, #T_EA
     NEXT
+    WARM_ENDS
 .Lo_lahf:
     GO      flags_out, bl
     ldr     r1, [r5, #C_FLAGS]
@@ -2387,14 +2408,20 @@ fast32p_sync:
     ALU     4, DO_AND, 1, 16, ldrh, w, v
     ALU     5, DO_SUB, 1, 16, ldrh, w, v
     ALU     6, DO_XOR, 1, 16, ldrh, w, v
+    WARM
     ALU     7, DO_SUB, 0, 16, ldrh, w, v
 
 .Lo_80:
+#ifdef F32_PAGED
+    MODRM   .Lm_80, far
+#else
     MODRM   .Lm_80
+#endif
     E8      r0, r2
     ldrb    r12, [r4], #1
     ldrb    r3, [r5, r0]
     GROUP1  8, REG8
+    WARM_ENDS
 .Lm_80:
     RD8     r3
     ldrb    r12, [r4], #1
@@ -2652,6 +2679,7 @@ fast32p_sync:
     NEXT_
 
 /* FF: INC DEC CALL CALLF JMP JMPF PUSH */
+    WARM
 .Lo_ff:
     START
     MODRM   .Lm_ff
@@ -2699,6 +2727,7 @@ fast32p_sync:
 16: RD32    r2
     GO      push2
 17: GO      fallback_start
+    WARM_ENDS
 .Lw_ff:                         /* INC and DEC only */
     MODRM   .Lv_ff
     tst     r1, #0x30
@@ -2724,6 +2753,7 @@ fast32p_sync:
 2:  MEM16
     NEXT_
 
+    WARM
 .Lparity:                       /* r3 = PF */
     and     r12, r9, #4
     lsls    r3, r9, #31
@@ -2749,6 +2779,7 @@ fast32p_sync:
     lsls    r3, r3, #31
     GO      taken, bne
     NEXT_
+    WARM_ENDS
 .Lo_loopz:                      /* E1, and E0 LOOPNZ */
     ldr     r1, [r5, #C_CX]
     ldrsb   r0, [r4], #1
@@ -2799,7 +2830,11 @@ fast32p_sync:
     movne   r0, #1
     b       7f
 5:  push    {lr}
+#ifdef F32_PAGED
+    GO      parity, bl
+#else
     bl      .Lparity
+#endif
     mov     r0, r3
     pop     {lr}
 7:  and     r3, r2, #1
@@ -2955,6 +2990,7 @@ fast32p_sync:
     DOUBLES ac, ad, 0
 
 /* ---- F6, F7 ---- */
+    WARM
 .Lo_f7:
     START
     MODRM   .Lm_f7
@@ -3102,6 +3138,8 @@ fast32p_sync:
     cmp     r2, r3
     MUL_CV
     NEXT_
+
+    WARM_ENDS
 
 /* ---- PUSHAD, POPAD: at the head and the end of every hand-written loop of
  * Doom, Quake and Duke Nukem 3D ---- */
@@ -4044,7 +4082,7 @@ fast32p_sync:
     TO      batch, fallback, fallback_start, leave, goto, flags_in, flags_out, push2, taken, undo_modrm
     TO      ea4_0, ea4_1, ea4_2
 #ifdef F32_PAGED
-    TO      read32, write32
+    TO      read32, write32, parity
 #endif
 .Lcold_next:
     NEXT

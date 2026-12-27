@@ -462,7 +462,8 @@ SECTIONS
     }
     __fast32f_source__ = LOADADDR(.fast32f);
     __fast32p_source__ = LOADADDR(.fast32p);
-    ASSERT(SIZEOF(.fast32) == 0 || (__fast32f_end__ <= __xlat_arena_end__ && __fast32p_end__ + 8192 <= __xlat_arena_end__), "fast32 does not fit the SRAM of the translators")
+    /* (the table of fast32p, and what jit32_start() needs at least) */
+    ASSERT(SIZEOF(.fast32) == 0 || (__fast32f_end__ <= __xlat_arena_end__ && __fast32p_end__ + 8192 + 2048 <= __xlat_arena_end__), "fast32 does not fit the SRAM of the translators")
     /* (a build without fast32 has empty sections, and that of the overlay may have any address then) */
     __ez_flash_start = ALIGN(MAX(MAX(MAX(MAX(__hfa_end__, LOADADDR(.hercules_code) + SIZEOF(.hercules_code)),
                                          LOADADDR(.tga_code) + SIZEOF(.tga_code)),
