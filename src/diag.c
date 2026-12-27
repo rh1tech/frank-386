@@ -37,6 +37,9 @@
 #include "diag.h"
 #include "video_profile.h"
 #include "core0_stack.h"
+#include "pc.h"
+#include "bios/bios.h"
+#include <unistd.h>
 
 /* RP2040 has TIMER_IRQ_0; RP2350 has two timers, so TIMER0_IRQ_0.. */
 #if defined(PICO_RP2040) && PICO_RP2040
@@ -52,6 +55,8 @@
 volatile uint32_t diag_hb;          /* bumped by pc_step() on core0 */
 
 extern const char *last_int_call;   /* bios_intcall.c */
+extern PC *pc;
+extern char end, __HeapLimit;       /* memmap.ld */
 
 /* ------------------------------------------------------------------ */
 /* output: straight into the guest text buffer                         */
@@ -131,7 +136,14 @@ static void diag_paint_stack(void)
         diag_lo = (uint32_t *)core0_stack_floor_runtime;
         diag_hi = (uint32_t *)core0_stack_top_runtime;
     } else {
+#ifdef I386_MODE
+        /* It goes on below __StackBottom, down to the boot code and data in
+           CORE0_STACK_EXT, which must stay as they are. */
+        extern uint32_t __stack_ext_area_end__;
+        diag_lo = &__stack_ext_area_end__;
+#else
         diag_lo = &__StackBottom;
+#endif
         diag_hi = &__StackTop;
     }
 
@@ -214,6 +226,13 @@ static void diag_dump(const char *what, uint32_t *f)
     p = diag_dec(p, diag_stack_total());
     *p = 0; diag_puts(b);
 
+    /* malloc() never gives anything back to sbrk(): this is the most it had */
+    p = diag_str(b, "  heap: ");
+    p = diag_dec(p, (uint32_t)((uintptr_t)sbrk(0) - (uintptr_t)&end));
+    p = diag_str(p, " taken of ");
+    p = diag_dec(p, (uint32_t)((uintptr_t)&__HeapLimit - (uintptr_t)&end));
+    *p = 0; diag_puts(b);
+
     p = diag_str(b, "  last_int_call = ");
     p = diag_str(p, last_int_call ? last_int_call : "?");
     *p = 0; diag_puts(b);
@@ -227,12 +246,25 @@ static void diag_dump(const char *what, uint32_t *f)
 /* fault handler                                                       */
 /* ------------------------------------------------------------------ */
 
+/* A game's screen shows nothing of B8000h: mode 3, by the native BIOS. */
+static bool diag_text_mode(void)
+{
+    if (!pc || !pc->cpu || !pc->vga || video_profile_has_6845())
+        return false;
+    CPU *const cpu = pc->cpu;
+    CPU_AX = 0x0083;                    /* (the memory stays as it is) */
+    bios_10h(cpu);
+    return true;
+}
+
 void diag_fault_c(uint32_t *frame)
 {
     static volatile int once;
     if (!once) {
         once = 1;
         diag_dump("CORE0 FAULT", frame);
+        if (diag_text_mode())
+            diag_dump("CORE0 FAULT", frame);
     }
     for (;;)
         __asm volatile ("wfi");
@@ -256,6 +288,12 @@ void __attribute__((naked)) isr_hardfault(void)
         "bx   r1                \n"
     );
 }
+
+/* diag_init() enables these, so they have to come here, too: the SDK's own ones
+   are a breakpoint, whose HardFault has only its own address to show. */
+void isr_memmanage(void)  __attribute__((alias("isr_hardfault")));
+void isr_busfault(void)   __attribute__((alias("isr_hardfault")));
+void isr_usagefault(void) __attribute__((alias("isr_hardfault")));
 
 /* ------------------------------------------------------------------ */
 /* stall detector                                                      */
