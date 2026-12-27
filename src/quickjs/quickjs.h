@@ -1341,6 +1341,11 @@ JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_
 /* instantiate and evaluate a bytecode function. Only used when
    reading a script or module with JS_ReadObject() */
 JS_EXTERN JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj);
+/* murm386: whether a script compiled with JS_EVAL_FLAG_COMPILE_ONLY can run in
+   any context of its runtime, as often as one likes: JS_EvalFunction(other,
+   JS_DupValue(ctx, code)). Not a module, and not one with template literals
+   that a function gets as an object (tag`text`): that is of one context. */
+JS_EXTERN bool JS_IsCodeShareable(JSValueConst code);
 /* load the dependencies of the module 'obj'. Useful when JS_ReadObject()
    returns a module. */
 JS_EXTERN int JS_ResolveModule(JSContext *ctx, JSValueConst obj);

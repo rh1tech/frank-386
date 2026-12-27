@@ -899,8 +899,15 @@ was reported in the captured benchmark round.
   page and around, F4 for text fields, the Menu key.
 - [x] WinWeb draws only the parts of the page that look different, through a
   bitmap in memory: while murmulator.ru is loaded, 9 times instead of 23.
-- [ ] To verify on hardware: the mouse and the fields of `WEB`; WinWeb's keys
+- [x] Verified on hardware: the mouse and the fields of `WEB`; WinWeb's keys
   and that nothing flickers while a page is loaded.
+- [x] WinWeb shows frames (`<iframe>`, `<frameset>`): pages with styles, scripts
+  and a window of their own, `postMessage()` between them; the compiled code of
+  a script is there once for all of them.
+- [ ] Verify on hardware: frames, how much memory is left with several of them.
+- [ ] reCAPTCHA (two frames) in WinWeb has not been tried: whether it fits into
+  the memory, and whether Google accepts it. Google Search asks for it after its
+  own check of the browser.
 - [ ] WinWeb has no canvas, no WebP, no fonts of the network, no shadows;
   `localStorage` is forgotten when it ends. A page's files come one after
   another.
@@ -916,7 +923,7 @@ was reported in the captured benchmark round.
   A window gets WM_CONTEXTMENU for it, an edit control shows Undo, Cut, Copy,
   Paste, Delete and Select All.
 - [x] A scroll bar is drawn only if its range or position has changed.
-- [ ] To verify on hardware: the Menu key of a USB and of a PS/2 keyboard.
+- [x] Verified on hardware: the Menu key of a USB and of a PS/2 keyboard.
 - [x] Win16 and Win32 programs under WINN run in the fast interpreters
   (ring 3, IOPL 0) with the traces; JITMODE shows their statistics.
 - [x] System sounds, the ACM's sound formats (ADPCM, GSM, A-law, u-law),

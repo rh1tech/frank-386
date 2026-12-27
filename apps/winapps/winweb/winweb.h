@@ -134,8 +134,28 @@ enum { FONT_SMALL, FONT_MEDIUM, FONT_LARGE };
 typedef struct page page;
 typedef struct node node;
 
+/* A page in a page: <iframe>, <frame>. winweb.c makes them when page.c asks for
+ * one, and loads what is to be in them; layout.c says how large they are, and
+ * draws them. */
+typedef struct frame {
+    struct frame *next;         /* of those of the same page */
+    page *up;                   /* the page it is in */
+    node *n;                    /* its element */
+    page *p;                    /* what is in it, or NULL yet */
+    int number;                 /* of its window, for scripts: that of the page itself is 1 */
+    int box_w, box_h;           /* of the element, inside its border; 0: it is not shown */
+    int laid_w, laid_h;         /* the same when its page was laid out */
+    int x, y;                   /* scrolled by so much */
+    bool right, below;          /* it has a scroll bar there */
+    struct loading *own;        /* winweb.c's */
+} frame;
+
+enum { BAR = 13 };              /* the width of its scroll bars */
+
 /* What is under the mouse */
 typedef struct target {
+    page *p;                    /* whose the rest is */
+    frame *bars;                /* it is a scroll bar of this one */
     node *at;                   /* the innermost element there */
     node *link;                 /* <a>, or NULL */
     node *image;
@@ -192,11 +212,31 @@ void page_fonts_free(void);
 HFONT page_font(HDC dc, const page *p, const node *n, int *height);     /* that a node has */
 
 /* charset: DOS_NET_*, -1 not known. html: else it is plain text. NULL: no memory. */
-page *page_new(int charset, bool html, bool styles, bool scripts);
+page *page_new(int charset, bool html, bool styles, bool scripts, frame *in);  /* in: or NULL */
+frame *page_frame(const page *p);       /* the one it is in, or NULL */
+page *page_top(page *p);                /* the page of the window */
+page *page_next(page *top, page *p);    /* all of them: p, then those in its frames ... NULL */
+page *node_page(const node *n);
+frame *node_frame(const node *n);       /* <iframe>: the frame, or NULL: only a link */
+frame *page_frames(const page *p);      /* those in it, by `next` */
+void frame_link(frame *f);              /* it is one of those of f->up now */
+void frame_unlink(frame *f);
+const char *frame_says(const frame *f, const char *what);       /* an attribute, or NULL */
+const char *node_target(const node *n); /* the name of the frame that a link or a form is for, or NULL */
+/* For winweb.c: the view of a frame, which is its box less the bars */
+void frame_view(const frame *f, int *w, int *h);
+/* Where a page begins in the window's page: with it, what is at 0, 0 of p is there */
+void page_origin(const page *p, int *x, int *y);
+/* Lays the page of a frame out, in the box that the last layout has given it */
+void frame_layout(frame *f, HDC dc);
+bool frame_due(const frame *f);         /* it is time to do so */
+/* The parts of a scroll bar: how long the bar is, where its thumb begins and how long that is */
+void frame_bar(const frame *f, bool right, int *length, int *thumb, int *size);
 void page_free(page *p);
 void page_data(page *p, const void *data, uint32_t len);
 void page_end(page *p);
 bool page_changed(const page *p);       /* since it was laid out */
+bool page_set(const page *p);           /* <frameset>: all of the window is for its frames */
 void page_layout(page *p, HDC dc, int width, int height);       /* those of the window */
 
 const char *page_title(page *p);        /* or "" */
@@ -295,10 +335,12 @@ int js_files(const page *p, int *asked);    /* the scripts from files; asked: wi
 /* text: UTF-8; NULL: it has not come. from: its whole address. */
 void js_loaded(page *p, const char *text, uint32_t len, const char *from);
 bool js_runs(const page *p);            /* the page has scripts */
-bool js_busy(const page *p);            /* one of them is running now */
+bool js_complete(const page *p);        /* and they have heard that all of it is there */
+bool js_busy(void);                     /* a script is running now, of whichever page */
 void js_stop(page *p);                  /* for good */
 int js_wait(const page *p);             /* until the next timer: ms, or -1 */
 void js_tick(page *p);                  /* the timers */
+bool js_mail(void);                     /* delivers a message between pages; false: there is none */
 
 /* What the user does. n: the element; x, y: in the window. False: a script has
  * said that nothing else is to come of it. */
@@ -324,6 +366,21 @@ typedef struct request {                /* of a script */
 typedef struct reply { uint32_t status; char *url, *head; uint8_t *data; uint32_t len; } reply;
 void js_answer(page *p, int id, const reply *a);
 
+/* winweb.c, for page.c: there is an element for a frame now. NULL: it is only a link. */
+bool host_frames(page *p);              /* there can be frames in it */
+frame *host_frame(page *p, node *n);
+void host_frame_changed(frame *f);      /* another address */
+void host_frame_gone(frame *f);         /* the element has gone; f is freed later */
+/* The same for script.c */
+page *host_frame_blank(frame *f);       /* nothing is in it yet: an empty page */
+bool host_waits(const page *p);         /* its frames are still being loaded */
+/* f: NULL, the window. by: whose script wants that */
+void host_frame_go(frame *f, const char *url, bool replace, const page *by);
+const char *host_name(const frame *f);  /* for target=, NULL: that of the window */
+bool host_same(const page *a, const page *b);   /* scripts of one may see the other */
+const char *host_origin(const page *p);
+bool host_scripts(const page *p);       /* it may have scripts */
+
 /* winweb.c, for script.c. Texts are UTF-8; char *: malloc. */
 int host_goes_on(void);                 /* not 0: the user wants it to end */
 uint32_t host_stack(void);              /* bytes that scripts may use of it */
@@ -331,37 +388,37 @@ uint32_t host_stack_left(void);         /* all that is left now */
 void host_log(const char *text);        /* the console */
 void host_say(const char *text);        /* the status line */
 bool host_dialog(int kind, const char *text, const char *old, char **typed);    /* alert, confirm, prompt */
-void host_titled(void);                 /* the page has another title */
-const char *host_url(void);
-const char *host_base(void);
-const char *host_referrer(void);
+void host_titled(page *p);                /* the page has another title */
+const char *host_url(const page *p);
+const char *host_base(const page *p);
+const char *host_referrer(const page *p);
 const char *host_agent(void);
-char *host_join(const char *url);       /* the whole address */
+char *host_join(const page *p, const char *url);        /* the whole address */
 char *host_join_to(const char *base, const char *url);
-char *host_cookies(void);
-void host_cookie(const char *text);
-void host_go(const char *url, bool replace);
-void host_reload(void);
+char *host_cookies(const page *p);
+void host_cookie(const page *p, const char *text);
+void host_go(page *p, const char *url, bool replace);
+void host_reload(page *p);
 void host_back(int steps);              /* < 0: back, > 0: forward */
 int host_visits(void);
-const char *host_state(void);           /* history.state, or NULL */
-void host_put_state(const char *url, const char *state, bool push);
-void host_layout(void);                 /* now, if something has changed */
-void host_view(int to[6]);              /* the window: w, h, scrolled by x, y; the screen: w, h */
-void host_scroll(int x, int y);
-void host_focus(node *n);               /* NULL: none */
+const char *host_state(const page *p);  /* history.state, or NULL */
+void host_put_state(page *p, const char *url, const char *state, bool push);
+void host_layout(page *p);              /* now, if something has changed */
+void host_view(const page *p, int to[6]);       /* its window: w, h, scrolled by x, y; the screen: w, h */
+void host_scroll(page *p, int x, int y);
+void host_focus(page *p, node *n);      /* NULL: none */
 void host_activate(node *n);            /* as if it had been clicked, without scripts */
 void host_submit(node *form, node *by); /* the same */
 void host_field(node *n);               /* a script has changed what is in it */
-const char *host_text(const char *url, uint32_t *len, const char **from);       /* a script's file */
+const char *host_text(const page *p, const char *url, uint32_t *len, const char **from);        /* a script's file */
 uint8_t *host_data(const char *url, uint32_t *len);     /* of a data: address */
-void host_request(const request *r);    /* js_answer() will have the reply */
-void host_request_now(const request *r, reply *to);
+void host_request(page *p, const request *r);   /* js_answer() will have the reply */
+void host_request_now(page *p, const request *r, reply *to);
 void host_reply_done(reply *a);
-void host_cancel(int id);
+void host_cancel(page *p, int id);
 /* localStorage (0), sessionStorage (1): one after the other, NULL: no more */
-const void *host_stored(int kind, const void *after, const char **key, const char **value);
-bool host_store(int kind, const char *key, const char *value);  /* false: it is full */
+const void *host_stored(const page *p, int kind, const void *after, const char **key, const char **value);
+bool host_store(const page *p, int kind, const char *key, const char *value);   /* false: it is full */
 
 /* ------------------------------------------------------------------ text */
 

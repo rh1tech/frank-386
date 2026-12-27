@@ -162,6 +162,7 @@ node *node_new(page *p, uint8_t type, name name)
     }
     n->type = type;
     n->name = name;
+    n->page = p;
     n->flags = F_RESTYLE;
     if (type != ELEMENT)
         return n;
@@ -327,6 +328,25 @@ void touch(page *p, node *n)
     p->changes++;
 }
 
+/* <iframe>, <frame>: it is in the document. Not in a <template>. */
+static void frame_in(page *p, node *n)
+{
+    extra *const x = extra_of(p, n);
+    for (const node *m = n; m; m = m->parent)
+        if (is(m, N_template))
+            return;
+    if (x && !x->frame)
+        x->frame = host_frame(p, n);
+}
+
+static void frame_out(node *n)
+{
+    if (n->x && n->x->frame)
+        host_frame_gone(n->x->frame);
+    if (n->x)
+        n->x->frame = NULL;
+}
+
 /* It has come into the document, or left it, with all that is in it */
 static void arrive(page *p, node *top, bool in)
 {
@@ -347,7 +367,13 @@ static void arrive(page *p, node *top, bool in)
             element_sheets(p, n);
         else if ((n->name == N_img || n->name == N_svg) && in)
             p->pictures_new = true;
-        else if (n->name == N_base && in && !p->base && attribute_get(n, N_href))
+        else if ((n->name == N_iframe || n->name == N_frame) && in)
+            frame_in(p, n);
+        else if (n->name == N_iframe || n->name == N_frame)
+            frame_out(n);
+        else if (n->name == N_base && in && !p->base_target && attribute_get(n, N_target))
+            p->base_target = keep(p, attribute_get(n, N_target), (uint32_t)strlen(attribute_get(n, N_target)));
+        if (n->name == N_base && in && !p->base && attribute_get(n, N_href))
             p->base = keep(p, attribute_get(n, N_href), (uint32_t)strlen(attribute_get(n, N_href)));
     }
     if (!in)
@@ -464,6 +490,64 @@ node *node_copy(page *p, const node *from, bool deep)
     return top;
 }
 
+/* Scripts have had `from`: now it is `to` that they have */
+static void hand_over(node *from, node *to)
+{
+    if (from->js)
+        js_hand_over(from, to);
+}
+
+node *node_bring(page *p, node *from)
+{
+    page *const old = from->page;
+    node *top = NULL, *to = NULL;
+    for (const node *n = from; n; ) {
+        node *c = n->type == TEXT || n->type == COMMENT ? text_new(p, n->type, n->text, n->len) :
+                  node_new(p, n->type, n->type == ELEMENT ? name_get(p, name_text(old, n->name),
+                                                                     (uint32_t)strlen(name_text(old, n->name))) : 0);
+        if (!c) {
+            if (top)
+                node_drop(p, top);
+            return NULL;
+        }
+        c->flags |= F_NEW;
+        for (int i = 0; n->type == ELEMENT && i < n->attribute_count; i++) {
+            const char *what = name_text(old, n->attributes[i].name);
+            attribute_set(p, c, name_get(p, what, (uint32_t)strlen(what)), n->attributes[i].value);
+        }
+        c->flags &= (uint8_t)~F_NEW;
+        if (n->type == ELEMENT && n->x && extra_of(p, c)) {
+            c->x->ran = n->x->ran;
+            if (n->x->f && c->x->f) {
+                c->x->f->on = n->x->f->on;
+                c->x->f->touched = n->x->f->touched;
+                if (n->x->f->value)
+                    field_set(p, c->x->f, n->x->f->value);
+            }
+        }
+        if (is(c, N_svg))
+            p->drawings = true;
+        if (!top)
+            top = c;
+        else
+            link_in(p, to, c, NULL);
+        if (n->first) {
+            n = n->first;
+            to = c;
+            continue;
+        }
+        while (n != from && !n->next) {
+            n = n->parent;
+            to = to->parent;
+        }
+        n = n == from ? NULL : n->next;
+    }
+    for (node *a = from, *b = top; a && b; a = next_node(from, a), b = next_node(top, b))
+        hand_over(a, b);
+    node_drop(old, from);
+    return top;
+}
+
 void text_set(page *p, node *n, const char *t, uint32_t len)
 {
     char *to = keep(p, t, len);
@@ -566,6 +650,12 @@ static void attribute_changed(page *p, node *n, name what)
     }
     if (p->drawings)
         drawing_stale(p, n);
+    if ((n->name == N_iframe || n->name == N_frame) && n->flags & F_IN && (what == N_src || what == N_srcdoc)) {
+        if (n->x && n->x->frame)
+            host_frame_changed(n->x->frame);
+        else
+            frame_in(p, n);
+    }
     if (n->flags & F_IN) {
         if (n->name == N_link)
             element_sheets(p, n);
@@ -890,7 +980,11 @@ static void start_tag(parser *r, name tag)
         return;
     case N_frameset:
         to_body(r);
-        return;
+        if (host_frames(p) && !r->root) {       /* they take all of the window */
+            attribute_set(p, p->body, N_leftmargin, "0");
+            attribute_set(p, p->body, N_topmargin, "0");
+        }
+        break;
     case N_image:
         tag = N_img;
         break;
@@ -1405,21 +1499,23 @@ const char *shown_text(page *p, node *n)
 
 /* ---------------------------------------------------------------- the page */
 
-page *page_new(int charset, bool html, bool styles, bool scripts)
+page *page_new(int charset, bool html, bool styles, bool scripts, frame *in)
 {
-    pool *mem = pool_new();
+    pool *mem = pool_new(in ? 16 : 64);
     page *p = mem ? (page *)pool_clear(mem, sizeof(page)) : NULL;
     if (!p) {
         pool_drop(mem);
         return NULL;
     }
     p->mem = mem;
+    p->frame = in;
     p->charset = charset;
     p->plain = !html;
     p->styles_on = styles;
     p->scripts_on = html && scripts;
     p->measures = 1;
     p->link = RGB(0, 0, 238);
+    p->paper = RGB(255, 255, 255);
     if (!names_make(p) || !looks_new(p) || !(p->root = node_new(p, DOCUMENT, 0)))
         goto failed;
     p->root->flags |= F_IN;
@@ -1448,8 +1544,37 @@ failed:
 
 void page_free(page *p)
 {
-    if (p)
-        pool_drop(p->mem);              /* it was in it itself */
+    if (!p)
+        return;
+    js_page_gone(p);
+    pool_drop(p->mem);                  /* it was in it itself */
+}
+
+frame *page_frame(const page *p) { return p->frame; }
+page *node_page(const node *n) { return n->page; }
+frame *node_frame(const node *n) { return n->type == ELEMENT && n->x ? n->x->frame : NULL; }
+
+page *page_top(page *p)
+{
+    while (p->frame)
+        p = p->frame->up;
+    return p;
+}
+
+/* The first page in one of these frames and those after them */
+static page *page_among(const frame *f)
+{
+    while (f && !f->p)
+        f = f->next;
+    return f ? f->p : NULL;
+}
+
+page *page_next(page *top, page *p)
+{
+    page *next = page_among(p->frames);
+    for (; !next && p != top; p = p->frame->up)
+        next = page_among(p->frame->next);
+    return next;
 }
 
 /* The reader of tags does not tell of it. It stands before the first one. */
@@ -1490,6 +1615,40 @@ void page_end(page *p)
 
 bool page_changed(const page *p) { return p->changed; }
 const char *page_base(const page *p) { return p->base; }
+
+const char *node_target(const node *n)
+{
+    const char *t = n->type == ELEMENT ? attribute_get(n, N_target) : NULL;
+    return t ? t : n->page->base_target;
+}
+
+frame *page_frames(const page *p) { return p->frames; }
+
+void frame_link(frame *f)
+{
+    frame **at = &f->up->frames;
+    while (*at)
+        at = &(*at)->next;
+    f->next = NULL;
+    *at = f;
+}
+
+void frame_unlink(frame *f)
+{
+    for (frame **at = &f->up->frames; *at; at = &(*at)->next)
+        if (*at == f) {
+            *at = f->next;
+            break;
+        }
+    f->next = NULL;
+}
+
+const char *frame_says(const frame *f, const char *what)
+{
+    const name of = f->n ? name_find(f->up, what, (uint32_t)strlen(what)) : 0;
+    return of ? attribute_get(f->n, of) : NULL;
+}
+
 int page_charset(const page *p) { return p->in ? net->html_charset(p->in->html) : p->charset; }
 int page_width(const page *p) { return p->width; }
 int page_height(const page *p) { return p->height; }
@@ -1548,7 +1707,7 @@ node *node_active(page *p, node *n)
         if ((n->x && n->x->f && n->name != N_option) || n->name == N_summary)
             return n;
         if ((n->name == N_a || n->name == N_area) ? attribute_get(n, N_href) != NULL :
-            (n->name == N_iframe || n->name == N_frame) && *link_address(n))
+            (n->name == N_iframe || n->name == N_frame) && !node_frame(n) && *link_address(n))
             return n;
         if (n->name == N_label) {
             const char *of = attribute_get(n, N_for);

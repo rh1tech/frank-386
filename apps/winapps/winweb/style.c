@@ -3916,7 +3916,23 @@ static void hints(look *k, bool first)
         }
         return;
     }
-    if (n->attribute_count) {
+    if (node_frame(n)) {                /* a page is in it, it is not only a link */
+        const bool in_set = n->name == N_frame;
+        const char *line = attribute_get(n, N_frameborder);
+        for (const node *m = n->parent; in_set && !line && m; m = m->parent)
+            line = attribute_get(m, N_frameborder);
+        b->width = in_set ? b->width : attribute_length(attribute_get(n, N_width));
+        b->height = in_set ? b->height : attribute_length(attribute_get(n, N_height));
+        for (int i = 0; i < 4; i++) {
+            b->padding[i].px = b->margin[i].px = 0;
+            k->border[i] = RGB(192, 192, 192);
+        }
+        border_all(k, line && (*(line = skip(line)) == '0' || *line == 'n' || *line == 'N') ? 0 : in_set ? 1 : 2,
+                   in_set ? BORDER_SOLID : BORDER_IN);
+    }
+    /* <iframe marginwidth=0>: for the page in it */
+    const node *const around = n->name == N_body && n == k->p->body && page_frame(k->p) ? page_frame(k->p)->n : NULL;
+    if (n->attribute_count || (around && around->attribute_count)) {
         if ((t = attribute_get(n, N_background)) != NULL && *t &&
             (n->name == N_body || n->name == N_table || n->name == N_td || n->name == N_th || n->name == N_tr))
             k->t.image = name_get(k->p, t, (uint32_t)strlen(t));
@@ -3996,9 +4012,11 @@ static void hints(look *k, bool first)
                           same_text(t, "none") ? LIST_NONE : same_text(t, "disc") ? LIST_DISC : s->list;
             break;
         case N_body:
-            if ((t = attribute_get(n, N_marginwidth)) != NULL || (t = attribute_get(n, N_leftmargin)) != NULL)
+            if ((t = attribute_get(n, N_marginwidth)) != NULL || (t = attribute_get(n, N_leftmargin)) != NULL ||
+                (t = around ? attribute_get(around, N_marginwidth) : NULL) != NULL)
                 b->margin[LEFT].px = b->margin[RIGHT].px = (int16_t)attribute_pixels(t, 8);
-            if ((t = attribute_get(n, N_marginheight)) != NULL || (t = attribute_get(n, N_topmargin)) != NULL)
+            if ((t = attribute_get(n, N_marginheight)) != NULL || (t = attribute_get(n, N_topmargin)) != NULL ||
+                (t = around ? attribute_get(around, N_marginheight) : NULL) != NULL)
                 b->margin[TOP].px = b->margin[BOTTOM].px = (int16_t)attribute_pixels(t, 8);
             break;
         default:
@@ -4098,7 +4116,9 @@ static void looks_reset(page *p)
         memset(p->style_hash, 0, p->style_room * 2 * sizeof(uint16_t));
     if (p->box_hash)
         memset(p->box_hash, 0, p->box_room * 2 * sizeof(uint16_t));
-    style_number(p, &first_style);
+    style first = first_style;
+    first.back = p->paper;
+    style_number(p, &first);
     box_number(p, &first_box);
     p->measures++;
 }
@@ -4450,7 +4470,8 @@ bool style_cares(page *p, name what)
     case N_bgcolor: case N_color: case N_size: case N_face: case N_border: case N_cellpadding:
     case N_cellspacing: case N_nowrap: case N_hidden: case N_href: case N_type: case N_open:
     case N_hspace: case N_vspace: case N_clear: case N_text: case N_link: case N_disabled:
-    case N_checked: case N_selected: case N_noshade: case N_background:
+    case N_checked: case N_selected: case N_noshade: case N_background: case N_scrolling: case N_frameborder:
+    case N_rows: case N_cols: case N_marginwidth: case N_marginheight: case N_leftmargin: case N_topmargin:
         return true;
     default:
         return (p->rules->attributes[what >> 5 & 7] & 1u << (what & 31)) != 0;

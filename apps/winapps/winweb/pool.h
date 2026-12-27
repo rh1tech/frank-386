@@ -12,7 +12,7 @@
 
 typedef struct pool pool;
 
-pool *pool_new(void);
+pool *pool_new(unsigned kb);                    /* how much it asks for at once at first */
 void pool_drop(pool *p);                        /* with all that is in it */
 void *pool_get(pool *p, size_t size);           /* NULL: there is no more */
 void *pool_clear(pool *p, size_t size);         /* all 0 */
