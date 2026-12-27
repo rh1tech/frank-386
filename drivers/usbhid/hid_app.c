@@ -11,6 +11,7 @@
 #include "debug.h"
 #include "usbgamepad.h"
 #include "usbserial.h"
+#include "usbhost_guard.h"
 #include <stdio.h>
 #include <string.h>
 #include "pico/stdlib.h"  // for time_us_32()
@@ -473,7 +474,7 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
 
 void usbhid_init(void) {
     // Initialize TinyUSB Host
-    tuh_init(BOARD_TUH_RHPORT);
+    usbhost_guard_init(BOARD_TUH_RHPORT);
 
     memset(hid_watch, 0, sizeof(hid_watch));
     hid_rearm_next_ms = 0;
@@ -511,6 +512,7 @@ void usbhid_deinit(void) {
 
 void usbhid_task(void) {
     // Process USB events
+    usbhost_guard_task();
     tuh_task();
     usbserial_task();
     hid_rearm_watchdog();

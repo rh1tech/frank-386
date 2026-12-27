@@ -27,6 +27,9 @@ int jitmem_command(const struct jit_shell *shell, const char *args) { return jit
 #include "hardware/structs/qmi.h"
 #include "mem_cost.h"
 #include "psram_init.h"
+#if FAST16_STATS && defined(USB_HID_ENABLED)
+#include "usbhost_guard.h"
+#endif
 
 static void __attribute__((format(printf, 2, 3))) say(const struct jit_shell *shell, const char *format, ...)
 {
@@ -84,6 +87,11 @@ static void say_clocks(const struct jit_shell *shell, const char *before)
         (unsigned)((qmi_hw->m[0].timing & QMI_M0_TIMING_RXDELAY_BITS) >> QMI_M0_TIMING_RXDELAY_LSB));
     for (unsigned k = 0; k < 8u; ++k) say(shell, " %u", (unsigned)qspi_flash_wrong[k]);
     say(shell, "\n");
+#ifdef USB_HID_ENABLED
+    if (usbhost_guard_seen[0] || usbhost_guard_seen[1] || usbhost_guard_seen[2])
+        say(shell, "USB, would have stopped us: wake signals %lu, wrong toggles %lu, quick connects %lu\n",
+            (unsigned long)usbhost_guard_seen[0], (unsigned long)usbhost_guard_seen[1], (unsigned long)usbhost_guard_seen[2]);
+#endif
 #endif
 }
 

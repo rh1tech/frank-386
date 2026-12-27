@@ -4,6 +4,7 @@
 #include "pico/stdlib.h"
 #include "tusb.h"
 #include "host/hcd.h"
+#include "usbhost_guard.h"
 
 #if CFG_TUH_ENABLED && CFG_TUH_CDC
 
@@ -152,7 +153,8 @@ void __not_in_flash_func(__wrap_hcd_event_handler)(hcd_event_t const *event, boo
             return;
         }
     }
-    __real_hcd_event_handler(event, in_isr);
+    if (!usbhost_guard_event(event))
+        __real_hcd_event_handler(event, in_isr);
 }
 
 bool __wrap_hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *desc)
