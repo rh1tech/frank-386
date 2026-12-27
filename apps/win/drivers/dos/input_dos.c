@@ -77,6 +77,11 @@ static uint8_t kb_flags;        /* last 40:17h seen */
 static int last_x = -1, last_y = -1;
 static unsigned last_btn;
 
+/* The buttons as they changed between two polls, seen by track: a click
+ * may be over before the next poll. */
+static struct { int16_t x, y; uint8_t b; } clicks[8];
+static unsigned nclicks, seen_btn;
+
 static int dos_in_enable(int w, int h)
 {
     union REGS r = { 0 };
@@ -101,6 +106,7 @@ static int dos_in_enable(int w, int h)
         kb_flags = 0x20;        /* what USER starts with: NumLock on */
     }
     last_x = last_y = -1;
+    nclicks = seen_btn = 0;
     return 0;
 }
 
@@ -111,6 +117,35 @@ static void dos_in_disable(void)
         r.w.ax = 0x0000;
         int386(0x33, &r, &r);
     }
+}
+
+/* the mouse now; its buttons' changes kept for the poll */
+static int mouse_x, mouse_y;
+
+static void see_buttons(void)
+{
+    union REGS r = { 0 };
+    r.w.ax = 0x0003;
+    int386(0x33, &r, &r);
+    mouse_x = (int16_t)r.w.cx;
+    mouse_y = (int16_t)r.w.dx;
+    unsigned b = r.w.bx & 7;
+    if (b == seen_btn)
+        return;
+    seen_btn = b;
+    if (nclicks == sizeof(clicks) / sizeof(clicks[0]))
+        nclicks -= 2;                   /* a press and its release less */
+    clicks[nclicks].x = (int16_t)mouse_x;
+    clicks[nclicks].y = (int16_t)mouse_y;
+    clicks[nclicks++].b = (uint8_t)b;
+}
+
+static void mouse_event(int x, int y, unsigned b)
+{
+    if (x == last_x && y == last_y && b == last_btn)
+        return;
+    last_x = x; last_y = y; last_btn = b;
+    win_ddi_mouse_event(x, y, b);
 }
 
 static void dos_in_poll(void)
@@ -157,33 +192,43 @@ static void dos_in_poll(void)
     kb_flags = f;
 
     if (has_mouse) {
-        union REGS r = { 0 };
-        r.w.ax = 0x0003;
-        int386(0x33, &r, &r);
-        int x = (int16_t)r.w.cx, y = (int16_t)r.w.dx;
-        unsigned b = r.w.bx & 7;
-        if (x != last_x || y != last_y || b != last_btn) {
-            last_x = x; last_y = y; last_btn = b;
-            win_ddi_mouse_event(x, y, b);
+        see_buttons();
+        while (nclicks) {               /* (an event may lead to a poll within it) */
+            int x = clicks[0].x, y = clicks[0].y;
+            unsigned b = clicks[0].b;
+            nclicks--;
+            for (unsigned i = 0; i < nclicks; i++)
+                clicks[i] = clicks[i + 1];
+            mouse_event(x, y, b);
         }
+        mouse_event(mouse_x, mouse_y, seen_btn);
     }
 }
 
 
-/* dos_yield() services the emulator (devices, guest IRQs such as the
- * mouse); it runs once per poll/idle and the time is cached in between, so
- * GetTickCount() stays cheap. */
-static uint32_t update_ticks(void)
+/* The microsecond counter dos_yield() returns, without its work: the
+ * RP2350's TIMER0 (TIMERAWL). GetTickCount() is asked for all the time,
+ * and win_busy() needs it to go on while the core works. */
+#define MICROSECONDS (*(const volatile uint32_t *)0x400B0028u)
+
+static uint32_t clock_at(uint32_t now)
 {
-    uint32_t now = dos_yield();
+    if ((int32_t)(now - last_us) <= 0)
+        return ms_acc;                  /* taken before a later one was */
     us_rem += now - last_us;
     last_us = now;
-    ms_acc += us_rem / 1000u;
-    us_rem %= 1000u;
+    if (us_rem >= 1000u) {
+        ms_acc += us_rem / 1000u;
+        us_rem %= 1000u;
+    }
     return ms_acc;
 }
 
-static uint32_t dos_in_ticks(void) { return ms_acc; }
+/* dos_yield() services the emulator (devices, guest IRQs such as the
+ * mouse): once per poll, idle and track. */
+static uint32_t update_ticks(void) { return clock_at(dos_yield()); }
+
+static uint32_t dos_in_ticks(void) { return clock_started ? clock_at(MICROSECONDS) : 0; }
 static void dos_in_idle(void) { (void)update_ticks(); }
 
 /* The core is busy: the emulator serviced (the mouse's IRQ), the cursor
@@ -193,10 +238,8 @@ static void dos_in_track(void)
     (void)update_ticks();
     if (!has_mouse)
         return;
-    union REGS r = { 0 };
-    r.w.ax = 0x0003;
-    int386(0x33, &r, &r);
-    win_ddi_mouse_track((int16_t)r.w.cx, (int16_t)r.w.dx);
+    see_buttons();
+    win_ddi_mouse_track(mouse_x, mouse_y);
 }
 
 const win_input_driver win_input_dos = {

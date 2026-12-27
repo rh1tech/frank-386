@@ -6,7 +6,7 @@
 #include <string.h>
 #include "user.h"
 
-static HBRUSH class_brush(wwnd *w)
+HBRUSH user_class_brush(const wwnd *w)
 {
     HBRUSH b = w->cls->wc.hbrBackground;
     if (b && b <= COLOR_MAX)            /* (HBRUSH)(COLOR_xxx + 1) */
@@ -79,7 +79,7 @@ LRESULT WINAPI DefWindowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             SetFocus(h);
         return 0;
     case WM_ERASEBKGND: {
-        HBRUSH b = class_brush(w);
+        HBRUSH b = user_class_brush(w);
         if (!b)
             return 0;
         RECT rc;

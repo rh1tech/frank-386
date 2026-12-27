@@ -445,6 +445,9 @@ LRESULT user_nc_hittest(wwnd *w, int x, int y)
  * Returns 0 when nothing arrived within the wait. */
 static int track_msg(wwnd *w, MSG *m, POINT *pt)
 {
+    int busy = user_press_track(m, pt);     /* its program is: USER's own */
+    if (busy >= 0)
+        return busy;
     if (user_peek(m, 0, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE) ||
         user_peek(m, 0, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE) ||
         user_peek(m, 0, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, PM_REMOVE)) {
@@ -487,6 +490,7 @@ static void move_size_loop(wwnd *w, int dir)
 {
     RECT r = w->rc, start = w->rc;
     POINT p0 = { U.mouse_x, U.mouse_y };
+    user_press_from(&p0);
     MINMAXINFO mm;
     memset(&mm, 0, sizeof(mm));
     mm.ptMinTrackSize.x = GetSystemMetrics(SM_CXMIN);

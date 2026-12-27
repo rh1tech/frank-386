@@ -268,12 +268,27 @@ static int alt_tab_running;
 
 /* a window whose task has not looked at its queue for a while, and is
  * not waiting for a message either */
-static int unresponsive(wwnd *w)
+static int not_looking(const wtask *t)
 {
-    wtask *t = task_from_handle(user_toplevel(w)->task);
     return t && t->waiting != WTASK_WAIT_MESSAGE && t->waiting != WTASK_WAIT_EVENT &&
            now_ms() - t->queue_time >= 250u;
 }
+
+static int unresponsive(wwnd *w)
+{
+    return not_looking(task_from_handle(user_toplevel(w)->task));
+}
+
+/* A press on the frame of such a task's window (its caption, the boxes
+ * there, its sizing border), that USER is at instead of the program: see
+ * press_for_busy */
+static struct {
+    HWND  h;                        /* 0: none */
+    HTASK task;
+    POINT at;                       /* the mouse, as its loop has it */
+    POINT up_at;
+    int   up, esc;                  /* let go at up_at; Esc pressed */
+} press;
 
 void win_ddi_key_event(int vk, int sc, int down)
 {
@@ -288,6 +303,10 @@ void win_ddi_key_event(int vk, int sc, int down)
             vk = nav[vk - VK_NUMPAD0];
         else if (vk == VK_DECIMAL)
             vk = VK_DELETE;
+    }
+    if (press.h && vk == VK_ESCAPE) {   /* the move or sizing USER does: not the program's */
+        press.esc |= down;
+        return;
     }
     int was = key_down(vk);
     if (down) {
@@ -418,6 +437,13 @@ static void post_mouse(wwnd *w, int hit, UINT client_msg, int x, int y)
     UINT m;
     WPARAM wp;
     LPARAM lp;
+    if (press.h && !press.up && w->task == press.task) {
+        if (client_msg == WM_LBUTTONUP) {       /* press_for_busy's loop has the mouse */
+            press.up = 1;
+            press.up_at = (POINT){ x, y };
+        }
+        return;
+    }
     if (hit == HTCLIENT) {
         m = client_msg;
         wp = mk_flags();
@@ -512,6 +538,8 @@ void win_ddi_mouse_event(int x, int y, unsigned buttons)
     clip_point(&x, &y);
     if (input_off)
         buttons = U.buttons;
+    static unsigned events;
+    const unsigned mine = ++events;
     int moved = x != U.mouse_x || y != U.mouse_y;
     U.mouse_x = x;
     U.mouse_y = y;
@@ -531,6 +559,8 @@ void win_ddi_mouse_event(int x, int y, unsigned buttons)
             else if (w)
                 user_cursor_builtin(WCUR_ARROW);
         }
+        if (mine != events)             /* a message loop in a procedure of theirs */
+            return;                     /* has had later ones */
         if (w && hit != HTERROR)
             post_mouse(w, hit, WM_MOUSEMOVE, x, y);
     }
@@ -729,10 +759,22 @@ static int matches(const MSG *m, HWND h, UINT first, UINT last)
     return 1;
 }
 
+static void press_for_busy(void);
+
+/* An event asks windows' procedures (WM_NCHITTEST, WM_SETCURSOR), whose
+ * program may be due for a turn meanwhile: that turn (Yield) does not poll,
+ * a later event would be done within the earlier one and its buttons taken
+ * for released, pressed again. A message loop of theirs does. */
+static int polling;
+
 static void pump_input(void)
 {
-    if (win_sys.input)
+    last_pump = now_ms();
+    if (win_sys.input) {
+        polling++;
         win_sys.input->poll();
+        polling--;
+    }
     last_pump = now_ms();
     pump_native_system_timers();
     user_caret_tick(last_pump);
@@ -742,39 +784,172 @@ static void pump_input(void)
      * that follow come, its task's (its turn's end, a call of its) */
     if (alt_tab_for && last_pump - alt_tab_when >= 1000u)
         alt_tab_for = 0;                /* Alt long released: too late */
-    if (alt_tab_for && !alt_tab_running && U.active &&
+    if (alt_tab_for && !alt_tab_running && !press.h && U.active &&
         user_toplevel(U.active)->h == alt_tab_for && U.active->task == task_current()->h) {
         alt_tab_for = 0;
         alt_tab_running = 1;
         user_alt_tab(user_toplevel(U.active));
         alt_tab_running = 0;
     }
+    press_for_busy();
+}
+
+/*
+ * A program that loads or computes takes its messages after that: its window
+ * could not be minimized, maximized, moved or sized until then (Windows 3.1
+ * had it so). A press on the frame that waits in its queue is done by USER,
+ * in the program's turn (a call of its, or its time slice's end), once the
+ * program has not looked there for a while. Its window's procedure has the
+ * messages of it, but WM_SIZE and WM_MOVE (user_tell): these come through
+ * its queue, not into the middle of its work. The frame is drawn at once,
+ * the client area empty: the rest is the program's WM_PAINT.
+ */
+static int press_find(HTASK task)
+{
+    for (int i = 0; i < q_count; i++) {
+        const MSG *m = q_at(i);
+        if (qtask[(q_head + i) % QSIZE] != task || !qinput[(q_head + i) % QSIZE] ||
+            (m->message != WM_NCLBUTTONDOWN && m->message != WM_NCLBUTTONDBLCLK))
+            continue;
+        const wwnd *w = user_wnd(m->hwnd);
+        const int hit = (int)m->wParam;
+        if (w && w->parent == U.desktop && !(w->style & WS_DISABLED) &&
+            (hit == HTCAPTION || hit == HTMINBUTTON || hit == HTMAXBUTTON ||
+             (hit >= HTLEFT && hit <= HTBOTTOMRIGHT)))
+            return i;
+    }
+    return -1;
+}
+
+static void press_for_busy(void)
+{
+    wtask *me = task_current();
+    if (press.h || alt_tab_running || !q_count || task_in_send_message() || me->quit ||
+        !not_looking(me) || (hook_types & USER_HOOK_BIT(WH_MOUSE)))
+        return;
+    int i = press_find(me->h);
+    if (i < 0)
+        return;
+    const MSG m = *q_at(i);
+    q_remove(i);
+    press.up = press.esc = 0;
+    press.at = (POINT){ (int16_t)LOWORD(m.lParam), (int16_t)HIWORD(m.lParam) };
+    /* let go meanwhile: that message is not the program's either */
+    for (; i < q_count; i++) {
+        const MSG *u = q_at(i);
+        if (qtask[(q_head + i) % QSIZE] == me->h && qinput[(q_head + i) % QSIZE] &&
+            (u->message == WM_NCLBUTTONUP || u->message == WM_LBUTTONUP)) {
+            press.up = 1;
+            press.up_at = u->pt;
+            q_remove(i);
+            break;
+        }
+    }
+    if (!press.up && !(U.buttons & 1)) {
+        press.up = 1;
+        press.up_at = press.at;
+    }
+    /* what was there when it was pressed: a press before may have moved it */
+    if ((int)SendMessage(m.hwnd, WM_NCHITTEST, 0, m.lParam) != (int)m.wParam)
+        return;
+    const uint32_t looked = me->queue_time;
+    press.task = me->h;
+    press.h = m.hwnd;
+    SendMessage(m.hwnd, m.message, m.wParam, m.lParam);
+    press.h = 0;
+    me->queue_time = looked;            /* the program itself has not */
+    wwnd *w = user_wnd(m.hwnd);
+    if (w)
+        user_paint_for_busy(w);
+    /* the desktop, there may be no other program to have it painted. Not
+     * UpdateWindow: that has its children paint too, this program's window
+     * among them */
+    if (U.desktop->update.n)
+        SendMessage(U.desktop->h, WM_PAINT, 0, 0);
+}
+
+/* nc.c's loops while a button is held, for press_for_busy: the mouse as it
+ * is, not messages from the queue, which has some for the program too. -1:
+ * not one of these; 1 with a message, 0 none yet. */
+int user_press_track(MSG *m, POINT *pt)
+{
+    if (!press.h || press.task != task_current()->h)
+        return -1;
+    if (!press.up)
+        pump_input();
+    const POINT now = press.up ? press.up_at : (POINT){ U.mouse_x, U.mouse_y };
+    memset(m, 0, sizeof(*m));
+    m->hwnd = press.h;
+    *pt = now;
+    if (press.esc) {
+        press.esc = 0;
+        m->message = WM_KEYDOWN;
+        m->wParam = VK_ESCAPE;
+        return 1;
+    }
+    if (now.x != press.at.x || now.y != press.at.y) {
+        press.at = now;
+        m->message = WM_MOUSEMOVE;
+        return 1;
+    }
+    if (press.up) {
+        m->message = WM_LBUTTONUP;
+        return 1;
+    }
+    if (!task_yield() && win_sys.input)
+        win_sys.input->idle();
+    return 0;
+}
+
+/* where the button went down (press_for_busy's), as the mouse is by now
+ * elsewhere */
+int user_press_from(POINT *pt)
+{
+    if (!press.h || press.task != task_current()->h)
+        return 0;
+    *pt = press.at;
+    return 1;
+}
+
+/* WM_SIZE, WM_MOVE: sent, but posted if it is USER that sizes the window
+ * for the busy program (the last of them only) */
+void user_tell(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (!press.h || wnd_task(h) != press.task) {
+        SendMessage(h, msg, wp, lp);
+        return;
+    }
+    for (int i = q_count - 1; i >= 0; i--)
+        if (q_at(i)->hwnd == h && q_at(i)->message == msg)
+            q_remove(i);
+    user_post(h, msg, wp, lp);
 }
 
 /* ---------------------------------------------------------------- busy */
 
-/* The core's long work (win_busy): the driver's track once in so many
- * calls, as many as make some 10 ms between two (the count doubles or
- * halves to keep it there); input waiting 100 ms asks for a turn. */
+/* The core's long work (win_busy): the driver's track every 5 ms (or 256
+ * calls, for a driver whose clock stands meanwhile); input waiting 50 ms
+ * asks for a turn. Not a count of calls that fits: after many quick ones
+ * the slow ones that followed, a picture read from the card, left the
+ * cursor where it was for seconds. */
+#define TRACK_MS    5u
+#define TRACK_CALLS 256u
+#define TURN_MS     50u
 static uint32_t last_track;
-static unsigned track_every = 1, track_count;
+static unsigned track_count;
 
 int win_busy(void)
 {
     const win_input_driver *in = win_sys.input;
     if (!in)
         return 0;
-    if (in->ddi_version >= 3 && in->track && ++track_count >= track_every) {
+    if (in->ddi_version >= 3 && in->track &&
+        (now_ms() - last_track >= TRACK_MS || ++track_count >= TRACK_CALLS)) {
         track_count = 0;
         in->track();
-        uint32_t now = now_ms(), d = now - last_track;
-        last_track = now;
-        if (d < 5 && track_every < 4096)
-            track_every <<= 1;
-        else if (d > 20 && track_every > 1)
-            track_every >>= 1;
+        last_track = now_ms();
     }
-    return now_ms() - last_pump >= 100u;
+    return now_ms() - last_pump >= TURN_MS;
 }
 
 void win_ddi_mouse_track(int x, int y)
@@ -872,9 +1047,9 @@ static void q_drop(const MSG *m)
 
 static int get_one(MSG *out, HWND h, UINT first, UINT last, int remove)
 {
-    pump_input();
     wtask *me = task_current();
-    me->queue_time = now_ms();
+    me->queue_time = now_ms();          /* before the input: it is not busy any more */
+    pump_input();
     /* A committed exit must not drain queued GUI input or begin a paint. */
     if (U.shutting_down && me->quit)
         return quit_message(out, me, remove);
@@ -1067,7 +1242,8 @@ BOOL WINAPI WaitMessage(void)
 
 BOOL WINAPI Yield(void)
 {
-    pump_input();
+    if (!polling)
+        pump_input();
     task_yield();
     return TRUE;
 }

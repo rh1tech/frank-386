@@ -11,6 +11,11 @@ OWHELLO: the command line in a message box, exit code 3: "OWHELLO hello world"
 OWBUSY: a computation of some million instructions without a call (WINN
     switches tasks meanwhile), its result in a message box: 94FB0EA1
 
+OWLOAD: a window whose program, when it is clicked, does not look at its
+    messages for a while (a computation without a call, then its file read
+    and its window painted): what is done to its frame meanwhile, and that
+    WM_SIZE, WM_MOVE and WM_PAINT come after that: "early 0"
+
 OWWIN: a window of its own class: painting, clicks counted, closing; the
     exit code is the number of clicks
 
@@ -410,6 +415,173 @@ PROGRAMS = {
             '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
             '00000000000000000000000000000000000000000000000000000000000000000000e701e701000000000000'
             '00000000000000000000000000000000000000000000000000000000'
+        )),
+    'OWLOAD': (
+        # wcl -bt=windows -l=windows -ms owload.c
+        # #include <windows.h>
+        #
+        # /* A program that is busy for a while when it is clicked, without a look at
+        #  * its messages: a computation without a call, then its own file read and
+        #  * its window painted over and over. Its window counts the messages of the
+        #  * frame it had in between: WM_SIZE and WM_MOVE it must not have there. */
+        # static char text[80];
+        # static int  busy, early, sizes, moves, icons, zooms;
+        # static unsigned long sum;
+        #
+        # static void load(HWND w)
+        # {
+        #     char name[80];
+        #     static unsigned char part[512];
+        #     unsigned long x = 1;
+        #     unsigned i, k;
+        #     RECT r;
+        #
+        #     busy = 1;
+        #     for (i = 0; i < 40000u; i++)
+        #         x = x * 1103515245UL + 12345UL;
+        #     sum = x;
+        #     GetModuleFileName(GetWindowWord(w, GWW_HINSTANCE), name, sizeof(name));
+        #     for (k = 0; k < 60; k++) {
+        #         HFILE f = _lopen(name, READ);
+        #         HDC dc = GetDC(w);
+        #         for (i = 0; i < 4 && _lread(f, part, sizeof(part)) == sizeof(part); i++)
+        #             sum += part[k * 8 + i];
+        #         _lclose(f);
+        #         SetRect(&r, 10, 60, 10 + k * 4, 80);
+        #         FillRect(dc, &r, GetStockObject(GRAY_BRUSH));
+        #         ReleaseDC(w, dc);
+        #     }
+        #     busy = 0;
+        #     InvalidateRect(w, NULL, TRUE);
+        # }
+        #
+        # long FAR PASCAL __export WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+        # {
+        #     PAINTSTRUCT ps;
+        #     RECT r;
+        #
+        #     switch (m) {
+        #     case WM_LBUTTONDOWN:
+        #         load(w);
+        #         return 0;
+        #     case WM_SIZE:
+        #         early += busy;
+        #         sizes++;
+        #         icons += wp == SIZEICONIC;
+        #         zooms += wp == SIZEFULLSCREEN;
+        #         break;
+        #     case WM_MOVE:
+        #         early += busy;
+        #         moves++;
+        #         break;
+        #     case WM_PAINT:
+        #         early += busy;
+        #         BeginPaint(w, &ps);
+        #         GetClientRect(w, &r);
+        #         wsprintf(text, "%dx%d sum %08lX", r.right, r.bottom, sum);
+        #         TextOut(ps.hdc, 10, 10, text, lstrlen(text));
+        #         wsprintf(text, "early %d, sized %d, icon %d, zoomed %d, moved %d", early,
+        #                  sizes > 1, icons, zooms, moves > 1);
+        #         TextOut(ps.hdc, 10, 30, text, lstrlen(text));
+        #         EndPaint(w, &ps);
+        #         return 0;
+        #     case WM_DESTROY:
+        #         PostQuitMessage(0);
+        #         return 0;
+        #     }
+        #     return DefWindowProc(w, m, wp, lp);
+        # }
+        #
+        # int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
+        # {
+        #     WNDCLASS wc;
+        #     MSG m;
+        #     HWND w;
+        #
+        #     if (!prev) {
+        #         wc.style = CS_HREDRAW | CS_VREDRAW;
+        #         wc.lpfnWndProc = WndProc;
+        #         wc.cbClsExtra = wc.cbWndExtra = 0;
+        #         wc.hInstance = inst;
+        #         wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+        #         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        #         wc.hbrBackground = GetStockObject(WHITE_BRUSH);
+        #         wc.lpszMenuName = NULL;
+        #         wc.lpszClassName = "OwLoad";
+        #         RegisterClass(&wc);
+        #     }
+        #     w = CreateWindow("OwLoad", "Busy window", WS_OVERLAPPEDWINDOW, 60, 60, 400, 200,
+        #                      NULL, NULL, inst, NULL);
+        #     ShowWindow(w, show);
+        #     UpdateWindow(w);
+        #     while (GetMessage(&m, NULL, 0, 0)) {
+        #         TranslateMessage(&m);
+        #         DispatchMessage(&m);
+        #     }
+        #     return m.wParam;
+        # }
+        bytes.fromhex(
+            '4d5a80000100000004000000ffff0000b8000000000000004000000000000000000000000000000000000000'
+            '00000000000000000000000000000000800000000e1fba0e00b409cd21b8014ccd2154686973206973206120'
+            '57696e646f77732031362d6269742065786563757461626c650d0a240000000000000000000000004e450501'
+            '7b000700000000000203020000040020bc03010000000200020003000e0040005000500064006a0002010000'
+            '000001000000020000000000000000038800b606400db60688045801410cc003064f574c4f4144000007574e'
+            '4450524f43010000010006000d00000455534552064b45524e454c03474449010129240100000a6f776c6f61'
+            '642e657865000000ccebfd90909090005589e550b87800e85f0358535152565783ec5c50b8010031d2a3b001'
+            '31f6bb6d4eb9c641e8750305393083d2004681fe409c72eaa3a8018916aa01ff7698b8faff509affff000050'
+            '8d569a1e52b85000509affff000031ffe98400b10389fbd3e301f38a87b80130e431db0106a801111eaa0146'
+            '83fe047316ff76f41eb8b80150b80002509affff00003d000274ccff76f49affff00008d56ea1e52b80a0050'
+            'b83c005089f8d1e0d1e0050a0050b85000509affff0000ff76f28d56ea1e52b80200509affff0000509affff'
+            '0000ff7698ff76f29affff00004783ff3c73208d569a1e5231c0509affff00008946f4ff76989affff000089'
+            '46f231f6e97aff31c0a3b001ff76985050b80100509affff00008d66f65f5e5a595b5dc31e5890455589e51e'
+            '8ed8b84400e83d025683ec288b5e0a8b560c8b760ea1b2010306b00183fa057210762781fa0102741583fa0f'
+            '7452e9140183fa03743d83fa027442e9070189f0e899fe31c031d2e90901a3b201ff06b40183fb01750489d8'
+            'eb0231c00106ae0183fb027505b80100eb0231c00106ac01e9d200a3b201ff06b601e9c800e9ba00a3b20156'
+            '8d56d41e529affff0000568d56f41e529affff0000ff36aa01ff36a801ff76faff76f81eb81000501eb85801'
+            '509affff000083c410ff76d4b80a0050501eb85801501e509affff0000509affff0000833eb601017e05b801'
+            '00eb0231c050ff36ac01ff36ae01833eb401017e05b80100eb0231c050ff36b2011eb82000501eb85801509a'
+            'ffff000083c412ff76d4b80a0050b81e00501eb85801501e509affff0000509affff0000568d56d41e529aff'
+            'ff0000e909ff31c0509affff0000e9fefe565253ff7608ff76069affff00008d66fc5e1f5d4dca0a005589e5'
+            'b85000e8df005683ec2c8b760c837e0a00755dc746d20300c746d4ffffc746d6ffff31c08946da8946d88976'
+            'dc5050b8007f509affff00008946de31c05050b8007f509affff00008946e031c0509affff00008946e231c0'
+            '8946e48946e6c746e851008c5eea8d56d21e529affff00001eb85100501eb8580050b8cf005031c050b83c00'
+            '5050b8900150b8c8005031c050505650509affff000089c650ff76049affff0000569affff00008d56ec1e52'
+            '31c05050509affff000085c074168d56ec1e529affff00008d56ec1e529affff0000ebd78b46f08d66fe5e5d'
+            'c20a00008c167000c33bc473132bc4f7d83b060a0077068cd03b0670007401c30e5ab89303bb0100e9ca0153'
+            '7461636b204f766572666c6f772100009350920bc07402f7e2910bc07404f7e303c858f7e303d1c3eb020300'
+            '9affff00000bc0750e5033c0ba0f00e86a0258b44ccd218c067600575606535253beb803893691008c1e9300'
+            '268a078804464384c075f589360a005b2bc0509affff000057579affff0000fc1e07b9b803bf58012bcf32c0'
+            'f3aab80605a38d00b8ffffa38f00b430cd21a27800882679009affff0000a27a0088267b0086e0a37c005458'
+            '3bc475120f01e0a90100740ab001a27e00b003a27f001ebf990057b89000509affff0000b89900893e95008c'
+            '1e9700b8ff00e86b01e80dfee9f9004f70656e20576174636f6d20432f432b2b31362052756e2d54696d6520'
+            '73797374656d2e20436f7079726967687420286329204f70656e20576174636f6d20436f6e7472696275746f'
+            '727320323030322d323032362e20506f7274696f6e7320436f7079726967687420284329205379626173652c'
+            '20496e632e20313938382d323030322e00c3cb005589e551565781ec800089c689df8d9e7aff8cd98ec2268a'
+            '0484c074173c0d74138d46f939c3730c268a048ec14626880743ebe031c08ec15026c607001e8d9e7aff531e'
+            'b864005031c0509affff000089f8e94400515689c189d6e8330185c0750689c889f2eb9889d8e92c0000c3c3'
+            '535289c3833e5001007404ff165001ff162a01baff00b81000e8a800ff162a01ff162c0189d8e928fe5289c2'
+            'ff162a01ff162c0189d0e918fe5589e5535289c3833f0075078d66fc5a5b5dc31eff171febf35589e5535289'
+            'c38b47028b1785c0750485d274df1eff1f1febd95589e5535152565789c11ee813ffbf580189fabb520189fe'
+            '88c839fb7316803f02750583c306ebf23a470172f689de8a4701ebef39fe74158d4402803c007508e88affc6'
+            '0402ebcbe89bffebf61f8d66f65f5e5a595b5dc35589e55351565789c11ee8bcfe88d5bf580189fabb580189'
+            'fe88c839fb7316803f02750583c306ebf23a470177f689de8a4701ebef39fe741c3a6c017305c60402ebd18d'
+            '4402803c007505e827ffebeee83bffebe91f8d66f85f5eeb9f803e2e0100750331c0c35250cceb0657564944'
+            '454fb8010083c404c300290003014b000100850003015a000200310003018e000200520003019b0002005100'
+            '0301bb00010048000301cc00030057000301d200010051000301dd00010044000301f000020055000301fb00'
+            '010042000301160101007d000301b601010027000301c101010021000301de010100a4010301f50102005a00'
+            '0301fb0103002100030134020100a40103014e0202005a00030154020300210003015f020100280003016a02'
+            '0100060003017b0201006b000500a702010024010200ac02010024010301c0020100ae000301d0020100ad00'
+            '0301db02030057000301f80201003900030122030100290003012d0301002a000301330301007c0003014203'
+            '01006c00030150030100710003015a03010072000301c10302005b000301000402001e000301070401000500'
+            '020021040100bc03030132040200030003016404020031000301540501000100000000000500000000000000'
+            '0000000025647825642073756d202530386c58006561726c792025642c2073697a65642025642c2069636f6e'
+            '2025642c207a6f6f6d65642025642c206d6f766564202564004f774c6f616400427573792077696e646f7700'
+            '4f70656e20576174636f6d000000ffff00000000000000000000000c00000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000077057705000000000000000000000000000000000000'
+            '00000000000000000000000000000000000000206c030000'
         )),
     'OWWIN': (
         # #include <windows.h>

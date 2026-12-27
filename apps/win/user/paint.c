@@ -118,6 +118,36 @@ int WINAPI ReleaseDC(HWND hwnd, HDC hdc)
 
 /* ---------------------------------------------------------------- paint */
 
+/* What is to be painted of a window that USER sized or moved while its
+ * program is busy: the frame, or the icon, now, and the background where
+ * the client area is. Nothing is off the list, the program paints it all
+ * when it takes its messages. */
+void user_paint_for_busy(wwnd *w)
+{
+    if (!user_is_visible(w))
+        return;
+    if (w->ncpaint)
+        user_nc_paint(w);
+    if (w->style & WS_MINIMIZE)
+        return;
+    wrgn part;
+    wrgn_init(&part);
+    wrgn_copy(&part, &w->update);
+    wrgn_and_rect(&part, &w->client);
+    /* not the client DC: that may be the class's own, as the program set it */
+    HDC dc = part.n ? user_get_dc(w, 1, &part) : 0;
+    if (dc) {
+        HBRUSH b = user_class_brush(w);
+        RECT r = w->client;
+        OffsetRect(&r, -w->rc.left, -w->rc.top);
+        FillRect(dc, &r, b ? b : user_sys_brush(COLOR_WINDOW));
+        DeleteDC(dc);
+    }
+    wrgn_free(&part);
+    for (wwnd *c = w->child; c; c = c->next)
+        user_paint_for_busy(c);
+}
+
 HDC WINAPI BeginPaint(HWND hwnd, LPPAINTSTRUCT ps)
 {
     wwnd *w = user_wnd(hwnd);

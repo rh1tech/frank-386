@@ -431,6 +431,8 @@ static void dib_row_to(const gdi_dib *b, const uint8_t map[256], int sy, wsurf *
 {
     uint8_t *row = s->bits + (size_t)y * (size_t)s->pitch;
     const int w = b->w < s->width ? b->w : s->width;
+    if (!(y & 15))
+        (void)win_busy();               /* the pointer goes on */
     if (b->bpp == 8 && s->bpp != 1) {
         const uint8_t *p = b->bits + (size_t)(b->top_down ? sy : b->h - 1 - sy) * (size_t)b->pitch;
         for (int x = 0; x < w; x++)

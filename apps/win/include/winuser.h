@@ -483,6 +483,7 @@ typedef struct {
 #define SWP_FRAMECHANGED    0x0020
 #define SWP_SHOWWINDOW      0x0040
 #define SWP_HIDEWINDOW      0x0080
+#define SWP_NOCOPYBITS      0x0100
 #define HWND_TOP            ((HWND)0)
 #define HWND_BOTTOM         ((HWND)1)
 #define HWND_TOPMOST        ((HWND)0xFFFF)

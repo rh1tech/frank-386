@@ -6,8 +6,10 @@
  * Script lines (executed one by one whenever the system is idle):
  *   wait MS | move X Y | down X Y | up X Y | click X Y | dblclick X Y |
  *   rdown X Y | rup X Y | key VK | keydown VK | keyup VK | type TEXT |
- *   snap FILE | exit
- * VK is a number (decimal or 0x..) or a letter/digit.
+ *   snap FILE | live US | exit
+ * VK is a number (decimal or 0x..) or a letter/digit. The script's time
+ * stands while a program is busy; after "live US" it goes on, US microseconds
+ * at every look at the clock, and the script with it.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -247,6 +249,8 @@ void host_script_idle(uint32_t now)
             sscanf(rest, "%255s", a);
             SNAPSHOT(a);
             printf("snap %s\n", a);
+        } else if (!strcmp(cmd, "live")) {
+            host_live((unsigned)x);
         } else if (!strcmp(cmd, "exit")) {
             printf("script done\n");
             exit(0);

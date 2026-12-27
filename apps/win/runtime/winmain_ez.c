@@ -13,8 +13,12 @@
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "conio.h"
+#include "dos_process.h"
+#include "dos_yield.h"
+#include "io.h"
 #include "wincore.h"
 #include "ne.h"
 #include "ne_guest.h"
@@ -50,6 +54,19 @@ static int run(const char *cmd)
     return 0;
 }
 
+/* Before each piece of a file DOS reads or writes: the pointer moves on, the
+ * devices are served. (What the SDK does there by itself ends the program
+ * for a Ctrl+C in the keyboard's buffer: here that is a key, Copy.) */
+static void io_service(void)
+{
+    if (win_sys.input && win_sys.screen_ok)
+        (void)win_busy();
+    else
+        (void)dos_yield();
+    if (dos_termination_requested())
+        exit(0);
+}
+
 int main(int argc, char **argv)
 {
     static char cmdline[128];
@@ -76,6 +93,12 @@ int main(int argc, char **argv)
                    "640x480 in 256 colours: choose VGA 512K in Win+F11.\n");
         return 1;
     }
+    /* 4 KB of a file at a time through DOS's memory, not 512 bytes: a
+     * picture of 280 KB was 560 calls. Not more: the card takes up to 8 ms
+     * for them, and the sound is served in between, 16 ms ahead. (Not to be
+     * had: 512 bytes as before.) */
+    dos_set_io_service(io_service);
+    (void)dos_set_io_buffer_size(4096);
     win_logo_show();                /* up until the shell is first idle */
     /* no shell= at all: PROGMAN.EXE, as in Windows 3.x, if it is there;
      * "shell=" with nothing: no shell */

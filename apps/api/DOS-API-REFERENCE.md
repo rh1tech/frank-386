@@ -275,6 +275,21 @@ formatted I/O and scanning.
 Long DOS I/O paths use `dos_yield()` as a generic emulator service point. They
 do not know about application-specific timer schedulers.
 
+`read()` and `write()` move a file in pieces through a buffer in DOS memory:
+512 bytes, or what `dos_set_io_buffer_size()` was given (up to 65520). Before
+each piece they call `dos_yield()` and end the application if Ctrl+C waits in
+the keyboard buffer (`dos_lock_term(true)` turns both off).
+`dos_set_io_service()` puts the application's own function there instead, for
+a pointer or a sound that must go on during a long transfer:
+
+```c
+void dos_set_io_service(void (*service)(void));
+```
+
+It is called also while `dos_lock_term(true)` is in force and must not read or
+write files itself; it should call `dos_yield()` and check
+`dos_termination_requested()`. `NULL` restores the default.
+
 ## 10. Hardware availability and I/O
 
 `sound_hw.h`:

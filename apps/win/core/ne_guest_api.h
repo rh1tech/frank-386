@@ -25,6 +25,7 @@ typedef struct {
     void *opaque;
     int invalid_args;  /* latched; reported only after the CPU leaves PE */
     uint16_t invalid_call;  /* the first call refused for it (its service) */
+    uint16_t service;  /* the call it is in, 0 none (ne_exec.c) */
     const char *path;  /* the program file (GetModuleFileName) */
     int show;          /* nCmdShow (InitTask) */
     uint8_t virtual_if; /* per-NE-task virtual interrupt enable: CLI/STI, DPMI 0900-0902 */

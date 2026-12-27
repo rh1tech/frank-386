@@ -1057,6 +1057,32 @@ static void rect_to_parent(const wwnd *w, RECT *r)
         OffsetRect(r, -w->parent->client.left, -w->parent->client.top);
 }
 
+/* A window that was only moved, by dx, dy: what was seen of it before (old,
+ * the icons in front not) and is seen now (nw) is copied on the screen, not
+ * painted again, as Windows does; rest: what is left to paint. */
+static void copy_moved(wwnd *w, const wrgn *old, const wrgn *nw, int dx, int dy, wrgn *rest)
+{
+    wrgn dst;
+    wrgn_init(&dst);
+    wrgn_copy(&dst, old);
+    wrgn_and_rect(&dst, &U.desktop->rc);        /* what was past the screen's edge is not there */
+    for (const wwnd *s = w->parent->child; s; s = s->next)
+        if (s != w && (s->style & WS_VISIBLE) && (s->style & WS_MINIMIZE))
+            wrgn_diff_rect(&dst, &s->rc);
+    wrgn_offset(&dst, dx, dy);
+    wrgn_and(&dst, &dst, nw);
+    HDC dc = dst.n ? user_get_dc(w, 1, &dst) : 0;
+    if (dc) {
+        BitBlt(dc, 0, 0, w->rc.right - w->rc.left, w->rc.bottom - w->rc.top, dc, -dx, -dy,
+               SRCCOPY);
+        DeleteDC(dc);
+        wrgn_diff(rest, nw, &dst);
+    } else {
+        wrgn_copy(rest, nw);
+    }
+    wrgn_free(&dst);
+}
+
 BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
     wwnd *w = user_wnd(h);
@@ -1087,6 +1113,19 @@ BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT 
     int sized = (nr.right - nr.left) != (w->rc.right - w->rc.left) ||
                 (nr.bottom - nr.top) != (w->rc.bottom - w->rc.top);
     int geo = moved || sized || (flags & SWP_FRAMECHANGED);
+    int dx = nr.left - w->rc.left, dy = nr.top - w->rc.top;
+    int copy = moved && !sized && was_vis && w->parent == U.desktop && !U.locked &&
+               !(w->style & WS_MINIMIZE) &&
+               !(flags & (SWP_FRAMECHANGED | SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_HIDEWINDOW));
+    wrgn pending;                       /* yet to be painted: that moves along */
+    wrgn_init(&pending);
+    wwnd *caret = copy ? user_caret_within(w) : NULL;
+    if (copy) {
+        wrgn_copy(&pending, &w->update);
+        wrgn_offset(&pending, dx, dy);
+        if (caret)
+            user_caret_hide_for_paint(caret);
+    }
     if (geo)
         user_set_window_rect(w, &nr, flags);
 
@@ -1133,11 +1172,16 @@ BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT 
         if (now_vis && (w->style & WS_MINIMIZE))
             wrgn_or(&exposed, &exposed, &nw);
         user_invalidate_screen(&exposed);
-        /* w itself: everything after a move/size, newly uncovered otherwise */
+        /* w itself: everything after a size, newly uncovered otherwise */
         if (now_vis) {
             wrgn mine;
             wrgn_init(&mine);
-            if (geo || !was_vis) {
+            if (copy) {
+                copy_moved(w, &old, &nw, dx, dy, &mine);
+                wrgn_and(&pending, &pending, &nw);
+                add_update(w, &pending, w->erase);
+                user_invalidate(w, &mine, 1, 1);
+            } else if (geo || !was_vis) {
                 RECT all = w->rc;
                 wrgn_set_rect(&mine, &all);
                 user_invalidate(w, &mine, 1, 1);
@@ -1151,16 +1195,19 @@ BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT 
         wrgn_free(&nw);
     }
     wrgn_free(&old);
+    wrgn_free(&pending);
+    if (caret)
+        user_caret_restore(caret);
 
     if (geo) {
         RECT c = w->client;
         rect_to_parent(w, &c);
         if (moved)
-            SendMessage(h, WM_MOVE, 0, MAKELPARAM(c.left, c.top));
+            user_tell(h, WM_MOVE, 0, MAKELPARAM(c.left, c.top));
         if (sized || (flags & SWP_FRAMECHANGED)) {
             WPARAM t = (w->style & WS_MAXIMIZE) ? SIZE_MAXIMIZED :
                        (w->style & WS_MINIMIZE) ? SIZE_MINIMIZED : SIZE_RESTORED;
-            SendMessage(h, WM_SIZE, t, MAKELPARAM(c.right - c.left, c.bottom - c.top));
+            user_tell(h, WM_SIZE, t, MAKELPARAM(c.right - c.left, c.bottom - c.top));
         }
     }
     wp.x = x; wp.y = y; wp.cx = cx; wp.cy = cy;
@@ -1571,8 +1618,8 @@ BOOL WINAPI ShowWindow(HWND h, int cmd)
         rect_to_parent(w, &c);
         WPARAM t = (w->style & WS_MAXIMIZE) ? SIZE_MAXIMIZED :
                    (w->style & WS_MINIMIZE) ? SIZE_MINIMIZED : SIZE_RESTORED;
-        SendMessage(h, WM_SIZE, t, MAKELPARAM(c.right - c.left, c.bottom - c.top));
-        SendMessage(h, WM_MOVE, 0, MAKELPARAM(c.left, c.top));
+        user_tell(h, WM_SIZE, t, MAKELPARAM(c.right - c.left, c.bottom - c.top));
+        user_tell(h, WM_MOVE, 0, MAKELPARAM(c.left, c.top));
     }
     return was;
 }

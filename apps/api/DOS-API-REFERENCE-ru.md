@@ -268,6 +268,21 @@ subset. Это не aliases к host/Pico SDK libc.
 Длинные DOS I/O операции используют `dos_yield()` только как общий service
 point эмулятора и ничего не знают о прикладных timer schedulers.
 
+`read()` и `write()` передают файл частями через буфер в памяти DOS: по 512
+байт или по столько, сколько задано в `dos_set_io_buffer_size()` (до 65520).
+Перед каждой частью они вызывают `dos_yield()` и завершают приложение, если в
+буфере клавиатуры стоит Ctrl+C (`dos_lock_term(true)` отключает и то и
+другое). `dos_set_io_service()` ставит на это место функцию приложения, если
+во время долгой передачи должны работать его указатель мыши или звук:
+
+```c
+void dos_set_io_service(void (*service)(void));
+```
+
+Она вызывается и при `dos_lock_term(true)`; сама читать и писать файлы не
+должна; ей следует вызывать `dos_yield()` и проверять
+`dos_termination_requested()`. `NULL` возвращает поведение по умолчанию.
+
 ## 10. Hardware availability и port I/O
 
 `sound_hw.h`:

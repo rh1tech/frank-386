@@ -136,10 +136,16 @@ HDC     user_get_dc(wwnd *w, int whole, const wrgn *limit);
 /* nc.c */
 LRESULT user_nc_hittest(wwnd *w, int x, int y);
 void    user_nc_paint(wwnd *w);
+HBRUSH  user_class_brush(const wwnd *w);  /* 0: its class has none */
 void    user_overlay_icons(HWND source, const RECT *damage);
 void    user_nc_button(wwnd *w, UINT msg, int hit, int x, int y);
 void    user_syscommand(wwnd *w, UINT cmd, int x, int y);
 void    user_alt_tab(wwnd *w);            /* fast switching, Alt held */
+/* a press on the frame of a busy program's window (msg.c, press_for_busy) */
+int     user_press_track(MSG *m, POINT *pt);
+int     user_press_from(POINT *pt);
+void    user_tell(HWND h, UINT msg, WPARAM wp, LPARAM lp);  /* WM_SIZE, WM_MOVE */
+void    user_paint_for_busy(wwnd *w);
 void    user_draw_3d(HDC dc, const RECT *rc, int pressed);
 void    user_draw_arrow(HDC dc, const RECT *rc, int dir, COLORREF c);
 void    user_scroll_set(wwnd *w, int bar, int min, int max, int pos, int redraw);
@@ -219,6 +225,7 @@ char   *user_clipboard_get_text(HWND h);     /* win_free it */
 /* caret.c */
 void    user_caret_hide_for_paint(wwnd *w);
 void    user_caret_restore(wwnd *w);
+wwnd   *user_caret_within(const wwnd *w);
 void    user_caret_tick(uint32_t now);
 void    user_caret_window_gone(HWND h);
 

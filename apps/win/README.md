@@ -40,6 +40,19 @@ goes on where it was. So a program busy computing does not stop the rest
 of the system, as it would in Windows 3.1, and one that never returns ends
 with Windows. Neither x86 CPU implementation is modified.
 
+A program that loads or computes does not look at its messages, and in
+Windows 3.1 its window could not be minimized or moved until it did. Here
+USER does that for it (`user/msg.c`, `press_for_busy`): a press on the
+caption, the minimize and maximize boxes or the sizing border that waits in
+the queue of a program that has not looked there for 250 ms is done in that
+program's own turn. The frame is drawn at once; WM_SIZE and WM_MOVE come
+through its queue and WM_PAINT when it asks for messages, not into the middle
+of its work. The menu bar, the system menu, the scroll bars and the windows
+within its window wait for the program, as does a press while it has the mouse
+captured (a film that ends with a click). The pointer follows the mouse every
+5 ms, also between the 4 KB pieces a file is read by and during a large blit.
+A window only moved is copied on the screen, not painted again.
+
 A program can have windows of its own classes (by a name, or an atom's):
 `RegisterClass` registers them with a native window procedure that calls the program's (USER's
 calls go through a callback entry of the trampoline, into protected mode
@@ -536,7 +549,8 @@ starts or goes on.
 `host/mkne_watcom.py` generate `NEAPP.EXE`, `NEDIALOG.EXE`, `NELOOP.EXE`,
 `NEFAULT.EXE`, `NEHANG.EXE`, `NEFPU.EXE` (the emulator's interrupts with
 their OS fixups, `__FPMATH`) and the `OW*.EXE`, built by Open Watcom, their sources in the
-script: `OWHELLO`, `OWBUSY`, `OWWIN`, `OWMENU` (resources), `OWSEGS` (three
+script: `OWHELLO`, `OWBUSY`, `OWLOAD` (busy, its window sized and
+moved meanwhile), `OWWIN`, `OWMENU` (resources), `OWSEGS` (three
 code segments), `OWDEMO` (many functions at once), `OWFILE` and `OWFILEL`
 (DOS through the C library, small and large model), `OWRES` (icons, a
 cursor, bitmaps, text, a superclass), `OWKERN` (KERNEL, COMMDLG, SHELL),
@@ -1250,6 +1264,7 @@ list the links.
     ./winhost scripts/owmenu.txt PROGMAN     # its menu, accelerator, string, dialog
     ./winhost scripts/owdemo.txt PROGMAN     # controls, GDI, timers, memory, a file, subclassing
     ./winhost scripts/owfile.txt PROGMAN     # its C library's DOS calls: files, find, directory, date
+    ./winhost scripts/owload.txt PROGMAN     # a busy program's window minimized, moved, sized
     ./winhost scripts/owres.txt PROGMAN      # its icons, cursor, bitmaps; text; a superclass
     ./winhost scripts/owkern.txt PROGMAN     # Catch/Throw, GetProcAddress, Open, Find, ShellAbout
     ./winhost scripts/owdll.txt PROGMAN      # its DLLs: imports, LoadLibrary, their data, heap, class
