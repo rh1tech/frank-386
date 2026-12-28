@@ -1297,7 +1297,7 @@ int main(int argc, char **argv)
 #ifndef NO_PAGING
     if (argc > 1 && !strcmp(argv[1], "--pages")) {
         rng = argc > 3 ? (unsigned)atoi(argv[3]) : 1;
-        return paging_pages(argc > 2 ? (unsigned)atoi(argv[2]) : 1000000, rnd);
+        return paging_replacement(rnd) | paging_pages(argc > 2 ? (unsigned)atoi(argv[2]) : 1000000, rnd);
     }
 #endif
 #if FAST16_JIT
