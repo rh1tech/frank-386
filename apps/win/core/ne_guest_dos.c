@@ -21,6 +21,7 @@
 #include <string.h>
 #include "dos.h"
 #include "dos_guest_ptr.h"
+#include "dos_phys.h"
 #include "wincore.h"
 
 #define EXT_BLOCKS 1024
@@ -210,6 +211,14 @@ uint32_t win_ne_guest_free_space(void)
 
 /* ---------------------------------------------------------------- the programs' */
 
+/* The emulator may have translated code there (ne_code(), BX=4): it is not
+ * what it was, or will not be. */
+static int wrote(uint32_t linear, uint32_t bytes)
+{
+    dos_jit_note_write(linear, bytes);
+    return 1;
+}
+
 static int ne_alloc(void *opaque, uint32_t bytes, uint32_t *linear)
 {
     (void)opaque;
@@ -217,21 +226,19 @@ static int ne_alloc(void *opaque, uint32_t bytes, uint32_t *linear)
         return 0;
     /* DOS paragraphs cannot represent a block larger than 64 KiB.
      * Huge Win16 globals are one contiguous allocation in extended RAM. */
-    if (bytes > 65536u)
-        return ext_alloc(bytes, linear);
-    return ext_alloc(bytes, linear) || dos_alloc(bytes, linear);
+    return (ext_alloc(bytes, linear) || (bytes <= 65536u && dos_alloc(bytes, linear))) && wrote(*linear, bytes);
 }
 
 static int ne_alloc_low(void *opaque, uint32_t bytes, uint32_t *linear)
 {
     (void)opaque;
-    return dos_alloc(bytes, linear);
+    return dos_alloc(bytes, linear) && wrote(*linear, bytes);
 }
 
 static int ne_alloc_ext(void *opaque, uint32_t bytes, uint32_t *linear)
 {
     (void)opaque;
-    return bytes && ext_alloc(bytes, linear);
+    return bytes && ext_alloc(bytes, linear) && wrote(*linear, bytes);
 }
 
 static void ne_free(void *opaque, uint32_t linear)
@@ -290,28 +297,48 @@ static int ne_write(void *opaque, uint32_t linear, const void *data, uint32_t by
     if (!data || !win_ne_guest_mapped(linear, bytes))
         return 0;
     memcpy(dos_guest_linear_ptr(linear), data, bytes);
-    return 1;
+    return wrote(linear, bytes);
 }
 
 /* INT 2Fh AX=E30Dh of the emulator (older ones do not have it): the first
  * time also that guest programs run from here on, so that its traces may
- * have memory (the largest part of a native program's time has none) */
+ * have memory (the largest part of a native program's time has none), and
+ * that wrote() tells it of code */
 static void ne_code(void *opaque)
 {
     static int told;
     (void)opaque;
     union REGS in = { 0 }, out = { 0 };
-    for (in.w.bx = told ? 2 : 1; in.w.bx <= 2; in.w.bx++) {
+    static const uint8_t what[] = { 1, 4, 2 };
+    for (int i = told ? 2 : 0; i < 3; i++) {
         in.w.ax = 0xe30d;
+        in.w.bx = what[i];
         int386(0x2f, &in, &out);
     }
     told = 1;
 }
 
+/* the same, BX=3: its function that switches the CPU's mode (cpu.h) */
+static void *ne_mode_switch(void)
+{
+    static void *fn;
+    static int asked;
+    if (!asked) {
+        union REGS in = { 0 }, out = { 0 };
+        in.w.ax = 0xe30d;
+        in.w.bx = 3;
+        int386(0x2f, &in, &out);
+        if (!out.x.cflag && !out.w.ax)
+            fn = (void *)(uintptr_t)out.x.ecx;
+        asked = 1;
+    }
+    return fn;
+}
+
 const win_ne_guest_io *win_ne_guest_dos_io(void)
 {
     static const win_ne_guest_io io = {ne_alloc, ne_free, ne_write, ne_resize, ne_alloc_low,
-                                       ne_alloc_ext, ne_code};
+                                       ne_alloc_ext, ne_code, ne_mode_switch};
     return &io;
 }
 #endif

@@ -448,8 +448,9 @@ SECTIONS
 
     /* fast32 (src/xrip386/fast32_m33.S): fast32_load() copies it over the
      * arena of the translators while a protected-mode program runs: what is
-     * for both of its variants, and behind that one of them. That for paging
-     * has a table of 8 KB at the end of the arena. */
+     * for all of its variants, and behind that one of them. That for paging
+     * has a table of 8 KB at the end of the arena, and that for 16-bit code
+     * is a part of fast16 (fast16_m33.S). */
     .fast32 __xlat_arena_start__ : {
         __fast32_start__ = .;
         KEEP(*(.fast32.both .fast32.both.*))
@@ -472,11 +473,19 @@ SECTIONS
             . = ALIGN(8);
             __fast32p_end__ = .;
         }
+        .fast32s {
+            KEEP(*(.fast32s.text .fast32s.text.*))
+            . = ALIGN(8);
+            KEEP(*(.fast32s.data .fast32s.data.*))
+            . = ALIGN(8);
+            __fast32s_end__ = .;
+        }
     }
     __fast32f_source__ = LOADADDR(.fast32f);
     __fast32p_source__ = LOADADDR(.fast32p);
+    __fast32s_source__ = LOADADDR(.fast32s);
     /* (the table of fast32p, and what jit32_start() needs at least) */
-    ASSERT(SIZEOF(.fast32) == 0 || (__fast32f_end__ <= __xlat_arena_end__ && __fast32p_end__ + 8192 + 2048 <= __xlat_arena_end__), "fast32 does not fit the SRAM of the translators")
+    ASSERT(SIZEOF(.fast32) == 0 || (__fast32f_end__ <= __xlat_arena_end__ && __fast32p_end__ + 8192 + 2048 <= __xlat_arena_end__ && __fast32s_end__ + 16384 <= __xlat_arena_end__), "fast32 does not fit the SRAM of the translators")
     /* (a build without fast32 has empty sections, and that of the overlay may have any address then) */
 
     /* fast16 of the firmware with guest-RAM paging (src/xrip386/fast16.inl):
@@ -513,7 +522,7 @@ SECTIONS
     __ez_flash_start = ALIGN(MAX(MAX(MAX(MAX(MAX(__hfa_end__, LOADADDR(.hercules_code) + SIZEOF(.hercules_code)),
                                              LOADADDR(.tga_code) + SIZEOF(.tga_code)),
                                          LOADADDR(.fast32) + SIZEOF(.fast32)),
-                                     SIZEOF(.fast32p) != 0 ? LOADADDR(.fast32p) + SIZEOF(.fast32p) : 0),
+                                     SIZEOF(.fast32s) != 0 ? LOADADDR(.fast32s) + SIZEOF(.fast32s) : 0),
                                  SIZEOF(.fast16p) != 0 ? LOADADDR(.fast16p) + SIZEOF(.fast16p) : 0), 4096);
     ASSERT(__ez_flash_start <= __ez_flash_end, "high flash firmware overlaps EZ space")
 

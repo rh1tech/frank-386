@@ -156,6 +156,9 @@ typedef struct {
      * no BIOS: its own INT n faults); the yield vector's stub keeps EAX.
      * The callback's words: EIP at CB_PROC, ESP at CB_SS (both dwords). */
     uint8_t flat;
+    /* The native side switches the CPU's mode itself (ne_exec.c): the gateway
+     * and a callback's return are then a request from protected mode */
+    uint8_t direct;
     uint16_t fs;
     uint32_t flat_ip, flat_sp;
 } win_ne_boot_args;

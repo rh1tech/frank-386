@@ -1854,6 +1854,49 @@ void xrip_abort_cpu(CPU *cpu, int code)
     panic("XRIP 386 abort %d", code);
 }
 
+/* apps/api/cpu.h */
+void xrip_cpu_switch(CPU *cpu, cpu_switch_t *save, const cpu_switch_t *load)
+{
+    flags_now();
+    if (save) {
+        for (unsigned i = 0; i < 8u; ++i) save->gpr[i] = cpu->gprx[i].r32;
+        for (unsigned i = 0; i < 6u; ++i) {
+            save->seg[i] = segregs[i];
+            save->base[i] = segment_base[i];
+        }
+        save->ip = cpu->next_ip;
+        save->flags = cpu->flags.value;
+        save->cr0 = cr0;
+        save->level = cpl;
+        save->cs32 = code32;
+        save->ss32 = stack32;
+        save->gdt_base = gdtr.base, save->gdt_limit = gdtr.limit;
+        save->idt_base = idtr.base, save->idt_limit = idtr.limit;
+        save->ldt = ldtr_selector, save->ldt_base = ldtr.base, save->ldt_limit = ldtr.limit;
+        save->tr = tr_selector, save->tr_base = tr.base, save->tr_limit = tr.limit;
+        save->tss32 = tss32;
+    }
+    if (!load) return;
+    for (unsigned i = 0; i < 8u; ++i) cpu->gprx[i].r32 = load->gpr[i];
+    set_cr0((cr0 & ~CR0_PE) | (load->cr0 & CR0_PE));
+    for (unsigned i = 0; i < 6u; ++i) {
+        segregs[i] = (uint16_t)load->seg[i];
+        segment_base[i] = load->base[i];
+    }
+    cpl = protected_mode ? load->level & 3u : 0u;
+    set_code32(load->cs32 != 0);
+    stack32 = load->ss32 != 0;
+    gdtr = (table_register_t) {load->gdt_base, load->gdt_limit};
+    idtr = (table_register_t) {load->idt_base, load->idt_limit};
+    ldtr_selector = (uint16_t)load->ldt, ldtr = (table_register_t) {load->ldt_base, load->ldt_limit};
+    tr_selector = (uint16_t)load->tr, tr = (table_register_t) {load->tr_base, load->tr_limit};
+    tss32 = load->tss32 != 0;
+    cpu->flags.value = (load->flags & cpu->flags_mask) | 2;
+    cpu->ip = cpu->next_ip = load->ip;
+    cpu->prefetch_base = (u32)-1;
+    cpu->i286_irq_shadow = false;
+}
+
 CPU *cpu_new(int gen, CPU_CB **callbacks)
 {
     static CPU_ext_accessors_t accessors = {

@@ -125,16 +125,30 @@ static void ext_start(void)
     ext.size = size;
 }
 
+/* As ne_guest_dos.c's wrote() */
+static void wrote(uint32_t linear, uint32_t bytes)
+{
+#ifdef XRIP_TRACES
+    void xrip_host_wrote(uint32_t linear, uint32_t bytes);
+    xrip_host_wrote(linear, bytes);
+#else
+    (void)linear;
+    (void)bytes;
+#endif
+}
+
 static int host_alloc_any(void *o, uint32_t bytes, uint32_t *linear)
 {
     ext_start();
     if (ne_pool_alloc(&ext, bytes, linear)) {
         memset(X86RUN_RAM + *linear, 0xa5, ne_pool_round(bytes));
+        wrote(*linear, bytes);
         return 1;
     }
     if (!host_alloc(o, bytes, linear))
         return 0;
     dos_used += ne_pool_round(bytes);
+    wrote(*linear, bytes);
     return 1;
 }
 
@@ -145,6 +159,7 @@ static int host_alloc_ext(void *o, uint32_t bytes, uint32_t *linear)
     if (!ne_pool_alloc(&ext, bytes, linear))
         return 0;
     memset(X86RUN_RAM + *linear, 0xa5, ne_pool_round(bytes));
+    wrote(*linear, bytes);
     return 1;
 }
 
@@ -153,6 +168,7 @@ static int host_alloc_low(void *o, uint32_t bytes, uint32_t *linear)
     if (!host_alloc(o, bytes, linear))
         return 0;
     dos_used += ne_pool_round(bytes);
+    wrote(*linear, bytes);
     return 1;
 }
 
@@ -194,6 +210,7 @@ static int host_write(void *o, uint32_t linear, const void *data, uint32_t bytes
     if (!win_ne_guest_mapped(linear, bytes))
         return 0;
     memcpy(X86RUN_RAM + linear, data, bytes);
+    wrote(linear, bytes);
     return 1;
 }
 
@@ -217,9 +234,17 @@ static void host_code(void *o) { (void)o; xlat_flush(); }
 #define host_code NULL
 #endif
 
+/* WINN_OLD_GATE=1: as with an emulator that has no such function */
+#ifdef XRIP_CORE
+void xrip_cpu_switch(CPU *cpu, cpu_switch_t *save, const cpu_switch_t *load);
+static void *host_mode_switch(void) { return getenv("WINN_OLD_GATE") ? NULL : (void *)(uintptr_t)xrip_cpu_switch; }
+#else
+#define host_mode_switch NULL
+#endif
+
 const win_ne_guest_io *win_ne_guest_dos_io(void)
 {
     static const win_ne_guest_io io = { host_alloc_any, host_free_any, host_write,
-                                        host_resize_any, host_alloc_low, host_alloc_ext, host_code };
+                                        host_resize_any, host_alloc_low, host_alloc_ext, host_code, host_mode_switch };
     return &io;
 }

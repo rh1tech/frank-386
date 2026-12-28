@@ -488,13 +488,21 @@ extern bool fast32_loaded;
 bool fast32_keeps(void);        /* paging on or off does not unload it */
 bool fast32_load(uint32_t now);         /* now: instructions run so far */
 /* The interpreter of flat code with its traces, or that for paging and
- * segments with a base (fast32p_m33.S): is that one there? */
-extern bool fast32_paged;               /* the one that is loaded */
+ * segments with a base (fast32p_m33.S), or neither: more of fast16 and its
+ * traces for 16-bit code (Win16 programs under WINN). */
+enum { FAST32_FLAT, FAST32_PAGED, FAST32_16 };
+extern bool fast32_paged, fast32_16;    /* the one that is loaded */
 extern uint8_t fast32_asked;
-bool fast32_other(bool paged);
+bool fast32_other(unsigned variant);
+extern uint32_t fast32_ran[2];          /* instructions since the last look, by run_protected(): 32-bit code, 16-bit */
+#ifndef FAST32_MANY
+#define FAST32_MANY 150000u
+#endif
+void fast32_look(void);
+void fast32_tables_away(void);
 static inline bool fast32_variant(bool paged)
 {
-    if (paged != fast32_paged) return fast32_other(paged);
+    if (paged != fast32_paged || fast32_16) return fast32_other(paged);
     fast32_asked = 0;
     return true;
 }
@@ -524,6 +532,7 @@ void xlat_release(void);
 void xlat_native_enter(void);
 void xlat_native_leave(void);
 void xlat_native_guests(void);          /* it runs guest programs itself (WINN) */
+void xlat_native_tells(void);           /* and tells dos_jit_note_write() of the code it writes */
 
 void xlat_set_policy(uint8_t policy);   /* JITMODE, at run time */
 void xlat_release_due(void);

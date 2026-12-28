@@ -15,7 +15,8 @@
  *   STATS            jit16_stats_t
  *   UNLINKED(at, x)  the code of an exit at address at whose trace x goes
  *   SKIP(hw2, to)    halfwords of data after a branch
- *   LINEAR(base), KIND_HASH(base)  if a trace's base has more in it than an address
+ *   LINEAR(base), HASH(base, ip), COUNT_HASH(base, ip)  if a trace's base has
+ *                    more in it than an address
  */
 #ifndef BIG_TRACES              /* with much room: so many traces and slots */
 #define BIG_TRACES JIT32_TRACES
@@ -23,7 +24,8 @@
 #endif
 #ifndef LINEAR
 #define LINEAR(base) (base)
-#define KIND_HASH(base) 0u
+#define HASH(base, ip) ((base) + (ip))
+#define COUNT_HASH(base, ip) HASH(base, ip)
 #endif
 /* So many jumps to an address within PERIOD * 1024 instructions make a
  * trace; the heat halves then. */
@@ -65,7 +67,7 @@ struct jit_place PLACE = { jit16_tables.heat, jit16_tables.slot, (1u << JIT16_BI
 #define GOES 0x8000u            /* compact() */
 static jit16_slot_t *slot_of(uint32_t base, uint32_t ip)
 {
-    jit16_slot_t *s = &SLOTS[(LINEAR(base) + ip + KIND_HASH(base)) & (N_SLOTS - 1u)];
+    jit16_slot_t *s = &SLOTS[HASH(base, ip) & (N_SLOTS - 1u)];
     const uint32_t tag = tag_of(base, ip);
     for (unsigned k = 0; k < JIT16_PROBES && s->tag != EMPTY; ++k, ++s)
         if (s->tag == tag) return s;
@@ -73,7 +75,7 @@ static jit16_slot_t *slot_of(uint32_t base, uint32_t ip)
 }
 static void enter(uint32_t base, uint32_t ip, uint32_t code)
 {
-    jit16_slot_t *s = &SLOTS[(LINEAR(base) + ip + KIND_HASH(base)) & (N_SLOTS - 1u)];
+    jit16_slot_t *s = &SLOTS[HASH(base, ip) & (N_SLOTS - 1u)];
     for (unsigned k = 1; k < JIT16_PROBES && s->tag < GONE; ++k) ++s;
     /* (one that loses its slot is still reached by its links) */
     s->code = code;
@@ -127,17 +129,24 @@ static void put_code(uint32_t at, uint32_t bits)
 }
 
 static void kill(unsigned k);
-/* lo to hi was written. Is a trace gone? */
+/* lo to hi was written. Is a trace gone? A program writes to the same data
+ * between its code again and again: no trace has J->bare_lo to J->bare_hi. */
 static bool code_written(uint32_t lo, uint32_t hi)
 {
     bool gone = false;
-    for (unsigned k = 0; k < n_traces; ++k) {
-        const trace_t *const t = TRACE_AT(k);
-        for (unsigned r = 0; t->live && r < t->n_ranges; ++r)
-            if (RANGE(t, r).lo < hi && RANGE(t, r).hi > lo) {
-                kill(k);
-                gone = true;
+    if (lo < J->bare_lo || hi > J->bare_hi) {
+        uint32_t from = 0, to = UINT32_MAX;
+        for (unsigned k = 0; k < n_traces; ++k) {
+            const trace_t *const t = TRACE_AT(k);
+            for (unsigned r = 0; t->live && r < t->n_ranges; ++r) {
+                const uint32_t first = RANGE(t, r).lo, end = RANGE(t, r).hi;
+                if (first >= hi) { if (first < to) to = first; }
+                else if (end <= lo) { if (end > from) from = end; }
+                else { kill(k); gone = true; }
             }
+        }
+        J->bare_lo = from;
+        J->bare_hi = to;
     }
     for (unsigned i = 0; rec.on && i <= rec.n && i < JIT16_MAX; ++i)
         if (CS_OF(i) + rec.in[i].ip < hi && CS_OF(i) + rec.in[i].ip + rec.in[i].len > lo) rec.spoiled = true;
@@ -248,7 +257,7 @@ static bool wins_room(uint32_t words)
         uint32_t need = of_density(d - 1u + JIT16_MARGIN, words);
         if (need < JIT16_PAYS) need = JIT16_PAYS;
         need = need * 128u / (rec.n * JIT16_WORTH) + 1u;
-        J->need[(LINEAR(rec.head_cs) + rec.head) & (N_COUNTS - 1u)] = (uint16_t)(need < 0xFFFFu ? need : 0xFFFFu);
+        J->need[COUNT_HASH(rec.head_cs, rec.head) & (N_COUNTS - 1u)] = (uint16_t)(need < 0xFFFFu ? need : 0xFFFFu);
         STATS.cold++;
         return false;
     }
@@ -266,7 +275,7 @@ static bool wins_room(uint32_t words)
 /* ---- recording ---- */
 static bool record_begin(uint32_t base, uint32_t ip)
 {
-    const uint32_t hash = (LINEAR(base) + ip) & (N_COUNTS - 1u);
+    const uint32_t hash = COUNT_HASH(base, ip) & (N_COUNTS - 1u);
     const uint8_t tries = J->tries[hash];
     rec.jumps = HOT + tries * 256u;
     COUNTS[hash] = 0;
@@ -291,6 +300,7 @@ static void forget_all(void)
     jit16_unmarked();
     n_traces = 0;
     start[0] = 0;
+    J->bare_hi = 0;
     STATS.live = 0;
 }
 

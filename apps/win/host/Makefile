@@ -5,7 +5,7 @@ M32     ?= -m32
 CFLAGS  ?= $(M32) -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined
 ifdef XRIP      # (xrip.sh)
 CC       = arm-linux-gnueabihf-gcc
-M32      = -marm -march=armv7ve+fp -static -no-pie -fno-pie -U__arm__ -Wl,-z,noexecstack
+M32      = -DXRIP_CORE -marm -march=armv7ve+fp -static -no-pie -fno-pie -U__arm__ -Wl,-z,noexecstack
 ifdef TRACES
 M32     += -DXRIP_TRACES
 endif

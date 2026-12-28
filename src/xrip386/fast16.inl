@@ -149,6 +149,13 @@ void __attribute__((noinline, used)) f16_push32(uint32_t value)
 }
 #endif
 
+/* What looks for traces of protected mode went out of its arena meanwhile. */
+#if FAST16_JIT && FAST32
+#define F16_GONE() do { if (F16_STATE.armed & 4u && !fast32_16) F16_STATE.armed = 0; } while (0)
+#else
+#define F16_GONE() ((void)0)
+#endif
+
 #if FAST16_JIT
 /* For the traces: a port of the display, 3C0-3DFh? Then all is done: vga.c
  * looks at nothing of the CPU. */
@@ -172,19 +179,29 @@ uint32_t F16_CODE(jit16_out)(uint32_t port, uint32_t value, uint32_t size)
  * guest code of its own, or reset the CPU: then it is not at ip any more
  * and fast16_run() leaves (true). So it does for a native program that waits
  * for this access (WINN's x86bridge.c): the next instruction of the guest is
- * for after its answer. */
+ * for after its answer. And with other descriptor tables: the traces of
+ * protected mode are to know (jit16_protected_ready()). */
+#if FAST16_JIT && FAST32
+#define F16_TABLES const uint32_t gdt = gdtr.base, ldt = ldtr.base
+#define F16_TABLES_GONE ((gdtr.base ^ gdt) | (ldtr.base ^ ldt))
+#else
+#define F16_TABLES (void)0
+#define F16_TABLES_GONE 0
+#endif
 uint32_t F16_CODE(f16_in)(uint16_t port, uint32_t word, uint32_t ip)
 {
     const __typeof__(F16_STATE) kept = F16_STATE;
     const uint32_t base = CS_BASE;
+    F16_TABLES;
     XRIP_IP = ip;
     if (word) XRIP_AX = (uint16_t)port_read_sized(port, 2);
     else XRIP_AL = (uint8_t)port_read_sized(port, 1);
     F16_WRITTEN();
     const uint32_t killed = F16_STATE.killed;
     F16_STATE = kept;
+    F16_GONE();
     F16_STATE.killed |= killed;
-    return XRIP_IP != ip || CS_BASE != base || active_cpu->native_done;
+    return XRIP_IP != ip || CS_BASE != base || active_cpu->native_done || F16_TABLES_GONE;
 }
 uint32_t F16_CODE(f16_out)(uint16_t port, uint32_t word, uint32_t ip)
 {
@@ -194,14 +211,16 @@ uint32_t F16_CODE(f16_out)(uint16_t port, uint32_t word, uint32_t ip)
     const bool was = protected_mode;
     const __typeof__(F16_STATE) kept = F16_STATE;
     const uint32_t base = CS_BASE;
+    F16_TABLES;
     XRIP_IP = ip;
     if (word) port_write_sized(port, XRIP_AX, 2);
     else port_write_sized(port, XRIP_AL, 1);
     F16_WRITTEN();
     const uint32_t killed = F16_STATE.killed;
     F16_STATE = kept;
+    F16_GONE();
     F16_STATE.killed |= killed;
-    return XRIP_IP != ip || CS_BASE != base || protected_mode != was || active_cpu->native_done;
+    return XRIP_IP != ip || CS_BASE != base || protected_mode != was || active_cpu->native_done || F16_TABLES_GONE;
 }
 
 /* RCL and RCR by more than one: XRIP's own, on EFLAGS. */
@@ -716,7 +735,6 @@ static __attribute__((noinline)) uint32_t jit16_record(CPU *c, uint32_t count)
     jit16_record_end(stuck);
     return done;
 }
-
 #endif
 
 #if !defined(NO_PAGING)
@@ -796,6 +814,7 @@ static uint32_t F32_FLAT(f32_run)(uint32_t count, CPU *c, bool traces)
 static __attribute__((noinline)) uint32_t jit32_record(CPU *c, uint32_t count, bool paged)
 {
     uint32_t done = 0;
+    F16_STAT(const uint32_t t0 = timer_hw->timerawl;)
     if (xlat_stack_free() < XLAT_STACK_NEEDED + 512u || !jit32_record_begin(XRIP_IP))
         return 0;
     bool stuck = false;
@@ -811,6 +830,65 @@ static __attribute__((noinline)) uint32_t jit32_record(CPU *c, uint32_t count, b
             break;
     }
     jit32_record_end(stuck);
+    F16_STAT(fast16_stats.record_us += timer_hw->timerawl - t0;)
+    return done;
+}
+
+/* fast32 with traces, and one more of them when it comes to where one is
+ * wanted. Again: XRIP is not needed yet. */
+static uint32_t F32_FLAT(f32_traces)(CPU *c, uint32_t count, bool *again)
+{
+    const bool traces = jit32_ready(extended_memory_size);
+    uint32_t ran = f32_run(count, c, traces);
+    if (traces && F32_CUT && ran < count && !(c->intr && ifl)) {
+        ran += jit32_record(c, count - ran, false);
+        *again = true;
+    }
+    return ran;
+}
+
+/* The same for 16-bit protected mode: fast16_run() is to use the traces... */
+static bool F32_SIXTEEN(f16p_arm)(void)
+{
+    if (stack32 || (cr0 & CR0_PG) || !jit16_protected_ready(extended_memory_size))
+        return false;
+    cpu_state.f16.armed = 4;
+    cpu_state.f16.entry_map = (const uint8_t *)jit16_place.slot;
+    cpu_state.f16.mask = jit16_place.slots;
+    cpu_state.f16.heat = jit16_place.heat;
+    return true;
+}
+
+/* ... and came to where one is wanted */
+static __attribute__((noinline)) uint32_t jit16_protected_record(CPU *c, uint32_t count)
+{
+    uint32_t done = 0;
+    F16_STAT(const uint32_t t0 = timer_hw->timerawl;)
+    cpu_state.f16.cut = 0;
+    if (!count || (c->intr && ifl) || xlat_stack_free() < XLAT_STACK_NEEDED + 512u || !jit16_record_begin(CS_BASE, XRIP_IP))
+        return 0;
+    cpu_state.f16.armed = 0;
+    bool stuck = false;
+    while (done < count && !(c->intr && ifl) && !c->native_done && f16_protected_ready(c) && !stack32 && !(cr0 & CR0_PG)) {
+        if (!jit16_record_insn(CS_BASE, XRIP_IP))
+            break;
+        cpu_state.f16.stack = SS_BASE;
+        cpu_state.f16.extended = extended_memory_size - 4u;
+        cpu_state.f16.upper = F16_UPPER;
+        const uint32_t ran = fast16_run(1, c);
+        cpu_state.f16.extended = cpu_state.f16.upper = 0;
+        retired += ran;
+        if (!ran) {
+            stuck = !(c->intr && ifl);
+            break;
+        }
+        ++done;
+        if (!protected_mode || code32 || !jit16_record_next(CS_BASE, XRIP_IP))
+            break;
+    }
+    jit16_record_end(stuck);
+    cpu_state.f16.cut = 0;
+    F16_STAT(fast16_stats.record_us += timer_hw->timerawl - t0;)
     return done;
 }
 #endif
@@ -825,6 +903,19 @@ static uint32_t F32_HOT(f32_real)(CPU *c, uint32_t count)
     return ran && (c->native_done || halted) ? 0u : count - ran;
 }
 
+#if FAST16_STATS
+static __attribute__((noinline)) void f32_note(uint32_t took, uint32_t ran, bool flat)
+{
+    fast16_bus_end(took);
+    fast16_stats.fast32_us += took;
+    fast16_stats.fast32_insns += ran;
+    if (flat && (F32_SS || F32_SM != UINT32_MAX)) {
+        fast16_stats.own_us += took;
+        fast16_stats.own_insns += ran;
+    }
+}
+#endif
+
 /* Protected mode: fast32 where it can, fast16 for 16-bit code. How many it
  * ran; XRIP takes n more. */
 static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
@@ -835,8 +926,9 @@ static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
         *n = count < 64u ? count : 64u;
         return 0;
     }
-    F16_STAT(f16_far = !flat && !paged && !f16_protected_ready(c);)
-    if (!flat && !paged && !f16_protected_ready(c)) {
+    const bool here = flat || paged || f16_protected_ready(c);
+    F16_STAT(f16_far = !here;)
+    if (!here) {
         const uint32_t ran = f32_step(c, count);
         if (ran) {
             F16_STAT(fast16_stats.fast32_insns += ran;)
@@ -858,14 +950,7 @@ static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
 #if !FAST16_JIT
         ran = f32_run(count, c, false);
 #else
-        const bool traces = jit32_ready(extended_memory_size);
-        ran = f32_run(count, c, traces);
-        if (traces && F32_CUT && ran < count && !(c->intr && ifl)) {
-            F16_STAT(const uint32_t t1 = timer_hw->timerawl;)
-            ran += jit32_record(c, count - ran, false);
-            F16_STAT(fast16_stats.record_us += timer_hw->timerawl - t1;)
-            again = true;
-        }
+        ran = f32_traces(c, count, &again);
 #endif
     } else if (paged) {
 #if !FAST16_JIT
@@ -875,9 +960,7 @@ static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
         const bool traces = jit32_ready(jit32_extended);
         ran = f32p_run(count, c, traces);
         if (traces && F32P_CUT && ran < count && !(c->intr && ifl)) {
-            F16_STAT(const uint32_t t1 = timer_hw->timerawl;)
             ran += jit32_record(c, count - ran, true);
-            F16_STAT(fast16_stats.record_us += timer_hw->timerawl - t1;)
             again = true;
         }
 #endif
@@ -895,21 +978,27 @@ static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
 #endif
         cpu_state.f16.stack = f16_stack();
         const uint32_t limit = stack32 && count > F16_STACK_BATCH ? F16_STACK_BATCH : count;
+#if FAST16_JIT
+        const bool traces = fast32_16 && !busy && f16p_arm();
+#endif
         ran = fast16_run(limit, c);
         cpu_state.f16.extended = cpu_state.f16.upper = 0;
         retired += ran;
         again = ran >= limit;
+#if FAST16_JIT
+        if (traces && cpu_state.f16.cut == 1u) {
+            ran += jit16_protected_record(c, count - ran);
+            again = true;
+        }
+#endif
         if (cpu_state.f16.cut) {                /* another ESP: from the start */
             c->i286_irq_shadow = false;
             again = true;
         }
     }
     F16_JIT(jit16_busy = busy;)
-    F16_STAT(const uint32_t took = timer_hw->timerawl - t0;
-             fast16_bus_end(took);
-             fast16_stats.fast32_us += took;
-             fast16_stats.fast32_insns += ran;
-             if (flat && (F32_SS || F32_SM != UINT32_MAX)) { fast16_stats.own_us += took; fast16_stats.own_insns += ran; })
+    fast32_ran[!flat && !paged && !(cr0 & CR0_PG)] += ran;
+    F16_STAT(f32_note(timer_hw->timerawl - t0, ran, flat);)
 #ifdef FAST16_COUNT
     fast16_retired += ran;
 #endif
@@ -941,7 +1030,11 @@ static void F16_RUN(run_guest)(uint32_t count)
     if (may && vga_lent_look) traces_room();
 #endif
 #if FAST32
-    if (may && fast32_loaded) jit32_tick(count);
+    if (may && fast32_loaded) {
+        fast32_look();
+        if (fast32_16) jit16_tick(count);
+        else jit32_tick(count);
+    }
 #endif
 #endif
     /* Latched by a native caller that waits (request_terminate()): not one

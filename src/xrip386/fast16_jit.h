@@ -18,6 +18,8 @@
 #ifndef JIT16_MAX
 #define JIT16_MAX 48u                   /* instructions of a trace, below a batch (f16j_refill) */
 #endif
+#define JIT16P_CODES 32                 /* protected mode: segments that are looked up in SRAM, powers of 2 */
+#define JIT16P_DATAS 64
 #define JIT32_RUN 256                   /* instructions between two starts at the head of a loop, at most (f32j_refill); */
 #define JIT32P_RUN 1024                 /* with paging */
 /* fast32p's table of pages: a word is the host's address of offset 0 as that
@@ -83,6 +85,10 @@ void jit16_code_written(void);          /* xlat_write_lo .. xlat_write_hi */
 void jit16_marked(uint32_t lo, uint32_t hi);            /* xlat_code_map has marks there now, */
 void jit16_unmarked(void);              /* or has none */
 void jit16_move(uint8_t *arena, uint32_t size);         /* forgets all; from here on the traces have their place there */
+void jit16_protected_start(uint8_t *arena, uint32_t size);      /* they are of 16-bit protected mode now, */
+void jit16_protected_stop(void);                        /* and are not any more: jit16_ready() */
+bool jit16_protected_ready(uint32_t extended);          /* before fast16_run() */
+void jit16_wrote(uint32_t linear, uint32_t size);       /* near their code; */
 bool jit16_full(void);                  /* they could use more */
 
 /* ---- the traces of fast32 (fast32_jit.c), while it is loaded ---- */

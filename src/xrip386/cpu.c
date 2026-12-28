@@ -42,12 +42,14 @@ cpu_state_t cpu_state; // cpu.h
 #define code32_word cpu_state.code32_word
 #define stack32 cpu_state.stack32
 #define retired cpu_state.retired
-/* level: the current privilege level: 0 in real mode, 3 in V86 mode. supervisor: descriptor
- * tables and the TSS are read at privilege 0 from CPL 3 too. user: both, for one comparison. */
-static union { struct { uint8_t level, supervisor; }; uint16_t user; } access_level;
-#define cpl access_level.level
-#define supervisor_access access_level.supervisor
-#define USER_ACCESS (access_level.user == 3)
+protection_t xrip_protection;
+#define gdtr xrip_protection.gdt
+#define ldtr xrip_protection.ldt
+#define cpl xrip_protection.access.level
+#define supervisor_access xrip_protection.access.supervisor
+#define USER_ACCESS (xrip_protection.access.user == 3)
+_Static_assert(__builtin_offsetof(__typeof__(xrip_protection), ldt) == 8 && __builtin_offsetof(__typeof__(xrip_protection), access) == 16,
+               "fast16_m33.S uses these offsets");
 // MOV SS, POP SS and STI let one more instruction run before an IRQ (so MOV SS; MOV SP is safe)
 static bool halted;
 static bool pending_trap;

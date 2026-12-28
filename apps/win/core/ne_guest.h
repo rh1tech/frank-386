@@ -75,6 +75,9 @@ typedef struct {
     /* code was written into the guest's memory: the emulator forgets what it
      * made of the code that was there before; NULL: it keeps nothing */
     void (*code)(void *opaque);
+    /* the emulator's function that puts the CPU into another mode at once
+     * (apps/api/cpu.h's cpu_switch_fn); NULL, or none: the trampoline's code */
+    void *(*mode_switch)(void);
 } win_ne_guest_io;
 
 /* the guest memory WINN may read and write directly: below 1M, and the

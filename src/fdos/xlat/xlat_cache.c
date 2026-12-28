@@ -319,6 +319,7 @@ uint32_t xlat_pm32_arena_cap(void) { return (uint32_t)cfg_pm32_kb << 10; }
 static bool release_pending;
 static unsigned native_depth;
 static unsigned native_guests;  /* the depth of the one that runs guest programs itself, or 0 */
+static bool native_tells;       /* it tells of the code that it writes: xlat_native_tells() */
 #if XLAT_LINK_PRIMARY_SRAM
 /* Authoritative primary bank, not a copy of the PSRAM table. Main SRAM
  * (ordinary BSS), deliberately outside RAM_4_EXT and its stack reserve. */
@@ -553,7 +554,8 @@ uint8_t *jit16_arena(uint32_t *size)
 #if defined(XLAT_HOST_TEST)
 void fast32_test_arena(int which);      /* tools/fast16_test/stub/fast32_arena.h */
 #endif
-bool fast32_loaded;
+bool fast32_loaded, fast32_paged, fast32_16;
+#define FAST32_TRACES (fast32_loaded && !fast32_16)     /* those of jit32_...(), not of jit16_...() */
 #if VGA_LENDS
 /* ---- the last part of the display memory for the traces instead of the L1 ----
  * When the traces fill the L1 and nothing shows that part. It goes back when
@@ -621,7 +623,7 @@ static void traces_room_back(void)
 #if LENDS_CODE
     if (lent_code) fast32p_lent(0);
 #endif
-    if (fast32_loaded) jit32_move(room_l1, room_l1_size);
+    if (FAST32_TRACES) jit32_move(room_l1, room_l1_size);
     else jit16_move(room_l1, room_l1_size);
     vga_take_back();
     room_lent = false;
@@ -649,7 +651,7 @@ static void lend_room(uint32_t now)
 #endif
     }
 #endif
-    if (fast32_loaded) jit32_move(place, size);
+    if (FAST32_TRACES) jit32_move(place, size);
     else jit16_move(place, size);
 }
 /* run_guest(), when vga_lent_look is set and no trace is on the stack */
@@ -686,7 +688,7 @@ void traces_room(void)
         if ((int32_t)(room_next - now) < (int32_t)room_wait) room_next = now + room_wait;
         return;
     }
-    if ((int32_t)(now - room_next) >= 0 && (fast32_loaded ? jit32_full() : jit16_full())) lend_room(now);
+    if ((int32_t)(now - room_next) >= 0 && (FAST32_TRACES ? jit32_full() : jit16_full())) lend_room(now);
 }
 void vga_make_whole(bool for_good)
 {
@@ -696,9 +698,11 @@ void vga_make_whole(bool for_good)
     if (!jit16_busy) traces_room_back();        /* (else a trace may be on the stack, and it goes soon) */
 }
 #endif
-static void fast32_traces(uint8_t *l1, uint32_t size, bool paged)
+static void fast32_traces(uint8_t *l1, uint32_t size)
 {
-    jit32_start(l1, xlat_policy == XLAT_POLICY_FASTER ? size : 0u, paged);
+    const uint32_t room = xlat_policy == XLAT_POLICY_FASTER ? size : 0u;
+    if (fast32_16) jit16_protected_start(l1, native_guests && !native_tells ? 0u : room);
+    else jit32_start(l1, room, fast32_paged);
     traces_home(l1, size);
 }
 /* The traces have what the interpreter leaves of the L1. */
@@ -718,22 +722,53 @@ static void fast32_flat(void)
     xlat_memcpy(__fast32_own__, __fast32f_source__, size);
     xlat_sync_code(__fast32_own__, size);
 #endif
-    fast32_traces(l1, l1_size, false);
+    fast32_traces(l1, l1_size);
 }
-bool fast32_paged;
+/* As that, for 16-bit code */
+static void fast32_sixteen(void)
+{
+#if defined(XLAT_HOST_TEST)
+#ifndef JIT16_TEST_ARENA
+#define JIT16_TEST_ARENA JIT32_TEST_ARENA
+#endif
+    static uint8_t *code;
+    if (!code) code = xlat_test_near(JIT16_TEST_ARENA);
+    fast32_test_arena(4);
+    fast32_traces(code, JIT16_TEST_ARENA);
+#else
+    extern uint8_t __fast32_start__[], __fast32_own__[], __fast32s_end__[], __fast32s_source__[];
+    const uint32_t size = (uint32_t)(__fast32s_end__ - __fast32_own__);
+    uint8_t *const l1 = sram_arena + ALIGN8((uint32_t)(__fast32s_end__ - __fast32_start__));
+    xlat_memcpy(__fast32_own__, __fast32s_source__, size);
+    xlat_sync_code(__fast32_own__, size);
+    fast32_traces(l1, (uint32_t)(sram_arena + XLAT_SRAM_ARENA_SIZE - l1));
+#endif
+}
+static void fast32_traces_stop(void)
+{
+    if (fast32_16) jit16_protected_stop();
+    else jit32_stop();
+}
 uint8_t fast32_asked;
-bool fast32_other(bool paged)
+uint32_t fast32_ran[2];
+static uint32_t sixteen_many;           /* so many instructions of 16-bit code before its variant comes */
+bool fast32_other(unsigned variant)
 {
     /* Each time costs a copy of the code: not for a few instructions */
-    if (jit16_busy || ++fast32_asked < 16u) return false;
+    if (jit16_busy || (variant != FAST32_16 && ++fast32_asked < 16u)) return false;
     fast32_asked = 0;
+    fast32_tables_away();
     traces_room_back();
-    fast32_paged = paged;
-    if (!paged) {
-        fast32_flat();
+    fast32_traces_stop();
+    if (fast32_16 && sixteen_many < 64u * FAST32_MANY) sixteen_many *= 2u;      /* (it goes again) */
+    fast32_paged = variant == FAST32_PAGED;
+    fast32_16 = variant == FAST32_16;
+    fast32_ran[0] = fast32_ran[1] = 0;
+    if (variant != FAST32_PAGED) {
+        if (fast32_16) fast32_sixteen();
+        else fast32_flat();
         return true;
     }
-    jit32_stop();
 #if defined(XLAT_HOST_TEST)
 #ifndef JIT32_TEST_PAGED
 #define JIT32_TEST_PAGED JIT32_TEST_ARENA
@@ -741,17 +776,26 @@ bool fast32_other(bool paged)
     static uint8_t *code;
     if (!code) code = xlat_test_near(JIT32_TEST_PAGED);
     fast32_test_arena(2);
-    fast32_traces(code, JIT32_TEST_PAGED, true);
+    fast32_traces(code, JIT32_TEST_PAGED);
 #else
     extern uint8_t __fast32_start__[], __fast32_own__[], __fast32p_end__[], __fast32p_source__[], __xlat_arena_end__[];
     const uint32_t size = (uint32_t)(__fast32p_end__ - __fast32_own__);
     xlat_memcpy(__fast32_own__, __fast32p_source__, size);
     xlat_sync_code(__fast32_own__, size);
     uint8_t *const l1 = sram_arena + ALIGN8((uint32_t)(__fast32p_end__ - __fast32_start__));
-    fast32_traces(l1, (uint32_t)(__xlat_arena_end__ - F32P_TABLE_BYTES - l1), true);    /* (f32p_pages is there) */
+    fast32_traces(l1, (uint32_t)(__xlat_arena_end__ - F32P_TABLE_BYTES - l1));  /* (f32p_pages is there) */
 #endif
     fast32p_start();
     return true;
+}
+/* run_guest(), no trace on the stack: for nearly only 16-bit code of
+ * protected mode its own variant. (32-bit code brings the others back.) */
+void fast32_look(void)
+{
+    const uint32_t other = fast32_ran[0], own = fast32_ran[1];
+    if (other / 8u + own < sixteen_many) return;
+    fast32_ran[0] = fast32_ran[1] = 0;
+    if (!fast32_16 && own / 7u > other) fast32_other(FAST32_16);
 }
 bool fast32_load(uint32_t now)
 {
@@ -777,7 +821,9 @@ bool fast32_load(uint32_t now)
     xlat_memcpy(__fast32_start__, __fast32_source__, size);
     xlat_sync_code(__fast32_start__, size);
 #endif
-    fast32_paged = false;
+    fast32_paged = fast32_16 = false;
+    fast32_ran[0] = fast32_ran[1] = 0;
+    sixteen_many = native_guests ? FAST32_MANY / 16u : FAST32_MANY;     /* (WINN: a Win16 program, most likely) */
     fast32_flat();
     room_wait_anew();
     return fast32_loaded = true;
@@ -789,7 +835,8 @@ void fast32_unload(void)
         return;
     traces_room_back();
     fast32_loaded = false;
-    jit32_stop();
+    fast32_traces_stop();
+    fast32_16 = false;
 #if defined(XLAT_HOST_TEST)
     fast32_test_arena(0);
 #endif
@@ -1619,7 +1666,7 @@ void xlat_flush(void)
         xlat_memset(xlat_entry_map, 0, sizeof(xlat_entry_map));
         xlat_memset(xlat_code_map, 0, sizeof(xlat_code_map));
 #if FAST32
-        if (fast32_loaded) {            /* the tables are its own now */
+        if (FAST32_TRACES) {            /* the tables are its own now */
             jit32_flush();
             return;
         }
@@ -1694,6 +1741,7 @@ void xlat_native_guests(void)
 {
     if (native_guests == native_depth) return;
     native_guests = native_depth;
+    native_tells = false;
 #if FAST16_JIT
     if (!gap_rt) disabled = false;
 #if FAST16_STATS
@@ -1702,6 +1750,9 @@ void xlat_native_guests(void)
 #endif
 #endif
 }
+
+/* Traces of its protected-mode programs may stay when it runs. */
+void xlat_native_tells(void) { native_tells = native_guests == native_depth; }
 
 void xlat_native_leave(void)
 {

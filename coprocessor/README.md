@@ -943,6 +943,19 @@ was reported in the captured benchmark round.
 - [x] Verified on hardware: the Menu key of a USB and of a PS/2 keyboard.
 - [x] Win16 and Win32 programs under WINN run in the fast interpreters
   (ring 3, IOPL 0) with the traces; JITMODE shows their statistics.
+- [ ] Try on a board: API calls without a gateway in guest code, segment
+  registers, far transfers and the x87 of Win16 code inside fast16
+  (docs/FDOS-JIT-architecture.md, 81). WINN and the firmware must both be
+  new; JITMODE after Delphi's start shows what is left of XRIP.
+- [x] Traces for 16-bit protected mode (81.1): Win16 code has them, too. WINN
+  tells the firmware of what it writes into the guest's memory (INT 2Fh
+  AX=E30Dh BX=4).
+- [ ] Try them on a board, WINN and the firmware both new: CHESS.EXE and
+  GOMOKU.EXE of the Mind Games pack (a move of the computer), Delphi's start
+  and a project compiled in it. JITMODE after that: the share of the traces,
+  how many were made, evicted and killed.
+- [ ] Delphi's start gains little by traces (4 %): most of its code runs once.
+  What is left there is the interpreter itself, segment loads, far transfers.
 - [x] System sounds, the ACM's sound formats (ADPCM, GSM, A-law, u-law),
   Cinepak.
 - [x] Win32s' functions (Unicode, file mappings, named objects, serial
@@ -967,11 +980,10 @@ was reported in the captured benchmark round.
   Computer, no letters without a drive (needs the firmware's DOS of the same
   version).
 - [ ] Try the same setup program under the Program Manager on a board.
-- [ ] Delphi 1.0 on a board: it installs and starts, but one library did not
-  load ("Could not find Expert, C:\DELPHI\BIN\EXPTDEMO.DLL"). The host test
-  says the same with a heap of 4.4 to 4.6 MB: no memory as it loads; loading
-  takes 0.4 MB less at its peak now (4.2 MB is enough). To try: this start
-  again, a project compiled and run (it needs some 0.7 MB more), BDECFG.EXE.
+- [x] Delphi 1.0 on a board: it installs and starts without errors
+  (EXPTDEMO.DLL, for which there was no memory, too).
+- [ ] Try on a board: a project of Delphi's compiled and run (it needs some
+  0.7 MB more than its start), BDECFG.EXE.
 - [ ] Delphi's own debugger (Options, Environment, Integrated debugging: on
   by default): TOOLHELP tells no task's start, modules or end
   (NotifyRegister), no breakpoints (InterruptRegister), no stack
@@ -997,8 +1009,8 @@ was reported in the captured benchmark round.
   CALLBACK_EVENT and wave input, threads.
 - [ ] WM_NCCALCSIZE is not sent: a program with a client area of its own
   making gets the plain one.
-- [ ] A call of WINN's functions from a guest program takes about 60 guest
-  instructions through the gateway; the common ones could be shorter.
+- [x] A call of WINN's functions from a guest program took about 60 guest
+  instructions through the gateway: now a call gate and one OUT.
 - [ ] GetScrollRange after SetScrollInfo with a page gives the range less
   the page; TPM_RETURNCMD works in TrackPopupMenuEx only;
   EM_SETWORDBREAKPROC is not called.

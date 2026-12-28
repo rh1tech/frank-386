@@ -200,6 +200,15 @@ struct CPU {
 
 typedef struct CPU CPU;
 
+/* apps/api/cpu.h has the same */
+typedef struct cpu_switch {
+	u32 gpr[8], ip, flags, cr0, level;
+	u32 cs32, ss32;		/* level: the CPL; the D bits of CS and SS */
+	u32 seg[6], base[6];		/* ES CS SS DS FS GS */
+	u32 gdt_base, gdt_limit, idt_base, idt_limit;
+	u32 ldt, ldt_base, ldt_limit, tr, tr_base, tr_limit, tss32;
+} cpu_switch_t;
+
 /* ARM32 ABI guards: fail the build instead of silently changing public layout. */
 #ifdef __cplusplus
 #define CPU_ABI_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
@@ -223,6 +232,7 @@ CPU_ABI_STATIC_ASSERT(offsetof(struct CPU, prefetch_base) == 128, "CPU.prefetch_
 CPU_ABI_STATIC_ASSERT(offsetof(struct CPU, int_hooks) == 148, "CPU.int_hooks ABI offset");
 CPU_ABI_STATIC_ASSERT(offsetof(struct CPU, fpu) == 1172, "CPU.fpu ABI offset");
 CPU_ABI_STATIC_ASSERT(sizeof(struct CPU) == 1208, "CPU ABI size");
+CPU_ABI_STATIC_ASSERT(sizeof(cpu_switch_t) == 148, "cpu_switch_t ABI size");
 #endif
 
 #undef CPU_ABI_STATIC_ASSERT
@@ -304,6 +314,7 @@ uint32_t xrip_get_flags(CPU *cpu, u32 mask);
 void xrip_abort_cpu(CPU *cpu, int code);
 uint16_t xrip_get_seg16(const CPU *cpu, u8 index);
 void xrip_set_seg16(CPU *cpu, u8 index, u16 selector);
+void xrip_cpu_switch(CPU *cpu, cpu_switch_t *save, const cpu_switch_t *load);
 #ifdef __cplusplus
 }
 #endif

@@ -9,13 +9,8 @@
 static uint32_t cr2, cr3;
 static uint32_t debug_registers[8]; // only stored
 
-typedef struct {
-    uint32_t base, limit;
-} table_register_t;
-
-static table_register_t gdtr, idtr;
+static table_register_t idtr, tr; /* the GDTR and the LDTR: xrip_protection */
 static uint16_t ldtr_selector, tr_selector;
-static table_register_t ldtr, tr;
 static bool tss32; // TR holds a 386 TSS (else a 286 TSS)
 
 // ---- Paging (chapter 5.2): page walk with two direct-mapped TLBs -------------------------------

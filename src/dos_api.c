@@ -9,6 +9,9 @@
 #include "ps2kbd_wrapper.h"
 #include "guest_video.h"
 #include "native_mem.h"
+#if XLAT && FAST16_JIT && FAST32
+#include "xrip386/fast16_jit.h"
+#endif
 #include "../apps/api/dos_guest_ptr.h"
 #include "../apps/api/dos_video_raw.h"
 #include "../apps/api/dos_frank.h"
@@ -436,6 +439,9 @@ static bool dos_jit_note_write(uint32_t linear, uint32_t len)
     if (get_core_num() != 0 || ipsr)
         return false;
     xlat_note_host_write(linear, len);
+#if FAST16_JIT && FAST32
+    jit32_note_write(linear, len);      /* code in extended memory */
+#endif
 #else
     (void)linear;
     (void)len;
