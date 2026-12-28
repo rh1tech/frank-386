@@ -566,17 +566,31 @@ static inline void xms_written(uint32_t offset, uint32_t length)
 #endif
 }
 
+/* The firmware with guest-RAM paging moves blocks: XMS may be on the card.
+ * Linear addresses; false: byte by byte. */
+static inline bool xms_move_blocks(uint32_t destination, uint32_t source, uint32_t length)
+{
+#if !defined(NO_PAGING)
+    return ega128_move(destination, source, length);
+#else
+    (void)destination; (void)source; (void)length;
+    return false;
+#endif
+}
+
 static inline void xms_move_to(uint32_t destination, uint32_t source, uint32_t length) {
     dpb_watch_check_chain("xms_move_to 1");
-    while (length--)
-        xms_store8(destination++, read86(source++));
+    if (!xms_move_blocks(FDOS_XMS_EMB_BASE_PHYS + destination, source, length))
+        while (length--)
+            xms_store8(destination++, read86(source++));
     dpb_watch_check_chain("xms_move_to 2");
 }
  
 static inline void xms_move_from(uint32_t source, uint32_t destination, uint32_t length) {
     dpb_watch_check_chain("xms_move_from 1");
-    while (length--)
-        write86(destination++, xms_load8(source++));
+    if (!xms_move_blocks(destination, FDOS_XMS_EMB_BASE_PHYS + source, length))
+        while (length--)
+            write86(destination++, xms_load8(source++));
     dpb_watch_check_chain("xms_move_from 2");
 }
 
@@ -588,7 +602,8 @@ static inline void xms_move_mem_to_mem(uint32_t destination, uint32_t source, ui
        EMS page-frame banking (and any other mapped low-memory window).
 
        Preserve memmove semantics for overlapping conventional-memory ranges. */
-    if (destination > source && destination - source < length) {
+    if (xms_move_blocks(destination, source, length)) {
+    } else if (destination > source && destination - source < length) {
         source += length;
         destination += length;
         while (length--) {
@@ -608,7 +623,8 @@ static inline void xms_move_xms_to_xms(uint32_t destination, uint32_t source, ui
     dpb_watch_check_chain("xms_move_xms_to_xms 1");
 #if !defined(NO_PAGING)
     if (ega128_paging_active()) {
-        if (destination > source && destination - source < length) {
+        if (xms_move_blocks(FDOS_XMS_EMB_BASE_PHYS + destination, FDOS_XMS_EMB_BASE_PHYS + source, length)) {
+        } else if (destination > source && destination - source < length) {
             source += length;
             destination += length;
             while (length--)

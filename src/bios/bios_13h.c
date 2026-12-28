@@ -228,8 +228,13 @@ static bool int13_transfer_lba(CPU* cpu, const BiosDisk *d, uint32_t lba, uint16
             return true;
         }
 
-        if (!write && !verify)
+        if (!write && !verify) {
+#if !defined(NO_PAGING)
+            if (!(addr % EGA128_PAGE_SIZE) && count - i >= EGA128_PAGE_SIZE / sector_size)
+                ega128_page_overwritten(addr);
+#endif
             guest_write_block(addr, buf, sector_size);
+        }
 #if XLAT
         /* A complete sector has been delivered. Neither FatFs nor the
          * transport owns the sector buffer or has an open transaction now.

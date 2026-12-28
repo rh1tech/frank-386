@@ -623,12 +623,20 @@ bool disk_raw_sd_read(uint32_t lba, void *buf, uint32_t count) {
     return disk_read(0, (BYTE *)buf, (LBA_t)lba, count) == RES_OK;
 }
 
+/* The PC and DOS write sectors behind FatFs's back. */
+static bool raw_sd_write(uint32_t lba, const void *buf, uint32_t count) {
+#if !defined(NO_PAGING)
+    if (ega128_pagefile_overlaps(lba, count)) return false;
+#endif
+    return disk_write(0, (const BYTE *)buf, (LBA_t)lba, count) == RES_OK;
+}
+
 bool disk_raw_sd_write(uint32_t lba, const void *buf, uint32_t count) {
     if (raw_sd_hdd_mode == RAW_SD_HDD_OFF || !count) return false;
     if (disk_status(0) & STA_PROTECT) return false;
     if (lba >= raw_sd_hdd_sectors || count > raw_sd_hdd_sectors - lba) return false;
     raw_sd_written = true;
-    return disk_write(0, (const BYTE *)buf, (LBA_t)lba, count) == RES_OK;
+    return raw_sd_write(lba, buf, count);
 }
 
 bool disk_raw_sd_refresh_fs(void) {
@@ -826,7 +834,7 @@ bool bios_hdd_write(uint8_t bios_index, uint32_t lba, const void *buf, uint16_t 
         return usbmsc_host_write(lba, buf, count);
     }
     if (info.raw_sd)
-        return disk_write(0, (const BYTE *)buf, (LBA_t)lba, count) == RES_OK;
+        return raw_sd_write(lba, buf, count);
 
     FIL *f = &ata[(uint8_t)info.ata_slot].fil;
     UINT done = 0;
