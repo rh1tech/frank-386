@@ -128,6 +128,21 @@ static void port_flush(int p) { (void)p; }
 /* A native program that waits for some ports (WINN's bridge): the CPU stops
  * right after the instruction, and the answer changes registers. */
 static void port_waits(int p) { if ((p & 0x1F) == 6) active_cpu->native_done = true; }
+#ifndef NO_PAGING
+/* A device that runs guest code of its own: nothing is left of the pages
+ * that were in the cache, nor of the place of the code */
+static void port_pages(int p)
+{
+    static uint32_t at;
+    if ((p & 7) != 1 || !fast) return;
+    memset(&F16_STATE, 0x5A, sizeof(F16_STATE));
+    memset(fast->seam, 0xCC, sizeof(fast->seam));
+    fast->code = fast->window = 0x5A5A5A5Au;
+    for (unsigned k = 0; k < 40u; ++k) (void)ega128_mem_read8((at += 0x5C00u) % 0xA0000u);
+}
+#else
+static void port_pages(int p) { (void)p; }
+#endif
 static void answer(void)
 {
     if (!active_cpu->native_done) return;
@@ -147,11 +162,11 @@ static void answer(void)
 #define VGA_OUT(p, v)
 #define VGA_OUT16(p, v)
 #endif
-static u8 io_r8(void *o, int p) { (void)o; VGA_IN(p) port_waits(p); port_flush(p); bus_note(p); return (u8)(p * 37 + 5); }
-static u16 io_r16(void *o, int p) { (void)o; VGA_IN16(p) port_waits(p); port_flush(p); bus_note(p + 1); return (u16)(p * 1237 + 5); }
+static u8 io_r8(void *o, int p) { (void)o; VGA_IN(p) port_waits(p); port_flush(p); port_pages(p); bus_note(p); return (u8)(p * 37 + 5); }
+static u16 io_r16(void *o, int p) { (void)o; VGA_IN16(p) port_waits(p); port_flush(p); port_pages(p); bus_note(p + 1); return (u16)(p * 1237 + 5); }
 static u32 io_r32(void *o, int p) { (void)o; bus_note(p + 2); return (u32)p * 0x9e3779b1u; }
-static void io_w8(void *o, int p, u8 v) { (void)o; VGA_OUT(p, v) port_waits(p); port_flush(p); bus_note(p); bus_note(v); }
-static void io_w16(void *o, int p, u16 v) { (void)o; VGA_OUT16(p, v) port_waits(p); port_flush(p); bus_note(p); bus_note(v); }
+static void io_w8(void *o, int p, u8 v) { (void)o; VGA_OUT(p, v) port_waits(p); port_flush(p); port_pages(p); bus_note(p); bus_note(v); }
+static void io_w16(void *o, int p, u16 v) { (void)o; VGA_OUT16(p, v) port_waits(p); port_flush(p); port_pages(p); bus_note(p); bus_note(v); }
 static void io_w32(void *o, int p, u32 v) { (void)o; bus_note(p); bus_note(v); }
 static int read_irq(void *o) { (void)o; return 0x60; }
 
@@ -502,6 +517,12 @@ static void instruction(uint16_t cs)
 #endif
     if (pointers && !below(12)) { indirect(cs); return; }
     if (!below(7)) put((uint8_t[]){ 0x26, 0x2E, 0x36, 0x3E }[below(4)]);
+#ifndef NO_PAGING
+    if (!below(40)) {           /* more than eight bytes: segments, MOV [disp16], imm16 */
+        for (unsigned k = 1 + below(4); k--;) put((uint8_t[]){ 0x26, 0x2E, 0x36, 0x3E }[below(4)]);
+        put(0xC7); put(0x06); put16(rnd()); put16(rnd()); return;
+    }
+#endif
     if (!below(60)) put((uint8_t[]){ 0x64, 0x65, 0xF0 }[below(3)]);
 #ifdef PROTECTED
     if (!below(4)) { wide_instruction(); return; }
@@ -602,20 +623,25 @@ static CPU *cpu;
 static uint8_t *before, *after;
 static uint32_t used;
 #ifndef NO_PAGING
-#define run_guest(n) run_instructions(n)
-static unsigned long fast16_retired;    /* (no fast16 here) */
+#define run_guest(n) RUN_GUEST(n)
 static uint8_t a000_after[sizeof(a000)];
-/* The memory of the next run: direct, or in pages cached pages */
-static void on_memory(uint32_t pages)
+/* The memory of the next run: direct, or in pages cached pages; with fast16 or without */
+static void on_memory(uint32_t pages, bool with)
 {
     set_cr0(cr0 & ~CR0_PG);
     active = pages != 0;
+    f16_variant = !with ? F16_ABSENT : pages ? F16_ON_PAGES : F16_DIRECT;
+    fast = NULL;
     if (pages) {
-        static bool filled;
+        static uint32_t written = RAM_SIZE;     /* by the last program, too */
         paging_start(pages);
-        memcpy(paging_file, ram, filled ? used : RAM_SIZE);
-        filled = true;
+        memcpy(paging_file, ram, used > written ? used : written);
+        written = used;
         guest_ram_base = ram_pages;
+        if (with) {
+            for (unsigned k = 0; k < 4u; ++k) (void)ega128_mem_read8(k * 0x7000u);      /* (some are there already) */
+            ega128_fast_start(&fast16p_map);
+        }
     } else {
         guest_ram_base = ram;
         ega128_select_direct_backend();
@@ -697,6 +723,12 @@ static void run_program(bool fast, unsigned steps)
 static bool strayed;
 static bool astray(uint32_t v) { return (uint16_t)(v - 0x1000u) >= 0xE000u; }
 #endif
+#ifndef NO_PAGING
+/* After a jump to another segment, one to an IP of the old one goes anywhere;
+ * neither the FPU nor the memory above used is the same again for the next run. */
+static uint32_t code_at;
+static bool stays, strayed;
+#endif
 static void run_program(bool fast, unsigned steps)
 {
     while (!halted && steps--) {
@@ -705,6 +737,9 @@ static void run_program(bool fast, unsigned steps)
         answer();
 #if FAST16_JIT && !defined(JIT16_EXACT)
         if (!fast && (astray(XRIP_SP) || astray(XRIP_BP))) { strayed = true; break; }
+#endif
+#ifndef NO_PAGING
+        if (!fast && stays && CS_BASE + ip32 - code_at > code_len) { strayed = true; break; }
 #endif
     }
 }
@@ -764,6 +799,16 @@ static int program(uint32_t seed)
 #endif
 #endif
     for (int k = 0; k < 6; ++k) t0.base[k] = (uint32_t)t0.seg[k] << 4;
+#ifndef NO_PAGING
+    /* what each register that addresses memory is for, as a rule */
+    static const struct { uint8_t with, in; } places[5] = {
+        { regbx, regds }, { regsi, regds }, { regdi, reges }, { regsp, regss }, { regbp, regss },
+    };
+    for (int k = 0; k < 5; ++k)         /* words across the end of a page */
+        if (!below(4)) t0.gpr[places[k].with] |= 0x3FFu;
+    for (int k = 0; k < 5; ++k)
+        if ((t0.gpr[places[k].with] & 0x3FFu) == 0x3FFu) t0.gpr[places[k].with] -= t0.base[places[k].in] & 0x3FFu;
+#endif
 #ifdef PROTECTED
     set_level(rnd() & 1 ? 3 : 0);
     if (!below(4)) t0.flags |= 0x3000u;             /* IOPL */
@@ -793,6 +838,11 @@ static int program(uint32_t seed)
         t0.base[regcs] = (uint32_t)t0.seg[regcs] << 4;
     }
 #endif
+#if !defined(NO_PAGING) && !defined(PROTECTED)          /* across the end of a page, or up to that of the segment */
+    const bool to_end = t0.base[regcs] < 0x80000u && !below(12);
+    if (rnd() & 1) t0.ip = ((t0.ip & 0xFC00u) - (t0.base[regcs] & 0x3FFu) - below(below(2) ? 90 : 170)) & 0xFFFFu;
+    if (t0.ip > 0xFE00u) t0.ip -= 0x200u;
+#endif
     if (t0.base[regcs] < 0xA0000u && t0.base[regcs] + t0.ip > 0x9FC00u) t0.ip = (0x9FC00u - t0.base[regcs]) & 0xFFFF;
 
 #ifndef PROTECTED
@@ -818,7 +868,14 @@ static int program(uint32_t seed)
 #endif
 #endif
     code_len = n_jumps = n_insns = 0;
+#if !defined(NO_PAGING) && !defined(PROTECTED)
+    stays = false;
+#endif
+#ifndef NO_PAGING       /* (long enough for full batches up to the end of a page) */
+    const unsigned count = below(4) ? 1 + below(24) : 30 + below(30);
+#else
     const unsigned count = 1 + below(24);
+#endif
 #if FAST16_JIT
     memset(soft, 0, sizeof(soft));
     n_soft = n_soft_writes = 0;
@@ -838,6 +895,9 @@ static int program(uint32_t seed)
     put(0x0F); put(0x85); put16(-(int)code_len);        /* back to 2 */
 #endif
     put(0xF4);
+#if !defined(NO_PAGING) && !defined(PROTECTED)
+    if (to_end) t0.ip = 0x10000u - code_len;
+#endif
 #if FAST16_JIT
     for (unsigned k = 0; k < n_soft_writes; ++k) {
         const uint32_t to = (t0.ip + (n_soft ? soft_at[below(n_soft)] : code_len + 1u + 2u * k)) & 0xFFFF;
@@ -856,7 +916,16 @@ static int program(uint32_t seed)
             const int d = (int)to - (int)(j->at + 2);
             code[j->at] = (uint8_t)d; code[j->at + 1] = (uint8_t)(d >> 8);
         } else {
-            code[j->at] = (uint8_t)ip; code[j->at + 1] = (uint8_t)(ip >> 8);
+            uint32_t to_ip = ip;
+#if !defined(NO_PAGING) && !defined(PROTECTED)
+            if (j->size == 4 && ip >= 0x100u && !below(3)) {    /* the same place in another segment */
+                const uint32_t k = 1u + below(16), cs = (code[j->at + 2] | (uint32_t)code[j->at + 3] << 8) + k;
+                to_ip -= k * 16u;
+                stays = true;
+                code[j->at + 2] = (uint8_t)cs; code[j->at + 3] = (uint8_t)(cs >> 8);
+            }
+#endif
+            code[j->at] = (uint8_t)to_ip; code[j->at + 1] = (uint8_t)(to_ip >> 8);
         }
     }
     const uint32_t at = t0.base[regcs] + t0.ip;
@@ -889,7 +958,7 @@ static int program(uint32_t seed)
     bool written = true;
     const unsigned runs = 4;
 #elif !defined(NO_PAGING)
-    const unsigned runs = 2;        /* on pages and on direct memory */
+    const unsigned runs = 4;        /* on pages and on direct memory; XRIP, then with fast16 */
 #else
     const unsigned runs = 1;
 #endif
@@ -906,8 +975,12 @@ static int program(uint32_t seed)
         strayed = false;
 #endif
 #ifndef NO_PAGING
-        on_memory(0);
+        on_memory(0, false);
         memset(a000, 0, sizeof(a000));
+#ifndef PROTECTED
+        code_at = at;
+        strayed = false;
+#endif
         const unsigned long retired0 = retired;
 #endif
 #ifdef VGA_C
@@ -921,6 +994,8 @@ static int program(uint32_t seed)
 #ifdef PROTECTED
         ended &= !sp_moved;
 #elif FAST16_JIT && !defined(JIT16_EXACT)
+        ended &= !strayed;
+#elif !defined(NO_PAGING)
         ended &= !strayed;
 #endif
         get(&x);
@@ -940,7 +1015,17 @@ static int program(uint32_t seed)
             if (written) xlat_note_host_write(at, code_len);
 #endif
 #ifndef NO_PAGING
-            on_memory(run & 1 ? 0 : 5u + below(28));
+            on_memory(run & 1 ? 0 : 5u + below(28), run & 2);
+#ifndef PROTECTED
+            if (!(run & 1) && below(2)) {       /* the pages that it is to use are there */
+                for (int k = 0; k < 10; ++k) {
+                    const uint32_t to = t0.base[places[k / 2].in] + (uint16_t)(t0.gpr[places[k / 2].with] + (k & 1));
+                    if (to < 0xA0000u) (void)ega128_mem_read8(to);
+                }
+                (void)ega128_mem_read8(at);
+                if (at + code_len < 0xA0000u) (void)ega128_mem_read8(at + code_len);
+            }
+#endif
             arm_native_app_depth = !below(4);
 #ifdef PROTECTED    /* physical pages in the cache, where the linear ones are others */
             for (unsigned k = 0; k < 8u; ++k)
@@ -951,8 +1036,10 @@ static int program(uint32_t seed)
             set(&t);
             const unsigned long r0 = retired, f0 = fast16_retired;
             run_program(true, 5000);
-            fast_ran += fast16_retired - f0;
-            slow_ran += retired - r0 - (fast16_retired - f0);
+#ifndef NO_PAGING
+            if (run & 2)
+#endif
+            { fast_ran += fast16_retired - f0; slow_ran += retired - r0 - (fast16_retired - f0); }
             get(&f);
 #ifdef VGA_C
             lent_programs += display_lent();
@@ -964,7 +1051,7 @@ static int program(uint32_t seed)
             }
 #endif
 #ifndef NO_PAGING
-            f.steps = retired - r0;
+            f.steps = run & 2 ? x.steps : retired - r0;     /* (a REP is one instruction for fast16) */
             off_memory();
             if (memcmp(a000, a000_after, sizeof(a000))) f.hash = ~x.hash;
 #endif

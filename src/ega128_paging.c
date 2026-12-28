@@ -28,6 +28,8 @@ ega128_map_t ega128_map;
 _Static_assert(CACHE_PAGE_COUNT_MAX == EGA128_CACHE_PAGES_MAX &&
                CACHE_PAGE_COUNT_MAX < 256u, "an entry is a byte");
 
+static ega128_fast_t *fast;     /* NULL: fast16 is not there */
+
 /* These slots at least are never pinned: guest code, stack and data. */
 #define UNPINNED_SLOTS (8192u / EGA128_PAGE_SIZE)
 
@@ -135,6 +137,16 @@ static inline uint8_t *page_entry(uint32_t page)
 static inline void enter_page(uint32_t page, uint32_t slot)
 {
     *page_entry(page) = (uint8_t)(slot + 1u);
+    if (fast && page_is_low(page)) {
+        fast->delta[page] = (uint32_t)(uintptr_t)(ram_pages + slot * EGA128_PAGE_SIZE) - page * EGA128_PAGE_SIZE;
+        fast->dirty[page] = 0;
+    }
+}
+
+static inline bool slot_dirty(uint32_t slot)
+{
+    const uint32_t page = cache_page[slot];
+    return cache_dirty[slot] || (fast && page < EGA128_LOW_PAGES && fast->dirty[page]);
 }
 
 /* The slot no longer holds its page. */
@@ -146,6 +158,8 @@ static inline void __not_in_flash_func(leave_page)(uint32_t slot)
     uint8_t *const entry = page_entry(page);
     if (*entry == slot + 1u)
         *entry = 0;
+    if (fast && page < EGA128_LOW_PAGES)
+        fast->delta[page] = 0;
     cache_page[slot] = INVALID_PAGE;
 }
 
@@ -171,9 +185,10 @@ static uint32_t __not_in_flash_func(map_page)(uint32_t page, bool write_access)
     do {
         slot = victim++;
         if (victim == cache_page_count) victim = 0;
-    } while (cache_pinned[slot]);
+    } while (cache_pinned[slot] ||
+             (fast && fast->code == (uint32_t)(uintptr_t)(ram_pages + slot * EGA128_PAGE_SIZE)));
 
-    if (cache_page[slot] != INVALID_PAGE && cache_dirty[slot]) {
+    if (cache_page[slot] != INVALID_PAGE && slot_dirty(slot)) {
         if (!backing_write(cache_page[slot], ram_pages + slot * EGA128_PAGE_SIZE)) {
             printf("guest-RAM paging: backing write failed for page %u\n", cache_page[slot]);
         }
@@ -246,7 +261,7 @@ void *ega128_pin_pages(uint32_t addr, uint32_t bytes)
        cached copies of pages which are about to get a stable address. */
     for (uint32_t i = 0; i < cache_page_count; ++i) {
         if ((i - start < count || (uint32_t)cache_page[i] - first_page < count) &&
-            cache_page[i] != INVALID_PAGE && cache_dirty[i] &&
+            cache_page[i] != INVALID_PAGE && slot_dirty(i) &&
             !backing_write(cache_page[i], ram_pages + i * EGA128_PAGE_SIZE))
             return NULL;
     }
@@ -421,17 +436,28 @@ bool ega128_paging_flush(void)
     if (!active) return true;
 
     for (uint32_t slot = 0; slot < cache_page_count; ++slot) {
-        if (cache_page[slot] == INVALID_PAGE || (!cache_dirty[slot] && !cache_pinned[slot]))
+        if (cache_page[slot] == INVALID_PAGE || (!slot_dirty(slot) && !cache_pinned[slot]))
             continue;
         if (!backing_write(cache_page[slot],
                            ram_pages + slot * EGA128_PAGE_SIZE))
             return false;
         cache_dirty[slot] = 0;
+        if (fast && cache_page[slot] < EGA128_LOW_PAGES)
+            fast->dirty[cache_page[slot]] = 0;
     }
 
     if (pagefile_open && f_sync(&pagefile) != FR_OK)
         return false;
     return true;
+}
+
+void ega128_fast_start(ega128_fast_t *map)
+{
+    fast = map;
+    nf_memset(map, 0, sizeof(*map));
+    for (uint32_t slot = 0; slot < cache_page_count; ++slot)
+        if (cache_page[slot] != INVALID_PAGE)
+            enter_page(cache_page[slot], slot);
 }
 
 bool ega128_paging_active(void)
@@ -461,6 +487,7 @@ bool ega128_paging_init(void)
     nf_memset(cache_page, 0xff, sizeof(cache_page));
     nf_memset(&ega128_map, 0, sizeof(ega128_map));
     ega128_map.cache = ram_pages - EGA128_PAGE_SIZE;
+    if (fast) nf_memset(fast, 0, sizeof(*fast));
     nf_memset(cache_pinned, 0, sizeof(cache_pinned));
     nf_memset(backing_valid, 0, sizeof(backing_valid));
     nf_memset(ram_pages, 0, ram_pages_size);

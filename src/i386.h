@@ -293,6 +293,9 @@ extern "C" {
 #endif
 void xrip_enable_fpu(CPU *cpu);
 void xrip_reset_cpu(CPU *cpu);
+#if FAST16 && !defined(NO_PAGING)
+uintptr_t fast16_load(bool paged);      /* xrip386/fast16.inl */
+#endif
 void xrip_step_cpu(CPU *cpu, int count);
 void xrip_raise_irq(CPU *cpu);
 void xrip_set_exception(CPU *cpu, int exception, uword error);

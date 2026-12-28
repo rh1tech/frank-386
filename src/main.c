@@ -3313,6 +3313,14 @@ int main(void) {
         extern uint8_t __ram_4_ext_end__;
         core0_stack_floor_runtime = (uintptr_t)&__ram_4_ext_end__;
     }
+#if FAST16 && !defined(NO_PAGING)
+    /* fast16 has its place there too, below the stack, unless the page
+     * cache does. (With PSRAM the stack moves away, or does not reach it.) */
+    if (!video_profile_has_256k_vram())
+        core0_stack_floor_runtime = fast16_load(ega128_paging_active());
+    else if (!ega128_paging_active())
+        (void)fast16_load(false);
+#endif
 #else
 #if defined(NO_PAGING)
     if (true)

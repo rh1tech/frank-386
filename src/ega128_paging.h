@@ -49,6 +49,21 @@ typedef struct {
 } ega128_map_t;
 extern ega128_map_t ega128_map;
 
+/* The same for fast16p_m33.S (which knows the offsets), in the SRAM that is
+ * lent to it: main.c. There delta is the host's address less the guest's, or
+ * 0 for a page that is not in the cache. */
+typedef struct {
+    uint8_t dirty[EGA128_LOW_PAGES];    /* written to since it was read in, beside ega128_map.dirty */
+    uint8_t seam[16];                   /* code on both sides of the end of a page */
+    uint32_t code;                      /* host address of the page the CPU runs from: it keeps its slot */
+    uint32_t window;
+    uint32_t delta[EGA128_LOW_PAGES];
+} ega128_fast_t;
+_Static_assert(EGA128_PAGE_SIZE == 1024u && EGA128_LOW_PAGES == 1088u && sizeof(ega128_fast_t) == 1088u * 5u + 24u,
+               "fast16_m33.S: PAGE_BITS, PAGES, P_*");
+/* Keeps map up to date from now on, along with ega128_map. */
+void ega128_fast_start(ega128_fast_t *map);
+
 /* The host address of size bytes at an address below EGA128_LOW_SIZE. False:
  * the page is not in the cache, or they are not in one page. */
 static inline __attribute__((always_inline)) bool ega128_cached(uint32_t addr, uint32_t size, bool write_access, uint8_t **at)

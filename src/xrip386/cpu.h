@@ -92,6 +92,28 @@
 #define XRIP_DI    wordregs[regdi << 1]
 #define XRIP_BP    wordregs[regbp << 1]
 #define XRIP_SP    wordregs[regsp << 1]
+#if FAST16
+typedef struct { // fast16_m33.S; valid only while it runs
+    uint32_t result, nz, dst, src; // its flags
+    uint32_t cbase, window; // the code segment's host address, IPs below window may run
+    uint32_t left, kept; // instructions: after this batch; kept during a prefixed one
+    uint32_t override, start; // a prefixed instruction and where it starts
+    const uint8_t *code_map; // blocks with translated code
+    uint16_t *sreg;
+    uint32_t armed; // look jump targets up in entry_map
+    const uint8_t *entry_map;
+    uint32_t limit, cut;
+    uint32_t ret; // fast16_jit.c: an instruction run for a trace: where the trace goes on
+    uint16_t *heat; // fast16_jit.h: of the traces
+    uint32_t killed; // the code of a trace was written
+    uint32_t code_map_host; // code_map for host addresses
+    uint32_t extended; // protected mode: so much from 1 MB on is direct; else 0
+    uint32_t stack; // SP counts from here: the base of SS, with ESP and the upper half of it
+    uint32_t upper; // so much from C0000 on is direct, too (but the EMS window); 0 with paging
+    void *table; // fast16_jit.h: traces by CS:IP; NULL: only cut at entry_map's targets
+    uint32_t mask; // of its index
+} f16_state_t;
+#endif
 // The CPU state used at every instruction (cpu.c). One struct, so the RP2350 code reaches all of it
 // from one base register instead of loading each address. Macros keep the short names; cpu.c and
 // fpu.c add the ones for the decoder fields.
@@ -120,27 +142,8 @@ typedef struct {
     unsigned long retired; // one increment per executed instruction
     uint32_t code32_word; // 0, 0, code32, code32; one aligned reset of four bytes
     uint32_t segment_base[6]; // keep segment bases in the hot CPU state
-#if FAST16
-    struct { // fast16_m33.S; valid only while it runs
-        uint32_t result, nz, dst, src; // its flags
-        uint32_t cbase, window; // the code segment's host address, IPs below window may run
-        uint32_t left, kept; // instructions: after this batch; kept during a prefixed one
-        uint32_t override, start; // a prefixed instruction and where it starts
-        const uint8_t *code_map; // blocks with translated code
-        uint16_t *sreg;
-        uint32_t armed; // look jump targets up in entry_map
-        const uint8_t *entry_map;
-        uint32_t limit, cut;
-        uint32_t ret; // fast16_jit.c: an instruction run for a trace: where the trace goes on
-        uint16_t *heat; // fast16_jit.h: of the traces
-        uint32_t killed; // the code of a trace was written
-        uint32_t code_map_host; // code_map for host addresses
-        uint32_t extended; // protected mode: so much from 1 MB on is direct; else 0
-        uint32_t stack; // SP counts from here: the base of SS, with ESP and the upper half of it
-        uint32_t upper; // so much from C0000 on is direct, too (but the EMS window); 0 with paging
-        void *table; // fast16_jit.h: traces by CS:IP; NULL: only cut at entry_map's targets
-        uint32_t mask; // of its index
-    } f16;
+#if FAST16 && defined(NO_PAGING)
+    f16_state_t f16;
 #endif
     uint16_t selector[6];
 #if FAST16 && FAST16_JIT
@@ -169,7 +172,9 @@ _Static_assert(__builtin_offsetof(cpu_state_t, code32) == 53 &&
                __builtin_offsetof(cpu_state_t, segment_base) == 72 &&
                (__builtin_offsetof(cpu_state_t, segment_base) + 24u == 96),
                "XRIP decoder word alignment changed");
-#if FAST16
+#if FAST16 && !defined(NO_PAGING)
+_Static_assert(sizeof(f16_state_t) == 100, "fast16_m33.S: S_F16"); // (the offsets: as below)
+#elif FAST16
 _Static_assert(__builtin_offsetof(cpu_state_t, f16.result) == 96 &&
                __builtin_offsetof(cpu_state_t, f16.cbase) == 112 &&
                __builtin_offsetof(cpu_state_t, f16.left) == 120 &&

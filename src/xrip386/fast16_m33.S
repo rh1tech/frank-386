@@ -31,6 +31,12 @@
  * batch of up to 64 instructions starts and after every jump, 976 bytes
  * below the end of the segment and of conventional memory, so there is no
  * check per instruction. IRQs are looked at between batches.
+ *
+ * F16_PAGED (fast16p_m33.S) is the variant for guest memory in the page
+ * cache of ega128_paging.c, the firmware with paging on a board without
+ * PSRAM. r11 points to a table then: for every guest page the host's address
+ * less the guest's, or 0. The code window is the page of CS:IP; it stays in
+ * the cache, and a batch is as long as what is left there allows.
  */
     .syntax unified
     .thumb
@@ -49,6 +55,11 @@
 #define C_BP 20
 #define C_SI 24
 #define C_DI 28
+#if F16_PAGED
+#define fast16_run    fast16p_run
+#define fast16_tables fast16p_tables
+#define fast16_state  fast16p_state
+#endif
 /* cpu_state_t (cpu.h checks these) */
 #define S_IP      0
 #define S_STACK32 54
@@ -57,31 +68,38 @@
 #define S_CS      76
 #define S_SS      80
 #define S_DS      84
-#define S_RES     96
-#define S_NZ      100
-#define S_DST     104
-#define S_SRC     108
-#define S_CBASE   112
-#define S_WINDOW  116
-#define S_LEFT    120
-#define S_KEPT    124
-#define S_OVR     128
-#define S_START   132
-#define S_MAP     136
-#define S_SEGREGS 140
-#define S_ARMED   144
-#define S_ENTRIES 148
-#define S_LIMIT   152
-#define S_CUT     156
-#define S_RET     160
-#define S_HEAT    164
-#define S_KILLED  168
-#define S_MAPH    172
-#define S_EXT     176
-#define S_STACK   180
-#define S_UPPER   184
-#define S_TABLE   188
-#define S_MASK    192
+#if defined(NO_PAGING)          /* f16_state_t, from RS on */
+#define RS        r6
+#define S_F16     96
+#else                           /* before the tables: SRAM that is lent to it */
+#define RS        r7
+#define S_F16     -100
+#endif
+#define S_RES     (S_F16 + 0)
+#define S_NZ      (S_F16 + 4)
+#define S_DST     (S_F16 + 8)
+#define S_SRC     (S_F16 + 12)
+#define S_CBASE   (S_F16 + 16)
+#define S_WINDOW  (S_F16 + 20)
+#define S_LEFT    (S_F16 + 24)
+#define S_KEPT    (S_F16 + 28)
+#define S_OVR     (S_F16 + 32)
+#define S_START   (S_F16 + 36)
+#define S_MAP     (S_F16 + 40)
+#define S_SEGREGS (S_F16 + 44)
+#define S_ARMED   (S_F16 + 48)
+#define S_ENTRIES (S_F16 + 52)
+#define S_LIMIT   (S_F16 + 56)
+#define S_CUT     (S_F16 + 60)
+#define S_RET     (S_F16 + 64)
+#define S_HEAT    (S_F16 + 68)
+#define S_KILLED  (S_F16 + 72)
+#define S_MAPH    (S_F16 + 76)
+#define S_EXT     (S_F16 + 80)
+#define S_STACK   (S_F16 + 84)
+#define S_UPPER   (S_F16 + 88)
+#define S_TABLE   (S_F16 + 92)
+#define S_MASK    (S_F16 + 96)
 #define S_SEG     196           /* the selectors */
 #define S_ESH     208           /* for the traces: ES and SS as host addresses */
 #define S_SSH     212
@@ -101,8 +119,29 @@
 #define T_REG     1024
 #define T_MEM     2048
 #define T_EA      3072
+#if F16_PAGED                   /* ega128_fast_t (ega128_paging.h checks these) */
+#define PAGE_BITS 10
+#define PAGES     1088          /* the first megabyte and the HMA */
+#define P_DIRTY   (4096 - T_EA) /* from lr on: behind the tables; */
+#define P_SEAM    -24           /* these from r11 on */
+#define P_CODE    -8
+#define P_WINDOW  -4
+#define S_END     S_MAP         /* where the code in the page or the segment ends */
+#define BATCH     32
+#define LONGEST   8             /* bytes of an instruction with its prefix */
+#endif
 
-    .section .time_critical.fast16, "ax", %progbits
+/* The firmware with paging has two variants of it, one of which is copied
+ * into SRAM (memmap.ld.in, fast16_load()). */
+#if defined(NO_PAGING) || !defined(__ARM_ARCH_8M_MAIN__)
+#define TEXT_SECTION .section .time_critical.fast16, "ax", %progbits
+#elif F16_PAGED
+#define TEXT_SECTION .section .fast16p.text, "ax", %progbits
+#else
+#define TEXT_SECTION .section .fast16d.text, "ax", %progbits
+#endif
+
+    TEXT_SECTION
     .balign 4
     .global fast16_run
     .thumb_func
@@ -133,8 +172,109 @@
     b.w     .Lnext
 .endm
 
-/* ---- memory: the address in r0 ---- */
-.macro RD8 d
+/* ---- memory: the address in r0; t is lost, too ---- */
+#if F16_PAGED
+.macro PAGE_OF t                /* Z: not in the cache */
+    .ifc \t, r12
+    lsr     r12, r0, #PAGE_BITS
+    ldr     r12, [r11, r12, lsl #2]
+    cmp     r12, #0
+    .else
+    lsrs    \t, r0, #PAGE_BITS
+    ldr     \t, [r11, \t, lsl #2]
+    cmp     \t, #0
+    .endif
+.endm
+.macro IF_ODD t, to             /* only then a word may be in two pages */
+    .ifc \t, r12
+    tst     r0, #1
+    bne.w   \to
+    .else
+    lsls    \t, r0, #31
+    bmi.w   \to
+    .endif
+.endm
+.macro IF_WHOLE t, to           /* it is in one */
+    .ifc \t, r12
+    mvn     r12, r0
+    lsls    r12, r12, #(32 - PAGE_BITS)
+    .else
+    mvns    \t, r0
+    lsls    \t, \t, #(32 - PAGE_BITS)
+    .endif
+    bne.w   \to
+.endm
+.macro RD8_ d, t
+    PAGE_OF \t
+    beq.w   91f
+    ldrb    \d, [\t, r0]
+92:
+    .subsection 1
+91: bl      .Lread8
+    mov     \d, r12
+    b.w     92b
+    .previous
+.endm
+.macro RD16_ d, t
+    IF_ODD  \t, 90f
+93: PAGE_OF \t
+    beq.w   91f
+    ldrh    \d, [\t, r0]
+92:
+    .subsection 1
+90: IF_WHOLE \t, 93b
+91: bl      .Lread16
+    mov     \d, r12
+    b.w     92b
+    .previous
+.endm
+.macro RD8 d, t
+    .ifb \t
+    RD8_    \d, \d
+    .else
+    RD8_    \d, \t
+    .endif
+.endm
+.macro RD16 d, t
+    .ifb \t
+    RD16_   \d, \d
+    .else
+    RD16_   \d, \t
+    .endif
+.endm
+/* the value in r2; r1 and r3 are lost. (r11 is no multiple of 256.) */
+.macro WR8
+    lsrs    r1, r0, #PAGE_BITS
+    ldr     r3, [r11, r1, lsl #2]
+    cmp     r3, #0
+    beq.w   91f
+    strb    r2, [r3, r0]
+    add     r1, r1, lr
+    strb    r11, [r1, #P_DIRTY]
+92:
+    .subsection 1
+91: bl      .Lwrite8
+    b.w     92b
+    .previous
+.endm
+.macro WR16
+    IF_ODD  r1, 90f
+93: lsrs    r1, r0, #PAGE_BITS
+    ldr     r3, [r11, r1, lsl #2]
+    cmp     r3, #0
+    beq.w   91f
+    strh    r2, [r3, r0]
+    add     r1, r1, lr
+    strb    r11, [r1, #P_DIRTY]
+92:
+    .subsection 1
+90: IF_WHOLE r1, 93b
+91: bl      .Lwrite16
+    b.w     92b
+    .previous
+.endm
+#else
+.macro RD8 d, t
     cmp     r0, #LIMIT8
     bhs.w   91f
     ldrb    \d, [r11, r0]
@@ -145,7 +285,7 @@
     b.w     92b
     .previous
 .endm
-.macro RD16 d
+.macro RD16 d, t
     cmp     r0, #LIMIT16
     bhs.w   91f
     ldrh    \d, [r11, r0]
@@ -162,11 +302,13 @@
     cmp     r0, #LIMIT8
     bhs.w   91f
     strb    r2, [r11, r0]
-    ldr     r1, [r6, #S_MAP]
+#if defined(NO_PAGING)
+    ldr     r1, [RS, #S_MAP]
     lsrs    r3, r0, #9
     ldrb    r3, [r1, r3]
     cmp     r3, #0
     bne.w   91f
+#endif
 92:
     .subsection 1
 91: bl      .Lwrite8
@@ -177,21 +319,24 @@
     cmp     r0, #LIMIT16
     bhs.w   91f
     strh    r2, [r11, r0]
-    ldr     r1, [r6, #S_MAP]
+#if defined(NO_PAGING)
+    ldr     r1, [RS, #S_MAP]
     lsrs    r3, r0, #9
     ldrb    r3, [r1, r3]
     cmp     r3, #0
     bne.w   91f
+#endif
 92:
     .subsection 1
 91: bl      .Lwrite16
     b.w     92b
     .previous
 .endm
+#endif
 /* push r2 (r0, r1, r3 lost), pop into d (r0, r1, r3 lost) */
 .macro PUSH2
     ldrh    r0, [r5, #C_SP]
-    ldr     r1, [r6, #S_STACK]
+    ldr     r1, [RS, #S_STACK]
     subs    r0, r0, #2
     uxth    r0, r0
     strh    r0, [r5, #C_SP]
@@ -200,11 +345,11 @@
 .endm
 .macro POPV d
     ldrh    r1, [r5, #C_SP]
-    ldr     r3, [r6, #S_STACK]
+    ldr     r3, [RS, #S_STACK]
     adds    r0, r1, r3
     adds    r1, r1, #2
     strh    r1, [r5, #C_SP]
-    RD16    \d
+    RD16    \d, r3
 .endm
 
 /* ---- registers named by the ModR/M byte in r1 ---- */
@@ -230,8 +375,8 @@
     .if \bits == 8
     adds    r2, r2, #1
     .endif
-    strd    r1, r2, [r6, #S_RES]
-    strd    r3, r12, [r6, #S_DST]
+    strd    r1, r2, [RS, #S_RES]
+    strd    r3, r12, [RS, #S_DST]
 .endm
 .macro DO_ADD bits
     adds    r1, r3, r12
@@ -252,7 +397,7 @@
     .else
     adds    r2, r2, #2
     .endif
-    strd    r1, r2, [r6, #S_RES]
+    strd    r1, r2, [RS, #S_RES]
 .endm
 .macro DO_AND bits
     and     r1, r3, r12
@@ -277,7 +422,7 @@
     bichs   r2, r2, #0x40000000
 .endm
 .macro DO_ADC bits
-    ldr     r1, [r6, #S_NZ]
+    ldr     r1, [RS, #S_NZ]
     .if \bits == 8
     mvn     r2, #0xFF000000
     .else
@@ -291,7 +436,7 @@
     FLAGS_SET \bits
 .endm
 .macro DO_SBB bits
-    ldr     r1, [r6, #S_NZ]
+    ldr     r1, [RS, #S_NZ]
     eor     r1, r1, #0x20000000
     msr     apsr_nzcvq, r1
     sbcs    r1, r3, r12
@@ -354,7 +499,7 @@
     .endif
     NEXT
 .Lm_alu\n\()_2:
-    RD8     r12
+    RD8     r12, r3
     G8      r0, r2
     b       93f
 .Lr_alu\n\()_2:
@@ -370,7 +515,7 @@
     .endif
     NEXT
 .Lm_alu\n\()_3:
-    RD16    r12
+    RD16    r12, r3
     b       93f
 .Lr_alu\n\()_3:
     EREG    r12
@@ -413,13 +558,17 @@ fast16_run:
     mov     r5, r1
     ldr     r6, =cpu_state
     ldr     r7, =fast16_tables
+#if F16_PAGED
+    ldr     r11, =fast16p_pages
+#else
     mov     r11, #0x11000000
-    str     r0, [r6, #S_LIMIT]
-    str     r0, [r6, #S_LEFT]
+#endif
+    str     r0, [RS, #S_LIMIT]
+    str     r0, [RS, #S_LEFT]
     movs    r1, #0
-    str     r1, [r6, #S_OVR]
-    str     r1, [r6, #S_CUT]
-    str     r1, [r6, #S_RET]
+    str     r1, [RS, #S_OVR]
+    str     r1, [RS, #S_CUT]
+    str     r1, [RS, #S_RET]
 #if FAST16_JIT
     str     r5, [r6, #S_CPU]
 #endif
@@ -428,12 +577,144 @@ fast16_run:
     mov     r8, #0
     ldr     r0, [r6, #S_IP]
 
+#if F16_PAGED
+    cmp     r0, #0x10000
+    bhs     .Lleave
+    ldr     r9, [r6, #S_DS]
+    ldr     r10, [r6, #S_SS]
+.Lpage:                         /* to IP r0, in its page; as much of the batch as fits there */
+    ldr     r1, [RS, #S_OVR]
+    cbz     r1, 1f
+    movs    r1, #0              /* (a jump with a prefix) */
+    str     r1, [RS, #S_OVR]
+    ldr     r8, [RS, #S_KEPT]
+    ldr     r9, [r6, #S_DS]
+    ldr     r10, [r6, #S_SS]
+1:  ldr     r1, [r6, #S_CS]
+    add     r1, r1, r0
+    lsrs    r2, r1, #PAGE_BITS
+    ldr     r3, [r11, r2, lsl #2]
+    cbz     r3, 4f
+2:  adds    r4, r1, r3
+    subs    r1, r4, r0
+    str     r1, [RS, #S_CBASE]
+    add     r1, r1, #0x10000    /* the end of the segment */
+    lsrs    r2, r4, #PAGE_BITS
+    lsls    r2, r2, #PAGE_BITS
+    add     r3, r2, #(1 << PAGE_BITS)
+    cmp     r3, r1
+    it      hi
+    movhi   r3, r1
+    str     r3, [RS, #S_END]
+    subs    r1, r3, r2
+    subs    r1, r1, #(BATCH * LONGEST)
+    it      mi
+    movmi   r1, #0
+    strd    r2, r1, [r11, #P_CODE]
+    subs    r3, r3, r4
+    cmp     r3, r8, lsl #3      /* (LONGEST) */
+    bhs     3f
+    lsrs    r3, r3, #3
+    ldr     r1, [RS, #S_LEFT]
+    add     r1, r1, r8
+    subs    r1, r1, r3
+    str     r1, [RS, #S_LEFT]
+    mov     r8, r3
+3:  NEXT
+4:  push    {r0, r1}            /* read it in, if it is memory */
+    mov     r0, r1
+    bl      f16_page
+    mov     r3, r0
+    pop     {r0, r1}
+    add     lr, r7, #T_EA
+    cmp     r3, #0
+    bne     2b
+    b       .Lleave
+
+.Lbatch:
+    ldr     r3, [RS, #S_OVR]
+    cbnz    r3, 2f
+    ldr     r1, [RS, #S_LEFT]
+    mov     r8, #0
+    cbz     r1, 3f
+    ldrb    r3, [r5, #C_INTR]
+    cbz     r3, 1f
+    ldr     r3, [r5, #C_FLAGS]
+    lsls    r3, r3, #22         /* IF */
+    bmi     3f
+1:  ldr     r2, [RS, #S_END]
+    subs    r2, r2, r4
+    ble     4f
+    lsrs    r3, r2, #3          /* (LONGEST) */
+    beq     .Lseam
+    cmp     r3, #BATCH
+    it      hi
+    movhi   r3, #BATCH
+    cmp     r3, r1
+    it      hi
+    movhi   r3, r1
+    mov     r8, r3
+    subs    r1, r1, r3
+    str     r1, [RS, #S_LEFT]
+    NEXT
+2:  movs    r3, #0              /* the end of a prefixed instruction */
+    str     r3, [RS, #S_OVR]
+    ldr     r8, [RS, #S_KEPT]
+    ldr     r9, [r6, #S_DS]
+    ldr     r10, [r6, #S_SS]
+    NEXT
+3:  ldr     r1, [RS, #S_CBASE]
+    subs    r0, r4, r1
+    b       .Lleave
+4:  ldr     r1, [RS, #S_CBASE]  /* on with the next page */
+    subs    r0, r4, r1
+    cmp     r0, #0x10000        /* (or the end of the segment) */
+    blo     .Lpage
+    b       .Lleave
+.Lseam:                         /* the last r2 bytes of the page: they and the next page's */
+    ldr     r3, [r11, #P_CODE]  /* first ones in one piece, for one instruction at a time */
+    cbz     r3, 1f              /* there already */
+    ldr     r1, [RS, #S_CBASE]
+    subs    r0, r4, r1
+    adds    r1, r0, r2
+    lsrs    r1, r1, #16
+    bne     .Lleave             /* the end of the segment */
+    ldr     r1, [r6, #S_CS]
+    add     r1, r1, r0
+    lsrs    r1, r1, #PAGE_BITS
+    adds    r1, r1, #1
+    cmp     r1, #PAGES
+    bhs     .Lleave
+    ldr     r12, [r11, r1, lsl #2]
+    cmp     r12, #0             /* not in the cache: maybe it needs none of it */
+    beq     .Lleave
+    add     r12, r12, r1, lsl #PAGE_BITS
+    ldr     r3, [RS, #S_END]
+    ldrd    r1, r3, [r3, #-8]
+    strd    r1, r3, [r11, #P_SEAM]
+    ldrd    r1, r3, [r12]
+    strd    r1, r3, [r11, #P_SEAM + 8]
+    add     r4, r11, #P_SEAM + 8
+    str     r4, [RS, #S_END]
+    subs    r4, r4, r2
+    subs    r1, r4, r0
+    str     r1, [RS, #S_CBASE]
+    movs    r1, #0              /* a jump leaves it */
+    movs    r3, #0
+    strd    r1, r3, [r11, #P_CODE]
+1:  ldr     r1, [RS, #S_LEFT]
+    subs    r1, r1, #1
+    str     r1, [RS, #S_LEFT]
+    mov     r8, #1
+    NEXT
+
+#else
 .Lrebase:                       /* a new CS, or outside the window: IP in r0 */
-    ldr     r1, [r6, #S_OVR]
+    ldr     r1, [RS, #S_OVR]
     cbz     r1, 1f
     movs    r1, #0
-    str     r1, [r6, #S_OVR]
-    ldr     r8, [r6, #S_KEPT]
+    str     r1, [RS, #S_OVR]
+    ldr     r8, [RS, #S_KEPT]
 1:  ldr     r1, [r6, #S_CS]
     rsbs    r2, r1, #0xA0000
     bls     .Lrebase_high
@@ -444,7 +725,7 @@ fast16_run:
     subs    r2, r2, #MARGIN
     bls     .Lleave
     add     r1, r1, r11
-    strd    r1, r2, [r6, #S_CBASE]
+    strd    r1, r2, [RS, #S_CBASE]
     cmp     r0, r2
     bhs     .Lleave
     adds    r4, r1, r0
@@ -452,7 +733,7 @@ fast16_run:
     ldr     r10, [r6, #S_SS]
     NEXT
 .Lrebase_high:                  /* code above conventional memory: drivers and */
-    ldr     r3, [r6, #S_UPPER]  /* programs in upper memory, ROM */
+    ldr     r3, [RS, #S_UPPER]  /* programs in upper memory, ROM */
     sub     r2, r1, #0xC0000
     cmp     r2, r3
     bhs     1f
@@ -466,7 +747,7 @@ fast16_run:
     b       .Lrebased
 1:
 #if FAST32
-    ldr     r2, [r6, #S_EXT]    /* in protected mode only: extended memory */
+    ldr     r2, [RS, #S_EXT]    /* in protected mode only: extended memory */
     cmp     r2, #0x10000
     bls     .Lleave
     subs    r2, r2, #0x10000
@@ -480,15 +761,15 @@ fast16_run:
 #endif
 
 .Lbatch:
-    ldr     r3, [r6, #S_OVR]
+    ldr     r3, [RS, #S_OVR]
     cbnz    r3, 2f
-    ldrd    r1, r2, [r6, #S_CBASE]
+    ldrd    r1, r2, [RS, #S_CBASE]
     subs    r0, r4, r1
-    ldr     r1, [r6, #S_LEFT]
+    ldr     r1, [RS, #S_LEFT]
 #if FAST16_JIT                  /* (a trace may have run more: r8 below -1) */
     adds    r1, r1, #1
     adds    r1, r1, r8
-    str     r1, [r6, #S_LEFT]
+    str     r1, [RS, #S_LEFT]
     mov     r8, #0
     ble     .Lleave
 #else
@@ -508,19 +789,20 @@ fast16_run:
     movhi   r8, #64
     movls   r8, r1
     sub     r1, r1, r8
-    str     r1, [r6, #S_LEFT]
+    str     r1, [RS, #S_LEFT]
     NEXT
 2:  movs    r3, #0              /* the end of a prefixed instruction */
-    str     r3, [r6, #S_OVR]
-    ldr     r8, [r6, #S_KEPT]
+    str     r3, [RS, #S_OVR]
+    ldr     r8, [RS, #S_KEPT]
     ldr     r9, [r6, #S_DS]
     ldr     r10, [r6, #S_SS]
 #if FAST16_JIT
-    ldr     r0, [r6, #S_RET]
+    ldr     r0, [RS, #S_RET]
     cmp     r0, #0
     bne.w   .Lj_stepped
 #endif
     NEXT
+#endif
 
 .Lfallback_m:                   /* the opcode, ModR/M and displacement are read */
     lsrs    r3, r1, #6
@@ -536,30 +818,30 @@ fast16_run:
 3:  subs    r4, r4, #1
 .Lfallback:                     /* the opcode is read */
     subs    r4, r4, #1
-    ldr     r3, [r6, #S_OVR]
+    ldr     r3, [RS, #S_OVR]
     cbz     r3, 1f
     movs    r3, #0
-    str     r3, [r6, #S_OVR]
-    ldr     r4, [r6, #S_START]
-    ldr     r8, [r6, #S_KEPT]
+    str     r3, [RS, #S_OVR]
+    ldr     r4, [RS, #S_START]
+    ldr     r8, [RS, #S_KEPT]
 #if FAST16_JIT
-    ldr     r0, [r6, #S_RET]
+    ldr     r0, [RS, #S_RET]
     cbz     r0, 1f
-    str     r3, [r6, #S_RET]
+    str     r3, [RS, #S_RET]
     bl      jit16_where
     add     r8, r8, r0, lsr #16
 #endif
-1:  ldr     r1, [r6, #S_CBASE]
+1:  ldr     r1, [RS, #S_CBASE]
     subs    r0, r4, r1
     add     r8, r8, #1          /* counted, not run */
 .Lleave:                        /* IP in r0 */
     str     r0, [r6, #S_IP]
     bl      .Lflags_out
-    ldr     r1, [r6, #S_OVR]
+    ldr     r1, [RS, #S_OVR]
     cbz     r1, 1f
-    ldr     r8, [r6, #S_KEPT]
+    ldr     r8, [RS, #S_KEPT]
 #if FAST16_JIT
-    ldr     r0, [r6, #S_RET]
+    ldr     r0, [RS, #S_RET]
     cbz     r0, 1f
     bl      jit16_where
     add     r8, r8, r0, lsr #16
@@ -570,8 +852,8 @@ fast16_run:
     it      lt
     movlt   r8, #0
 #endif
-    ldr     r0, [r6, #S_LIMIT]
-    ldr     r1, [r6, #S_LEFT]
+    ldr     r0, [RS, #S_LIMIT]
+    ldr     r1, [RS, #S_LEFT]
     subs    r0, r0, r1
     sub     r0, r0, r8
     add     sp, sp, #4
@@ -579,30 +861,60 @@ fast16_run:
     .ltorg
 
 /* ---- jumps ---- */
+#if F16_PAGED
+.Lgoto_seen:                    /* to IP r0 */
+.Lgoto_call:
+    ldr     r4, [RS, #S_CBASE]
 .Ltaken:                        /* r4 += r0 */
     adds    r4, r4, r0
-    ldrd    r1, r3, [r6, #S_CBASE]
+    ldrd    r1, r3, [r11, #P_CODE]
+    subs    r1, r4, r1
+    cmp     r1, r3
+    bhs     .Lwrap
+    NEXT
+.Lnext:
+    FETCH
+.Lwrap:                         /* another page, or near the end of this one */
+    ldr     r1, [RS, #S_CBASE]
+    subs    r0, r4, r1
+    uxth    r0, r0
+    b       .Lpage
+.Lnew_cs:                       /* CS = r2; the window is void */
+    ldr     r3, [RS, #S_SEGREGS]
+    strh    r2, [r3, #2]
+    lsls    r2, r2, #4
+    str     r2, [r6, #S_CS]
+    movs    r3, #0
+    str     r3, [r11, #P_WINDOW]
+    bx      lr
+#else
+.Ltaken:                        /* r4 += r0 */
+    adds    r4, r4, r0
+    ldrd    r1, r3, [RS, #S_CBASE]
     subs    r0, r4, r1
     cmp     r0, r3
     bhs     .Lwrap
-    ldr     r3, [r6, #S_ARMED]
+#if defined(NO_PAGING)
+    ldr     r3, [RS, #S_ARMED]
     cbnz    r3, .Lseen
+#endif
     NEXT
 .Lnext:
     FETCH
 .Lwrap:
     uxth    r0, r0
+#if defined(NO_PAGING)
 .Lgoto_seen:                    /* to IP r0; translated code may start there */
-    ldr     r3, [r6, #S_ARMED]
+    ldr     r3, [RS, #S_ARMED]
     cbz     r3, .Lgoto
 .Lseen:                         /* xlat_entry_map */
 #if FAST16_JIT
-    ldr     r1, [r6, #S_TABLE]
+    ldr     r1, [RS, #S_TABLE]
     cmp     r1, #0
     bne.w   .Lj_seen
 #endif
     ldr     r1, [r6, #S_CS]
-    ldr     r3, [r6, #S_ENTRIES]
+    ldr     r3, [RS, #S_ENTRIES]
     add     r1, r1, r0
     eor     r1, r1, r1, lsr #13
     ubfx    r2, r1, #3, #10
@@ -613,10 +925,10 @@ fast16_run:
     beq     .Lgoto
 .Lcut:
     movs    r2, #1
-    str     r2, [r6, #S_CUT]
+    str     r2, [RS, #S_CUT]
     b       .Lleave
 .Lgoto_call:                    /* a CALL to IP r0 */
-    ldr     r3, [r6, #S_ARMED]
+    ldr     r3, [RS, #S_ARMED]
     cbz     r3, .Lgoto
     lsls    r3, r3, #30
     bpl     .Lseen
@@ -627,20 +939,25 @@ fast16_run:
     ldr     r0, [r6, #S_IP]
     cmp     r3, #0
     bne     .Lcut
+#else
+.Lgoto_seen:                    /* (no translated code) */
+.Lgoto_call:
+#endif
 .Lgoto:
-    ldrd    r1, r3, [r6, #S_CBASE]
+    ldrd    r1, r3, [RS, #S_CBASE]
     cmp     r0, r3
     bhs     .Lrebase
     adds    r4, r1, r0
     NEXT
 .Lnew_cs:                       /* CS = r2; the window is void */
-    ldr     r3, [r6, #S_SEGREGS]
+    ldr     r3, [RS, #S_SEGREGS]
     strh    r2, [r3, #2]
     lsls    r2, r2, #4
     str     r2, [r6, #S_CS]
     movs    r3, #0
-    str     r3, [r6, #S_WINDOW]
+    str     r3, [RS, #S_WINDOW]
     bx      lr
+#endif
 
 /* ---- prefixes ---- */
 .Lp_es: ldr r9, [r6, #S_ES]
@@ -652,26 +969,31 @@ fast16_run:
 .Lp_ds: ldr r9, [r6, #S_DS]
 .Lprefix:
     mov     r10, r9
-    ldr     r3, [r6, #S_OVR]
+    ldr     r3, [RS, #S_OVR]
+#if F16_PAGED
+    cmp     r3, #0              /* (LONGEST) */
+    bne     .Lfallback
+#else
     cbnz    r3, 1f
+#endif
     subs    r3, r4, #1
-    str     r3, [r6, #S_START]
-    str     r8, [r6, #S_KEPT]
+    str     r3, [RS, #S_START]
+    str     r8, [RS, #S_KEPT]
     mov     r8, #0
     movs    r3, #1
-    str     r3, [r6, #S_OVR]
+    str     r3, [RS, #S_OVR]
 1:  ldrb    r2, [r4], #1
     ldr     pc, [r7, r2, lsl #2]
 
 .Lp_rep:                        /* F2, F3: strings here, anything else XRIP's */
-    ldr     r3, [r6, #S_OVR]
+    ldr     r3, [RS, #S_OVR]
     cbnz    r3, 1f
     subs    r3, r4, #1
-    str     r3, [r6, #S_START]
-    str     r8, [r6, #S_KEPT]
+    str     r3, [RS, #S_START]
+    str     r8, [RS, #S_KEPT]
     mov     r8, #0
     movs    r3, #1
-    str     r3, [r6, #S_OVR]
+    str     r3, [RS, #S_OVR]
 1:  mov     r12, r2
     ldrb    r2, [r4], #1
     and     r3, r2, #0xE7
@@ -698,11 +1020,11 @@ fast16_run:
     mov     r3, #256
     bl      f16_string
     cbnz    r0, 3f
-    ldr     r4, [r6, #S_START]  /* the rest after a look at the IRQs */
-    ldrd    r1, r2, [r6, #S_LEFT]
+    ldr     r4, [RS, #S_START]  /* the rest after a look at the IRQs */
+    ldrd    r1, r2, [RS, #S_LEFT]
     adds    r1, r1, r2
     movs    r2, #0
-    strd    r1, r2, [r6, #S_LEFT]
+    strd    r1, r2, [RS, #S_LEFT]
 3:  b       .Lstring_flags
 .Lo_string:                     /* CMPS, SCAS */
     movs    r3, #0
@@ -884,7 +1206,7 @@ fast16_run:
 
 /* XCHG */
 .Lm_86:
-    RD8     r12
+    RD8     r12, r3
     G8      r3, r2
     ldrb    r2, [r5, r3]
     strb    r12, [r5, r3]
@@ -899,7 +1221,7 @@ fast16_run:
     strb    r12, [r5, r3]
     NEXT_
 .Lm_87:
-    RD16    r12
+    RD16    r12, r3
     GREG    r3
     ldrh    r2, [r5, r3, lsl #2]
     strh    r12, [r5, r3, lsl #2]
@@ -946,7 +1268,7 @@ fast16_run:
     strh    r3, [r5, r0, lsl #2]
     NEXT
 .Lm_8a:
-    RD8     r12
+    RD8     r12, r3
     G8      r3, r2
     strb    r12, [r5, r3]
     NEXT
@@ -971,7 +1293,7 @@ fast16_run:
     GREG    r3
     cmp     r3, #5
     bhi.w   .Lfallback_m
-    ldr     r2, [r6, #S_SEGREGS]
+    ldr     r2, [RS, #S_SEGREGS]
     ldrh    r2, [r2, r3, lsl #1]
     WR16
     NEXT_
@@ -979,7 +1301,7 @@ fast16_run:
     GREG    r3
     cmp     r3, #5
     bhi.w   .Lfallback_m
-    ldr     r2, [r6, #S_SEGREGS]
+    ldr     r2, [RS, #S_SEGREGS]
     ldrh    r2, [r2, r3, lsl #1]
     EREG    r0
     strh    r2, [r5, r0, lsl #2]
@@ -1006,7 +1328,7 @@ fast16_run:
     lsrs    r2, r2, r3
     lsls    r2, r2, #31
     beq.w   .Lfallback_m
-    RD16    r12
+    RD16    r12, r3
     GREG    r1
     b       .Lload_seg
 .Lr_8e:
@@ -1019,7 +1341,7 @@ fast16_run:
     ldrh    r12, [r5, r2, lsl #2]
     mov     r1, r3
 .Lload_seg:                     /* selector r12 into register r1 */
-    ldr     r3, [r6, #S_SEGREGS]
+    ldr     r3, [RS, #S_SEGREGS]
     strh    r12, [r3, r1, lsl #1]
     add     r3, r6, r1, lsl #2
     lsl     r12, r12, #4
@@ -1044,7 +1366,7 @@ fast16_run:
 .Lo_push_cs:
 .Lo_push_ss:
 .Lo_push_ds:                    /* 06 0E 16 1E */
-    ldr     r3, [r6, #S_SEGREGS]
+    ldr     r3, [RS, #S_SEGREGS]
     lsrs    r2, r2, #3
     ldrh    r2, [r3, r2, lsl #1]
     b       .Lpush2
@@ -1179,15 +1501,15 @@ fast16_run:
 .macro INCDEC op, bits
     \op     r1, r3, r12
     mrs     r2, apsr
-    strd    r3, r12, [r6, #S_DST]
-    ldr     r12, [r6, #S_NZ]
+    strd    r3, r12, [RS, #S_DST]
+    ldr     r12, [RS, #S_NZ]
     bic     r2, r2, #0x20000000
     and     r12, r12, #0x20000000
     .if \bits == 8
     adds    r2, r2, #1
     .endif
     orr     r2, r2, r12
-    strd    r1, r2, [r6, #S_RES]
+    strd    r1, r2, [RS, #S_RES]
     lsrs    r2, r1, #(32 - \bits)
 .endm
 .Lo_inc:
@@ -1292,12 +1614,12 @@ fast16_run:
 /* ---- transfers ---- */
 .Lo_call:
     ldrh    r12, [r4], #2
-    ldr     r1, [r6, #S_CBASE]
+    ldr     r1, [RS, #S_CBASE]
     subs    r2, r4, r1
     add     r12, r12, r2
     uxth    r12, r12
 .Lcall_near:                    /* to r12 */
-    ldr     r1, [r6, #S_CBASE]
+    ldr     r1, [RS, #S_CBASE]
     subs    r2, r4, r1
     PUSH2
     mov     r0, r12
@@ -1321,10 +1643,10 @@ fast16_run:
 .Lo_callf:
     ldr     r12, [r4], #4
 .Lcall_far:                     /* to r12, CS:IP */
-    ldr     r3, [r6, #S_SEGREGS]
+    ldr     r3, [RS, #S_SEGREGS]
     ldrh    r2, [r3, #2]
     PUSH2
-    ldr     r1, [r6, #S_CBASE]
+    ldr     r1, [RS, #S_CBASE]
     subs    r2, r4, r1
     PUSH2
     lsr     r2, r12, #16
@@ -1347,7 +1669,7 @@ fast16_run:
     movs    r2, #0
 1:  POPV     r12                 /* IP */
     ldrh    r1, [r5, #C_SP]
-    ldr     r0, [r6, #S_STACK]
+    ldr     r0, [RS, #S_STACK]
     add     r0, r0, r1
     add     r1, r1, r2
     adds    r1, r1, #2
@@ -1363,7 +1685,7 @@ fast16_run:
 
 .macro JCC name, cond, more=0
 .Lo_\name:
-    ldr     r3, [r6, #S_NZ]
+    ldr     r3, [RS, #S_NZ]
     ldrsb   r0, [r4], #1
     msr     apsr_nzcvq, r3
     b\cond\().w .Ltaken
@@ -1386,7 +1708,7 @@ fast16_run:
     JCC     jle, le
     JCC     jg, gt
 .Lo_ja:
-    ldr     r3, [r6, #S_NZ]
+    ldr     r3, [RS, #S_NZ]
     ldrsb   r0, [r4], #1
     tst     r3, #0x60000000     /* C, Z */
     beq.w   .Ltaken
@@ -1394,7 +1716,7 @@ fast16_run:
 .Lo_jp:                         /* and JNP */
     ldrsb   r0, [r4], #1
 .Lparity_jump:                  /* condition bit 0 of r2, displacement r0 */
-    ldrd    r3, r1, [r6, #S_RES]
+    ldrd    r3, r1, [RS, #S_RES]
     tst     r1, #1
     ite     ne
     lsrne   r3, r3, #24
@@ -1422,7 +1744,7 @@ fast16_run:
     strh    r1, [r5, #C_CX]
     lsls    r1, r1, #16
     beq     1f
-    ldr     r3, [r6, #S_NZ]
+    ldr     r3, [RS, #S_NZ]
     eor     r3, r2, r3, lsr #30
     lsls    r3, r3, #31
     beq.w   .Ltaken
@@ -1441,7 +1763,7 @@ fast16_run:
     ldrsh   r0, [r4, #1]!
     adds    r4, r4, #2
     and     r3, r2, #15
-    ldr     r1, [r6, #S_NZ]
+    ldr     r1, [RS, #S_NZ]
     msr     apsr_nzcvq, r1
     tbb     [pc, r3]
 9:  .byte   (20f - 9b) / 2, (21f - 9b) / 2, (22f - 9b) / 2, (23f - 9b) / 2
@@ -1479,9 +1801,9 @@ fast16_run:
 
 /* ---- shifts and rotates: value r3, count r12 (0-31), r0 the place ---- */
 .macro KEEP_CV                  /* C and V from bits 1 and 0 of r3, the rest stays */
-    ldr     r1, [r6, #S_NZ]
+    ldr     r1, [RS, #S_NZ]
     bfi     r1, r3, #28, #2
-    str     r1, [r6, #S_NZ]
+    str     r1, [RS, #S_NZ]
 .endm
 .macro SHIFT bits, store
     cmp     r12, #0
@@ -1519,7 +1841,7 @@ fast16_run:
     b       89f
 82: cmp     r12, #1             /* RCL */
     bne     97f
-    ldr     r1, [r6, #S_NZ]
+    ldr     r1, [RS, #S_NZ]
     ubfx    r1, r1, #29, #1
     orr     r2, r1, r3, lsl #1
     lsrs    r1, r3, #(\bits - 1)
@@ -1529,7 +1851,7 @@ fast16_run:
     b       88f
 83: cmp     r12, #1             /* RCR */
     bne     98f
-    ldr     r1, [r6, #S_NZ]
+    ldr     r1, [RS, #S_NZ]
     ubfx    r1, r1, #29, #1
     lsls    r1, r1, #(\bits - 1)
     orr     r2, r1, r3, lsr #1
@@ -1567,7 +1889,7 @@ fast16_run:
     .else
     adds    r2, r2, #2
     .endif
-    strd    r1, r2, [r6, #S_RES]
+    strd    r1, r2, [RS, #S_RES]
     lsrs    r2, r1, #(32 - \bits)
     b       95f
 85: lsrs    r2, r3, r12         /* SHR: V = the sign, by one */
@@ -1592,7 +1914,7 @@ fast16_run:
     adds    r1, r1, #2
     .endif
     lsls    r3, r2, #(32 - \bits)
-    strd    r3, r1, [r6, #S_RES]
+    strd    r3, r1, [RS, #S_RES]
     b       95f
 96: mov     r2, r3
 95: \store
@@ -1699,7 +2021,7 @@ fast16_run:
     .else
     adds    r2, r2, #2
     .endif
-    strd    r1, r2, [r6, #S_RES]
+    strd    r1, r2, [RS, #S_RES]
     NEXT_
 85: .if \bits == 8              /* IMUL: only C and V */
     ldrsb   r2, [r5, #C_AX]
@@ -1818,19 +2140,19 @@ fast16_run:
     strh    r3, [r5, #C_DX]
     NEXT
 .Lo_clc:
-    ldr     r3, [r6, #S_NZ]
+    ldr     r3, [RS, #S_NZ]
     bic     r3, r3, #0x20000000
-    str     r3, [r6, #S_NZ]
+    str     r3, [RS, #S_NZ]
     NEXT
 .Lo_stc:
-    ldr     r3, [r6, #S_NZ]
+    ldr     r3, [RS, #S_NZ]
     orr     r3, r3, #0x20000000
-    str     r3, [r6, #S_NZ]
+    str     r3, [RS, #S_NZ]
     NEXT
 .Lo_cmc:
-    ldr     r3, [r6, #S_NZ]
+    ldr     r3, [RS, #S_NZ]
     eor     r3, r3, #0x20000000
-    str     r3, [r6, #S_NZ]
+    str     r3, [RS, #S_NZ]
     NEXT
 .Lo_cli:
     ldr     r3, [r5, #C_FLAGS]
@@ -1911,12 +2233,17 @@ fast16_run:
 .Lo_in_dx:
     ldrh    r0, [r5, #C_DX]
 1:  and     r1, r2, #1
-    ldr     r3, [r6, #S_CBASE]
+    ldr     r3, [RS, #S_CBASE]
     subs    r2, r4, r3
     bl      f16_in
     add     lr, r7, #T_EA
     cbnz    r0, 2f
+#if F16_PAGED                   /* guest code of its own changed the page */
+    ldr     r0, [r6, #S_IP]
+    b.w     .Lpage
+#else
     NEXT_
+#endif
 2:  ldr     r0, [r6, #S_IP]     /* a reset: the CPU is elsewhere */
     b.w     .Lleave
 .Lo_out_ib:
@@ -1925,26 +2252,32 @@ fast16_run:
 .Lo_out_dx:
     ldrh    r0, [r5, #C_DX]
 1:  and     r1, r2, #1
-    ldr     r3, [r6, #S_CBASE]
+    ldr     r3, [RS, #S_CBASE]
     subs    r2, r4, r3
     bl      f16_out
     add     lr, r7, #T_EA
     cmp     r0, #0
     bne     2b
+#if F16_PAGED
+    ldr     r0, [r6, #S_IP]
+    b.w     .Lpage
+#else
     NEXT_
+#endif
 
 /* ---- calls of the C side ---- */
 .macro HIGH ls, v               /* upper memory; 16-bit protected mode: extended memory */
+#if !F16_PAGED
     cmp     r0, #0xC0000        /* (video memory is a device) */
     blo     3f
     push    {r1, lr}
 #if FAST32
-    ldr     r1, [r6, #S_EXT]
+    ldr     r1, [RS, #S_EXT]
     sub     lr, r0, #0x100000
     cmp     lr, r1
     blo     2f
 #endif
-    ldr     r1, [r6, #S_UPPER]
+    ldr     r1, [RS, #S_UPPER]
     sub     lr, r0, #0xC0000
     cmp     lr, r1
     bhs     1f
@@ -1953,13 +2286,15 @@ fast16_run:
     cmp     lr, #EMS_BEHIND - EMS_FIRST + 0x1000
     blo     1f
 #endif
+#if defined(NO_PAGING)
     .ifc \v, r2                 /* as WR8 */
-    ldr     r1, [r6, #S_MAP]
+    ldr     r1, [RS, #S_MAP]
     lsr     lr, r0, #9
     ldrb    r1, [r1, lr]
     cmp     r1, #0
     bne     1f
     .endif
+#endif
 2:
 #if FAST32 && FAST16_JIT
     .ifc \v, r2                 /* not into the code of a trace of fast32 */
@@ -1975,6 +2310,7 @@ fast16_run:
     pop     {r1, pc}
 1:  pop     {r1, lr}
 3:
+#endif
 .endm
 .Lread8:                        /* r12 = [r0], the others stay */
     HIGH    ldrb, r12
@@ -2033,7 +2369,7 @@ f16_protected_ff:               /* CALL and JMP far, or anything else of FF */
     .global f16_protected_op
 f16_protected_op:               /* the operand's address in r0, IP after it */
     push    {r1, r2}
-    ldr     r3, [r6, #S_CBASE]
+    ldr     r3, [RS, #S_CBASE]
     subs    r3, r4, r3
     LENT_PROTECTED
     pop     {r1, r2}
@@ -2074,10 +2410,10 @@ f16_protected_sp:
     .thumb_func
     .global f16_wide
 f16_wide:
-    ldr     r3, [r6, #S_OVR]
+    ldr     r3, [RS, #S_OVR]
     cbnz    r3, 1f
     subs    r3, r4, #1
-    str     r3, [r6, #S_START]
+    str     r3, [RS, #S_START]
 1:  ldrb    r2, [r4], #1
     sub     r3, r2, #0x50
     cmp     r3, #0x10
@@ -2118,9 +2454,9 @@ f16_wide:
     cmp     r2, #0x61
     beq     .Lw_popad
 .Lw_fallback:                   /* nothing is done yet */
-    ldr     r3, [r6, #S_OVR]
+    ldr     r3, [RS, #S_OVR]
     cbnz    r3, 1f
-    ldr     r4, [r6, #S_START]
+    ldr     r4, [RS, #S_START]
     adds    r4, r4, #1
 1:  add     lr, r7, #T_EA
     b.w     .Lfallback
@@ -2180,7 +2516,7 @@ f16_wide_m:                     /* the operand at r0 */
     cmp     r2, #0x8C
     beq     .Lw_fallback
     sub     r3, r0, #0x100000   /* not from a device */
-    ldr     r12, [r6, #S_EXT]
+    ldr     r12, [RS, #S_EXT]
     cmp     r3, r12
     blo     1f
     cmp     r0, #LIMIT16
@@ -2254,12 +2590,12 @@ f16_wide_r:
     b       .Lw_flags
 11: orr     lr, r3, r12
     b       .Lw_logic
-12: ldr     r2, [r6, #S_NZ]
+12: ldr     r2, [RS, #S_NZ]
     msr     apsr_nzcvq, r2
     adcs    lr, r3, r12
     mrs     r2, apsr
     b       .Lw_flags
-13: ldr     r2, [r6, #S_NZ]
+13: ldr     r2, [RS, #S_NZ]
     eor     r2, r2, #0x20000000
     msr     apsr_nzcvq, r2
     sbcs    lr, r3, r12
@@ -2279,11 +2615,11 @@ f16_wide_r:
     eor     r2, r2, #0x20000000
 .Lw_flags:
     lsls    r3, r3, #16
-    str     r3, [r6, #S_DST]
+    str     r3, [RS, #S_DST]
     lsl     r12, r12, #16
     lsl     r3, lr, #16
-    str     r12, [r6, #S_SRC]
-    strd    r3, r2, [r6, #S_RES]
+    str     r12, [RS, #S_SRC]
+    strd    r3, r2, [RS, #S_RES]
     mov     r2, lr
 .Lw_put:                        /* r2 into the operand of r1, r0 */
     cmp     r1, #0xC0
@@ -2301,8 +2637,8 @@ f16_wide_r:
     ldrb    r3, [r6, #S_STACK32]
     cmp     r3, #0
     beq     .Lw_next
-    str     r1, [r6, #S_CUT]    /* another ESP: S_STACK is wrong */
-    ldr     r1, [r6, #S_CBASE]
+    str     r1, [RS, #S_CUT]    /* another ESP: S_STACK is wrong */
+    ldr     r1, [RS, #S_CBASE]
     subs    r0, r4, r1
     b.w     .Lleave
 .Lw_89:
@@ -2331,7 +2667,7 @@ f16_wide_r:
     ubfx    r3, r1, #3, #3
     cmp     r3, #5
     bhi     .Lw_fallback
-    ldr     r2, [r6, #S_SEGREGS]
+    ldr     r2, [RS, #S_SEGREGS]
     ldrh    r2, [r2, r3, lsl #1]
     b       .Lw_put
 .Lw_lea:                        /* as .Lm_8d */
@@ -2379,21 +2715,21 @@ f16_wide_r:
 2:  uxth    r0, r12             /* LAR */
     mov     r1, r3
     bl      f16_lar
-    ldr     r3, [r6, #S_NZ]
+    ldr     r3, [RS, #S_NZ]
     bfi     r3, r0, #30, #1
     b       6f
-4:  ldr     r3, [r6, #S_NZ]
+4:  ldr     r3, [RS, #S_NZ]
     bfi     r3, r12, #29, #1
-6:  str     r3, [r6, #S_NZ]
+6:  str     r3, [RS, #S_NZ]
     b       .Lw_next
 
 .Lw_pop:                        /* r12; r1 and r2 stay */
     ldrh    r3, [r5, #C_SP]
-    ldr     r0, [r6, #S_STACK]
+    ldr     r0, [RS, #S_STACK]
     add     r0, r0, r3
     adds    r3, r3, #4
     strh    r3, [r5, #C_SP]
-    ldr     r3, [r6, #S_EXT]
+    ldr     r3, [RS, #S_EXT]
     sub     r12, r0, #0x100000
     cmp     r12, r3
     bhs     1f
@@ -2405,13 +2741,13 @@ f16_wide_r:
     pop     {r1, r2, r3, pc}
 .Lw_push:                       /* r2 */
     ldrh    r0, [r5, #C_SP]
-    ldr     r3, [r6, #S_STACK]
+    ldr     r3, [RS, #S_STACK]
     subs    r0, r0, #4
     uxth    r0, r0
     strh    r0, [r5, #C_SP]
     add     r0, r0, r3
 .Lw_write:                      /* r2 to r0 */
-    ldr     r3, [r6, #S_EXT]
+    ldr     r3, [RS, #S_EXT]
     sub     r12, r0, #0x100000
     cmp     r12, r3
     bhs     1f
@@ -2439,9 +2775,9 @@ f16_address32:
     beq     4f
     cmp     r0, #0xF3
     bne     3f
-    ldr     r3, [r6, #S_OVR]
+    ldr     r3, [RS, #S_OVR]
     cbnz    r3, 3f
-    ldr     r3, [r6, #S_EXT]    /* 0: with paging, f32_step() does it */
+    ldr     r3, [RS, #S_EXT]    /* 0: with paging, f32_step() does it */
     cbz     r3, 3f
     adds    r3, r4, #1
     ldrb    r0, [r3], #1
@@ -2465,9 +2801,9 @@ f16_address32:
     mov     r4, r3
     NEXT
 1:  subs    r4, r4, #1          /* the rest after a look at the IRQs */
-    ldr     r1, [r6, #S_LEFT]
+    ldr     r1, [RS, #S_LEFT]
     add     r1, r1, r8
-    str     r1, [r6, #S_LEFT]
+    str     r1, [RS, #S_LEFT]
     mov     r8, #0
     NEXT
 4:  adds    r4, r4, #1
@@ -2484,7 +2820,7 @@ f16_protected_0f:
     and     r3, r2, #0xF7       /* A1, A9 */
     cmp     r3, #0xA1
     bne.w   .Lo_0f
-    ldr     r3, [r6, #S_CBASE]
+    ldr     r3, [RS, #S_CBASE]
     adds    r4, r4, #1
     subs    r3, r4, r3
     LENT_PROTECTED
@@ -2609,7 +2945,7 @@ f16_movzx_m:
     sub     r9, r11, #0x11000000
     mov     r11, #0x11000000
     add     r1, r1, r11
-    strd    r1, r2, [r6, #S_CBASE]
+    strd    r1, r2, [RS, #S_CBASE]
     str     r9, [r6, #S_DS]
     ldr     r7, =fast16_tables
     bx      lr
@@ -2683,7 +3019,7 @@ f16_movzx_m:
 9:  pop     {r4, pc}
 
 .Lj_seen:                       /* a jump of the interpreter to IP r0 */
-    ldr     r2, [r6, #S_OVR]
+    ldr     r2, [RS, #S_OVR]
     cbnz    r2, .Lj_no
     ldr     r1, [r6, #S_CS]     /* (no traces of code in upper memory) */
     cmp     r1, #0xA0000
@@ -2704,7 +3040,7 @@ f16_movzx_m:
     add     r12, r0, r1, lsl #12
     subs    r2, r2, #1
     adds    r2, r2, r3
-    ldrd    r1, r4, [r6, #S_TABLE]
+    ldrd    r1, r4, [RS, #S_TABLE]
     ands    r2, r2, r4
     add     r2, r1, r2, lsl #3
     .rept JIT16_PROBES
@@ -2743,22 +3079,22 @@ f16_movzx_m:
     str     lr, [r9, #S_RET]
     str     r8, [r9, #S_KEPT]
     bl      .Lj_out
-    ldr     r1, [r6, #S_CBASE]
+    ldr     r1, [RS, #S_CBASE]
     adds    r4, r1, r0
-    str     r4, [r6, #S_START]
+    str     r4, [RS, #S_START]
     movs    r3, #1
-    str     r3, [r6, #S_OVR]
+    str     r3, [RS, #S_OVR]
     mov     r8, #0
     add     lr, r7, #T_EA
     ldrb    r2, [r4], #1
     ldr     pc, [r7, r2, lsl #2]
 /* It is done; r3 = 0, r0 = the trace's return address */
 .Lj_stepped:
-    str     r3, [r6, #S_RET]
-    ldr     r1, [r6, #S_START]
+    str     r3, [RS, #S_RET]
+    ldr     r1, [RS, #S_START]
     cmp     r1, r4
     beq     1f
-    ldr     r1, [r6, #S_KILLED]
+    ldr     r1, [RS, #S_KILLED]
     cbnz    r1, 2f
     ldrd    r1, r2, [r6, #S_SS]
     ldrd    r3, r12, [r6, #S_KNOWN]
@@ -2777,33 +3113,33 @@ f16_movzx_m:
     beq     .Lj_in
     mov     r0, r12
     b       2f
-1:  ldr     r1, [r6, #S_KILLED]
+1:  ldr     r1, [RS, #S_KILLED]
     cmp     r1, #0
     bne     2f
     ldrb    r2, [r5, #C_INTR]   /* a REP string: the rest after a look at the IRQs */
-    ldr     r1, [r6, #S_LEFT]
+    ldr     r1, [RS, #S_LEFT]
     cbz     r2, 1f
     ldr     r2, [r5, #C_FLAGS]
     lsls    r2, r2, #22         /* IF */
     bmi     4f
 1:  subs    r1, r1, #1
     ble     4f
-    str     r1, [r6, #S_LEFT]
-    str     r0, [r6, #S_RET]
-    str     r8, [r6, #S_KEPT]
+    str     r1, [RS, #S_LEFT]
+    str     r0, [RS, #S_RET]
+    str     r8, [RS, #S_KEPT]
     movs    r3, #1
-    str     r3, [r6, #S_OVR]
+    str     r3, [RS, #S_OVR]
     mov     r8, #0
     add     lr, r7, #T_EA
     ldrb    r2, [r4], #1
     ldr     pc, [r7, r2, lsl #2]
 4:  bl      jit16_where
-    ldr     r1, [r6, #S_LEFT]
+    ldr     r1, [RS, #S_LEFT]
     add     r1, r1, r0, lsr #16
-    str     r1, [r6, #S_LEFT]
+    str     r1, [RS, #S_LEFT]
     b       3f
 2:  movs    r3, #0
-    str     r3, [r6, #S_KILLED]
+    str     r3, [RS, #S_KILLED]
     bl      jit16_where
     add     r8, r8, r0, lsr #16
 3:  add     lr, r7, #T_EA
@@ -3299,7 +3635,7 @@ f16_movzx_m:
 #endif
 
 .Lflags_out:                    /* into EFLAGS */
-    ldrd    r1, r3, [r6, #S_RES]
+    ldrd    r1, r3, [RS, #S_RES]
     ldr     r0, [r5, #C_FLAGS]
     movw    r2, #0x8D5
     bics    r0, r0, r2
@@ -3322,7 +3658,7 @@ f16_movzx_m:
     orr     r0, r0, r12, lsl #2 /* PF */
     tst     r3, #2
     bne     1f
-    ldrd    r2, r12, [r6, #S_DST]
+    ldrd    r2, r12, [RS, #S_DST]
     eors    r1, r1, r2
     eor     r1, r1, r12
     tst     r3, #1
@@ -3357,8 +3693,8 @@ f16_movzx_m:
     moveq   r2, #0x10000
     and     r3, r0, #0x10
     lsls    r3, r3, #16
-    strd    r2, r1, [r6, #S_RES]
-    strd    r3, r2, [r6, #S_DST]
+    strd    r2, r1, [RS, #S_RES]
+    strd    r3, r2, [RS, #S_DST]
     bx      lr
 
 #if FAST16_JIT && defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
@@ -3370,12 +3706,23 @@ f16_movzx_m:
     .size fast16_run, . - fast16_run
 
 /* ---- tables ---- */
-#if defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
-    .section .time_critical.fast16_tables, "a", %progbits
-#else
+#if !defined(__ARM_ARCH_8M_MAIN__)
     .data
+#elif defined(NO_PAGING)
+    .section .time_critical.fast16_tables, "a", %progbits
+#elif F16_PAGED
+    .section .fast16p.data, "aw", %progbits
+#else
+    .section .fast16d.data, "aw", %progbits
 #endif
+#if defined(NO_PAGING)
     .balign 4
+#else
+    .balign 256                 /* (fast16p_pages: at no multiple of it) */
+    .global fast16_state
+fast16_state:
+    .space  -S_F16
+#endif
     .global fast16_tables       /* f16_tables() changes some of it */
 .macro T l:vararg
     .irp x, \l
@@ -3485,6 +3832,13 @@ fast16_tables:
     .if . - fast16_tables - 4096
     .error "ea_tab"
     .endif
+#if F16_PAGED                   /* ega128_fast_t */
+    .global fast16p_map, fast16p_pages
+fast16p_map:
+    .space  PAGES + 24
+fast16p_pages:
+    .space  4 * PAGES
+#endif
 #if FAST32
 /* What f16_tables() changes for protected mode: { entry, real, protected };
  * from fast16_io on: without the I/O privilege there */
@@ -3531,7 +3885,7 @@ fast16_protected_end:
     .size fast16_protected, . - fast16_protected
 #endif
 /* without a register form */
-    .section .time_critical.fast16, "ax", %progbits
+    TEXT_SECTION
 .set .Lr_8d, .Lfallback_m
 .set .Lr_8f, .Lfallback_m
 .set .Lr_c4, .Lfallback_m

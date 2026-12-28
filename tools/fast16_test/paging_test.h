@@ -38,7 +38,12 @@ static bool paging_table_right(void)
         low = low && !EMS_WINDOW(at);
 #endif
         if (low) want[page] = (uint8_t)(slot + 1u);
+        /* what differs from the file is to be written */
+        if (page != INVALID_PAGE && !slot_dirty(slot) && !cache_pinned[slot] &&
+            memcmp(ram_pages + slot * EGA128_PAGE_SIZE, paging_file + at, EGA128_PAGE_SIZE)) return false;
     }
+    for (uint32_t page = 0; fast && page < EGA128_LOW_PAGES; ++page)
+        if (fast->delta[page] != (want[page] ? (uint32_t)(uintptr_t)ega128_map.cache + (want[page] - page) * EGA128_PAGE_SIZE : 0)) return false;
     return !memcmp(want, ega128_map.slot, sizeof(want));
 }
 
@@ -46,7 +51,7 @@ static void paging_start(uint32_t pages)
 {
     cache_pages = pages;
     ram_pages_size = pages * EGA128_PAGE_SIZE;
-    if (!ram_pages) ram_pages = malloc(RAM_PAGES_MAX_SIZE);
+    if (!ram_pages) ram_pages = aligned_alloc(EGA128_PAGE_SIZE, RAM_PAGES_MAX_SIZE);
     if (!paging_file) paging_file = calloc(1, EGA128_VIRTUAL_RAM_SIZE);
     if (!ega128_paging_init()) panic("paging init");
     memset(backing_valid, 0xFF, sizeof(backing_valid));

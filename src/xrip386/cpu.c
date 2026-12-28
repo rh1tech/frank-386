@@ -769,10 +769,10 @@ static __time_critical_func() inline uint16_t sbb16(uint16_t v1, uint16_t v2, ui
 #define op_sbb16() { res16 = sbb16(oper1, oper2, cf); }
 
 /* What only the interpreter loop runs (16-bit groups, 0F xx): beside it, so in flash
- * when fast16 has its place in SRAM. */
-#if FAST16 && defined(__ARM_ARCH_8M_MAIN__)
+ * when fast16 has its place in SRAM. (With guest-RAM paging fast16 is not always there.) */
+#if FAST16 && defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
 #define XRIP_LOOP_FN __attribute__((section(".xrip_cold")))
-#elif FAST16
+#elif FAST16 && defined(NO_PAGING)
 #define XRIP_LOOP_FN
 #else
 #define XRIP_LOOP_FN __time_critical_func()
@@ -1327,7 +1327,7 @@ static inline void xrip_irq_boundary(CPU *cpu, bool bridge)
 
 // The instruction loop. It has no setjmp of its own: a function with setjmp is compiled with
 // fewer optimizations, so that is in exec86() around it.
-#if FAST16 && defined(__ARM_ARCH_8M_MAIN__)
+#if FAST16 && defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
 /* fast16 has the SRAM: flash, above the first MiB. */
 #define XRIP_INTERPRETER_CODE __attribute__((section(".xrip_cold")))
 #elif defined(NO_PAGING) && defined(XRIP_MAIN_RAM) && XRIP_MAIN_RAM
