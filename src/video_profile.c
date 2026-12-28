@@ -75,6 +75,7 @@ uint32_t video_profile_tail_offset(void)
            (video_profile_has_6845() ? VIDEO_PROFILE_CODE_BYTES : 0u);
 }
 
+#if !defined(NO_PAGING)
 uint32_t video_profile_page_cache_size(void)
 {
     switch (video_adapter_profile) {
@@ -90,8 +91,9 @@ uint32_t video_profile_page_cache_size(void)
 
 uint32_t video_profile_page_cache_count(void)
 {
-    return video_profile_page_cache_size() >> 11;
+    return video_profile_page_cache_size() / EGA128_PAGE_SIZE;
 }
+#endif
 
 const char *video_profile_name(void)
 {

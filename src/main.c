@@ -2072,6 +2072,14 @@ static void show_stopped_start(void) {
 }
 #endif
 
+/* VGA512 needs QSPI guest RAM. The SRAM layout of VGA256 is the same;
+ * config.ini keeps the choice. */
+static void video_profile_without_vga512(void)
+{
+    if (video_profile_is_vga512() && !video_profile_vga512_available())
+        video_profile_set(VIDEO_ADAPTER_VGA256);
+}
+
 static bool init_hardware(void) {
 #if BOOT_WATCH
     show_stopped_start();
@@ -2467,9 +2475,7 @@ static bool init_hardware(void) {
         }
     }
 
-    /* The SRAM layout is the same; config.ini keeps the choice. */
-    if (video_profile_is_vga512() && !video_profile_vga512_available())
-        video_profile_set(VIDEO_ADAPTER_VGA256);
+    video_profile_without_vga512();
 
     return true;
 }
@@ -2486,6 +2492,7 @@ static bool init_emulator(void) {
     if (load_config_from_sd() != 0) {
         DBG_PRINT("Using default configuration\n");
     }
+    video_profile_without_vga512();     /* (the profile was read again) */
 
 #if defined(MIDI_GM_DLS)
     if (config_get_mpu401())

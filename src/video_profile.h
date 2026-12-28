@@ -48,8 +48,10 @@ void video_profile_set(VideoAdapterProfile profile);
 uint32_t video_profile_vram_size(void);
 /* The rest of gfx_buffer, behind the VRAM and the code of the profile. */
 uint32_t video_profile_tail_offset(void);
+#if !defined(NO_PAGING)
 uint32_t video_profile_page_cache_size(void);
 uint32_t video_profile_page_cache_count(void);
+#endif
 void video_profile_configure_memory(void);
 const char *video_profile_name(void);
 /* Names of any profile; an invalid number gives the default one. */
