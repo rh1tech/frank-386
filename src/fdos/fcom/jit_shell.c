@@ -234,9 +234,11 @@ static void say_stats(const struct jit_shell *shell)
         for (unsigned k = 62; k < 64u; ++k)
             if (counted(k))
                 say(shell, " %lX000-%lXFFF", (unsigned long)(counted(k) >> 16), (unsigned long)((counted(k) & 0xFFFFu) - 1u));
-        if (counted(60) >> 16)
-            say(shell, " (at %lX000)", (unsigned long)(counted(60) & 0xFFFFu));
         say(shell, "\n");
+        for (unsigned k = 115; k < 131u && counted(k + 2u); k += 4u)     /* the last touches: when, what, by whom, from where */
+            say(shell, "%s %lu.%lu s %lX %lX/%lX%s", k & 4u ? ";" : "touched:", (unsigned long)(counted(k) / 1000u), (unsigned long)(counted(k) / 100u % 10u),
+                (unsigned long)counted(k + 1u), (unsigned long)counted(k + 2u), (unsigned long)counted(k + 3u),
+                k & 4u || k + 4u >= 131u || !counted(k + 6u) ? "\n" : "");
     }
     if (counted(8))
         say(shell, "compiling %lu ms, %lu regions now, %lu dropped; JIT entries %lu, misses %lu\n", (unsigned long)counted(7),

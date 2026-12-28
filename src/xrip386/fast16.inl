@@ -395,6 +395,15 @@ static uint32_t fast16_stats_live(unsigned idx, unsigned *code)
     }
     if (idx >= 105u && idx < 113u)                  /* of INT 21h, by AH */
         return f16_top_calls(m->dos, 128, (idx - 105u) & 3u, idx >= 109u, code);
+#if F32_PAST_PAGES
+    if (idx >= 115u) {                              /* the last touches of past_pages.inl: when, what, from where; the last one first */
+        const uint32_t k = (idx - 115u) / 4u, many = past_stats.touched;
+        if (k >= many || k >= PAST_NOTES) return 0;
+        const uint32_t n = (many - 1u - k) % PAST_NOTES;
+        return idx % 4u == 3u ? (past_stats.note[n].us - s->start_us) / 1000u : idx % 4u == 0u ? PHYSICAL(past_stats.note[n].host) :
+               idx % 4u == 1u ? past_stats.note[n].pc : past_stats.note[n].lr;
+    }
+#endif
     uint64_t native = 0;
     switch (idx) {
         case 0: return (timer_hw->timerawl - s->start_us) / 1000u;

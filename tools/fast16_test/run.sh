@@ -30,7 +30,7 @@ if [[ "${1:-}" == --jit || "${1:-}" == --jit32 ]]; then
     [[ "$1" == --jit ]] || {
         sources[0]=fast32_test.c; out="$out-jit32"
         flags+=(-DF32_PAST_PAGES=1 -DF32_PAST_CACHE=1 -DPAST_LEAST=1u -DPAST_WORTH=1 -DPAST_PAGE=0 -DPAST_GAP=0 -DPAST_SAMPLES=1u -DPAST_ROUND=20000u -DPAST_FILL=0u
-            -DPAST_WAIT=0u -DPAST_WAIT_MAX=0u -DPAST_LOOK=0u -DPAST_LOOKS=4u -DPAST_TIME=0u -DPAST_TIME_ANEW=0u      # (in no time)
+            -DPAST_WAIT=0u -DPAST_WAIT_MAX=0u -DPAST_LOOK=0u -DPAST_LOOKS=4u -DPAST_TIME=0u -DPAST_TIME_ANEW=0u -DPAST_BACK=0u -DPAST_SHORT=250000u -DPAST_AGO=4000000u      # (in no time)
             -DJIT32_TEST_LEAVES=3u)
     }
     shift

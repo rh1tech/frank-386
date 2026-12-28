@@ -223,7 +223,11 @@ static __attribute__((noinline)) struct f32p_piece *f32p_new_piece(uint32_t offs
     if (!host) return NULL;
 #if F32_PAST_PAGES
     if (PHYSICAL(host) != (uint32_t)(host - fast_memory)) {     /* no code there */
+        const unsigned n = past_count;
+        past_when = timer_hw->timerawl;
         past_end();
+        f32p_bar(PHYSICAL(host));
+        f32p_past_leaves(n);
         host = f32p_page(page, &writable);
     }
 #endif
