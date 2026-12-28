@@ -12,44 +12,50 @@
  */
 #include <string.h>
 #include "wincore.h"
+#include "past.h"
 
 /* ---------------------------------------------------------------- ROPs */
 
-static uint8_t rop3_generic(int rop, uint8_t p, uint8_t s, uint8_t d)
+static uint32_t rop3_generic(int rop, uint32_t p, uint32_t s, uint32_t d)
 {
-    uint8_t r = 0;
+    uint32_t r = 0;
     for (int k = 0; k < 8; k++) {
         if (!(rop & (1 << k)))
             continue;
-        uint8_t m = (uint8_t)(((k & 4) ? p : ~p) & ((k & 2) ? s : ~s) & ((k & 1) ? d : ~d));
-        r |= m;
+        r |= ((k & 4) ? p : ~p) & ((k & 2) ? s : ~s) & ((k & 1) ? d : ~d);
     }
     return r;
 }
 
-static inline uint8_t rop3_px(int rop, uint8_t p, uint8_t s, uint8_t d)
+/* On as many bits as there are: four pixels of 8 bits as well. */
+static inline uint32_t rop3_bits(int rop, uint32_t p, uint32_t s, uint32_t d)
 {
     switch (rop) {
     case 0x00: return 0;
-    case 0xFF: return 0xFF;
+    case 0xFF: return 0xFFFFFFFFu;
     case 0xCC: return s;
-    case 0x33: return (uint8_t)~s;
+    case 0x33: return ~s;
     case 0xF0: return p;
-    case 0x0F: return (uint8_t)~p;
+    case 0x0F: return ~p;
     case 0xAA: return d;
-    case 0x55: return (uint8_t)~d;
+    case 0x55: return ~d;
     case 0x5A: return p ^ d;
     case 0x66: return s ^ d;
     case 0x88: return s & d;
     case 0xEE: return s | d;
     case 0xC0: return p & s;
-    case 0xBB: return (uint8_t)(~s | d);
-    case 0x44: return (uint8_t)(s & ~d);
-    case 0x11: return (uint8_t)~(s | d);
-    case 0xE2: return (uint8_t)((s & p) | (~s & d));   /* DSPDxax */
-    case 0xB8: return (uint8_t)((s & d) | (~s & p));   /* PSDPxax */
+    case 0xBB: return ~s | d;
+    case 0x44: return s & ~d;
+    case 0x11: return ~(s | d);
+    case 0xE2: return (s & p) | (~s & d);   /* DSPDxax */
+    case 0xB8: return (s & d) | (~s & p);   /* PSDPxax */
     default:   return rop3_generic(rop, p, s, d);
     }
+}
+
+static inline uint8_t rop3_px(int rop, uint8_t p, uint8_t s, uint8_t d)
+{
+    return (uint8_t)rop3_bits(rop, p, s, d);
 }
 
 /* ROP2 (pen P, dest D) as the equivalent ROP3 that ignores S. */
@@ -113,11 +119,21 @@ uint8_t dib_get_pixel(const wsurf *s, int x, int y)
     return px_get(s, x, y);
 }
 
+/* IntersectRect, without the way there: for every glyph and line */
+static inline int common(RECT *out, const RECT *a, const RECT *b)
+{
+    out->left = a->left > b->left ? a->left : b->left;
+    out->top = a->top > b->top ? a->top : b->top;
+    out->right = a->right < b->right ? a->right : b->right;
+    out->bottom = a->bottom < b->bottom ? a->bottom : b->bottom;
+    return out->left < out->right && out->top < out->bottom;
+}
+
 /* Surface bounds and clip list intersected with rc, one rect at a time. */
 static int clip_next(const wsurf *s, const wclip *c, int *i, const RECT *rc, RECT *out)
 {
     RECT surf = { 0, 0, s->width, s->height }, a;
-    if (!IntersectRect(&a, rc, &surf))
+    if (!common(&a, rc, &surf))
         return 0;
     if (!c) {
         if (*i)
@@ -127,7 +143,7 @@ static int clip_next(const wsurf *s, const wclip *c, int *i, const RECT *rc, REC
         return 1;
     }
     while (*i < c->n) {
-        if (IntersectRect(out, &a, &c->r[(*i)++]))
+        if (common(out, &a, &c->r[(*i)++]))
             return 1;
     }
     return 0;
@@ -155,6 +171,107 @@ void dib_set_pixel(wsurf *s, const wclip *c, int x, int y, uint8_t color, int ro
     px_put(s, x, y, s->bpp == 1 ? (v & 1) : v);
 }
 
+/* ---------------------------------------------------------------- the screen */
+
+/* The display driver that shows each part of the screen as soon as it is
+ * drawn, while its pixels are at hand. Its flush, afterwards, would read all
+ * of them back from the surface in PSRAM. */
+static const win_display_driver *showing;
+
+void dib_show(const wsurf *s)
+{
+    const win_display_driver *d = win_sys.disp;
+    showing = s == &win_sys.screen && !win_sys.screen_real && d && d->ddi_version >= 4 && d->fill && d->put ? d : NULL;
+}
+
+int dib_show_end(void)
+{
+    int was = showing != NULL;
+    showing = NULL;
+    return was;
+}
+
+/* ---------------------------------------------------------------- rows of 8 bpp */
+
+#define PAST_WORTH 8192         /* pixels: more than stays in the cache */
+
+/* n pixels: v[k] where the address ends in k */
+static void row_fill(uint8_t *d, int n, const uint32_t v[2], int past)
+{
+    const uint8_t *b = (const uint8_t *)v;
+    for (; n && ((uintptr_t)d & 7u); n--, d++)
+        *d = b[(uintptr_t)d & 7u];
+    int k = past ? (int)past_pattern(d, v, (uint32_t)n) : 0;
+    for (d += k, n -= k; n >= 8; n -= 8, d += 8)
+        memcpy(d, v, 8);
+    for (; n; n--, d++)
+        *d = b[(uintptr_t)d & 7u];
+}
+
+/* (The rows may overlap.) */
+static void row_copy(uint8_t *d, const uint8_t *s, int n, int past)
+{
+    if (past && n >= 16 && (s + n <= d || d + n <= s)) {
+        int k = (int)(-(uintptr_t)d & 7u);
+        for (int i = 0; i < k; i++)
+            d[i] = s[i];
+        k += (int)past_copy(d + k, s + k, (uint32_t)(n - k));
+        d += k;
+        s += k;
+        n -= k;
+    }
+    memmove(d, s, (size_t)n);
+}
+
+/* d = rop(p, s, d), rows that do not overlap; s NULL: the rop has no S */
+static void row_rop(uint8_t *d, const uint8_t *s, int n, uint32_t p, int rop)
+{
+    static const uint8_t none[4];
+    const int step = s ? 4 : 0;
+    if (!s)
+        s = none;
+#define ROW(expr) \
+    do { \
+        for (; n >= 4; n -= 4, d += 4, s += step) { \
+            uint32_t S, D; \
+            memcpy(&S, s, 4); \
+            memcpy(&D, d, 4); \
+            D = (expr); \
+            memcpy(d, &D, 4); \
+        } \
+    } while (0)
+    switch (rop) {
+    case 0x88: ROW(S & D); break;
+    case 0xEE: ROW(S | D); break;
+    case 0x66: ROW(S ^ D); break;
+    case 0xBB: ROW(~S | D); break;
+    case 0x55: ROW(~D); break;
+    case 0x5A: ROW(p ^ D); break;
+    default:   ROW(rop3_bits(rop, p, S, D)); break;
+    }
+#undef ROW
+    for (int i = 0; i < n; i++)
+        d[i] = rop3_px(rop, (uint8_t)p, step ? s[i] : 0, d[i]);
+}
+
+/* n pixels (at most 64) of a 1 bpp row from x on in two colours; out has
+ * room for 8 more */
+static void row_expand(const uint8_t *row, int x, int n, uint8_t one, uint8_t zero, uint8_t *out)
+{
+    const uint32_t all = zero * 0x01010101u, diff = (uint32_t)(one ^ zero) * 0x01010101u;
+    static const uint32_t nibble[16] = {        /* bit 3: the first byte */
+        0x00000000u, 0xFF000000u, 0x00FF0000u, 0xFFFF0000u, 0x0000FF00u, 0xFF00FF00u, 0x00FFFF00u, 0xFFFFFF00u,
+        0x000000FFu, 0xFF0000FFu, 0x00FF00FFu, 0xFFFF00FFu, 0x0000FFFFu, 0xFF00FFFFu, 0x00FFFFFFu, 0xFFFFFFFFu,
+    };
+    const int shift = x & 7, last = (x + n - 1) >> 3;
+    for (int k = x >> 3; n > 0; k++, n -= 8, out += 8) {
+        unsigned b = (unsigned)row[k] << 8 | (shift && k < last ? row[k + 1] : 0u);
+        b = b >> (8 - shift) & 0xFFu;
+        const uint32_t v[2] = { (nibble[b >> 4] & diff) ^ all, (nibble[b & 15u] & diff) ^ all };
+        memcpy(out, v, 8);
+    }
+}
+
 /* ---------------------------------------------------------------- fills */
 
 static void fill_span(wsurf *s, int y, int x0, int x1, const wfill *f, int rop)
@@ -166,23 +283,11 @@ static void fill_span(wsurf *s, int y, int x0, int x1, const wfill *f, int rop)
     uint8_t p = up && f->kind == WFILL_SOLID ? f->solid : 0;
 
     if (s->bpp == 8 && solid) {
-        uint8_t *row = s->bits + y * s->pitch;
-        if (!ud) {
-            memset(row + x0, rop3_px(rop, p, 0, 0), (size_t)(x1 - x0));
-            return;
-        }
-        if (rop == 0x55) {
-            for (int x = x0; x < x1; x++)
-                row[x] = (uint8_t)~row[x];
-            return;
-        }
-        if (rop == 0x5A) {
-            for (int x = x0; x < x1; x++)
-                row[x] ^= p;
-            return;
-        }
-        for (int x = x0; x < x1; x++)
-            row[x] = rop3_px(rop, p, 0, row[x]);
+        uint8_t *row = s->bits + y * s->pitch + x0;
+        if (!ud)
+            memset(row, rop3_px(rop, p, 0, 0), (size_t)(x1 - x0));
+        else
+            row_rop(row, NULL, x1 - x0, p * 0x01010101u, rop);
         return;
     }
     for (int x = x0; x < x1; x++) {
@@ -203,11 +308,35 @@ void dib_fill_rect(wsurf *s, const wclip *c, const RECT *rc, const wfill *f, int
         f = &none;
     if (f->kind == WFILL_NONE && rop_uses_pat(rop3))
         return;
+    /* what is there does not matter: one colour, or 8 pixels over and over */
+    int up = rop_uses_pat(rop3);
+    int whole = s->bpp == 8 && !rop_uses_dst(rop3) &&
+                (!up || f->kind == WFILL_SOLID || (f->kind == WFILL_PATTERN && !f->masked));
+    int one = !up || f->kind == WFILL_SOLID;
+    uint8_t v = whole && one ? rop3_px(rop3, up ? f->solid : 0, 0, 0) : 0;
     RECT r;
     int i = 0;
-    while (clip_next(s, c, &i, rc, &r))
-        for (int y = r.top; y < r.bottom; y++)
-            fill_span(s, y, r.left, r.right, f, rop3);
+    while (clip_next(s, c, &i, rc, &r)) {
+        int past = showing || (r.right - r.left) * (r.bottom - r.top) >= PAST_WORTH;
+        uint32_t w[2] = { v * 0x01010101u, v * 0x01010101u };
+        for (int y = r.top; y < r.bottom; y++) {
+            uint8_t *row = s->bits + y * s->pitch;
+            if (whole) {
+                if (!one)
+                    for (int x = 0; x < 8; x++) {
+                        int draw;
+                        ((uint8_t *)w)[(uintptr_t)(row + x) & 7u] = rop3_px(rop3, fill_px(f, x, y, &draw), 0, 0);
+                    }
+                row_fill(row + r.left, r.right - r.left, w, past);
+            } else {
+                fill_span(s, y, r.left, r.right, f, rop3);
+            }
+            if (showing && !(whole && one))
+                showing->put(r.left, y, r.right - r.left, row + r.left);
+        }
+        if (showing && whole && one)
+            showing->fill(r.left, r.top, r.right, r.bottom, v);
+    }
 }
 
 void dib_hline(wsurf *s, const wclip *c, int x0, int x1, int y, uint8_t color, int rop2)
@@ -313,14 +442,39 @@ static inline uint8_t src_px(const srcmap *m, int x, int y)
 }
 
 static void blit_span(wsurf *d, int y, int x0, int x1, const srcmap *m, int ox, int oy,
-                      const wfill *pat, int rop, int backwards)
+                      const wfill *pat, int rop, int backwards, int past)
 {
     int up = rop_uses_pat(rop), ud = rop_uses_dst(rop), us = rop_uses_src(rop);
     int mono = d->bpp == 1;
+    int same_row = !oy && m->s->bits == d->bits;
+    uint8_t *row = d->bits + y * d->pitch + x0;
 
-    if (rop == 0xCC && m->conv == 0 && d->bpp == 8) {
-        memmove(d->bits + y * d->pitch + x0,
-                m->s->bits + (y + oy) * m->s->pitch + x0 + ox, (size_t)(x1 - x0));
+    if (d->bpp == 8 && m->conv != 2 && (!same_row || rop == 0xCC) && (!up || pat->kind == WFILL_SOLID)) {
+        const uint8_t *src = m->s->bits + (y + oy) * m->s->pitch;
+        const uint32_t p = up ? pat->solid * 0x01010101u : 0u;
+        if (!m->conv) {
+            src += x0 + ox;
+            if (rop == 0xCC)
+                row_copy(row, src, x1 - x0, past);
+            else
+                row_rop(row, src, x1 - x0, p, rop);
+            if (showing)
+                showing->put(x0, y, x1 - x0, rop == 0xCC && !same_row ? src : row);
+            return;
+        }
+        for (int n; x0 < x1; x0 += n, row += n) {       /* (to whole groups of 8 on the screen) */
+            uint8_t px[64 + 8];
+            n = 64 - (x0 & 7);
+            if (n > x1 - x0)
+                n = x1 - x0;
+            row_expand(src, x0 + ox, n, m->bk, m->fg, px);
+            if (rop == 0xCC)
+                row_copy(row, px, n, past);
+            else
+                row_rop(row, px, n, p, rop);
+            if (showing)
+                showing->put(x0, y, n, rop == 0xCC ? px : row);
+        }
         return;
     }
     int step = backwards ? -1 : 1;
@@ -335,6 +489,8 @@ static void blit_span(wsurf *d, int y, int x0, int x1, const srcmap *m, int ox, 
         uint8_t v = rop3_px(rop, pv, sv, dv);
         px_put(d, x, y, mono ? (v & 1) : v);
     }
+    if (showing)
+        showing->put(x0, y, x1 - x0, row);
 }
 
 void dib_blit(wsurf *d, const wclip *c, int dx, int dy, int w, int h,
@@ -369,13 +525,14 @@ void dib_blit(wsurf *d, const wclip *c, int dx, int dy, int w, int h,
     int ox = sx - dx, oy = sy - dy;
     RECT rc = { dx, dy, dx + w, dy + h }, r;
     int same = s->bits == d->bits;
+    int past = showing || w * h >= PAST_WORTH;
 
     if (!same) {
         int i = 0;
         while (clip_next(d, c, &i, &rc, &r))
             for (int y = r.top; y < r.bottom; y++) {
                 pointer_time(y);
-                blit_span(d, y, r.left, r.right, &m, ox, oy, pat, rop3, 0);
+                blit_span(d, y, r.left, r.right, &m, ox, oy, pat, rop3, 0, past);
             }
         return;
     }
@@ -398,7 +555,7 @@ void dib_blit(wsurf *d, const wclip *c, int dx, int dy, int w, int h,
         for (int k = 0; k < n; k++) {
             if (y < parts[k].top || y >= parts[k].bottom)
                 continue;
-            blit_span(d, y, parts[k].left, parts[k].right, &m, ox, oy, pat, rop3, right_left);
+            blit_span(d, y, parts[k].left, parts[k].right, &m, ox, oy, pat, rop3, right_left, past);
         }
     }
 }
@@ -451,17 +608,20 @@ void dib_stretch(wsurf *d, const wclip *c, int dx, int dy, int dw, int dh,
                 uint8_t v = rop3_px(rop3, pv, src_px(&m, sxx, syy), ud ? px_get(d, x, y) : 0);
                 px_put(d, x, y, mono ? (v & 1) : v);
             }
+            if (showing)
+                showing->put(r.left, y, r.right - r.left, d->bits + y * d->pitch + r.left);
         }
     }
 }
 
 /* ---------------------------------------------------------------- glyphs */
 
-/* A glyph of w x h pixels, rows of pitch bytes (the leftmost pixel bit
- * 7), each pixel scale x scale on the surface, at (x, y); slanted (base >
+/* A glyph of w x h pixels, its bytes (the leftmost pixel bit 7) next apart
+ * in a row, the rows pitch, each pixel scale x scale on the surface, at
+ * (x, y); slanted (base >
  * y: italic) the rows above the base line moved right a pixel for every
  * three up, those below it left. */
-void dib_glyph(wsurf *s, const wclip *c, int x, int y, const uint8_t *rows, int pitch,
+void dib_glyph(wsurf *s, const wclip *c, int x, int y, const uint8_t *rows, int pitch, int next,
                int w, int h, int scale, int base, uint8_t color)
 {
     int W = w * scale, H = h * scale, lean = base > y ? H / 3 + 1 : 0;
@@ -472,12 +632,26 @@ void dib_glyph(wsurf *s, const wclip *c, int x, int y, const uint8_t *rows, int 
         for (int yy = r.top; yy < r.bottom; yy++) {
             const uint8_t *row = rows + (yy - y) / scale * pitch;
             int shift = lean ? (base - yy) / 3 : 0;
+            if (scale == 1 && s->bpp == 8) {    /* its bits, not all pixels of the cell */
+                uint8_t *px = s->bits + yy * s->pitch + x + shift;
+                int from = r.left - x - shift, to = r.right - x - shift;
+                if (from < 0) from = 0;
+                if (to > w) to = w;
+                for (int k = from >> 3; k << 3 < to; k++) {
+                    unsigned b = row[k * next];
+                    if (from > k << 3) b &= 0xFFu >> (from & 7);
+                    if (to < (k + 1) << 3) b &= 0xFF00u >> (to & 7);
+                    for (b <<= 24; b; b &= 0x7FFFFFFFu >> __builtin_clz(b))
+                        px[(k << 3) + __builtin_clz(b)] = v;
+                }
+                continue;
+            }
             for (int xx = r.left; xx < r.right; xx++) {
                 int sx = xx - x - shift;
                 if (sx < 0 || sx >= W)
                     continue;
                 sx /= scale;
-                if (row[sx >> 3] & (0x80u >> (sx & 7)))
+                if (row[(sx >> 3) * next] & (0x80u >> (sx & 7)))
                     px_put(s, xx, yy, v);
             }
         }
@@ -495,8 +669,18 @@ void dib_glyph8(wsurf *s, const wclip *c, int x, int y, const uint8_t *rows,
             unsigned bits = (unsigned)(rows[yy - y] >> skip_left) & ((1u << w) - 1u);
             if (bold)
                 bits |= bits << 1;
+            if (r.left > x)
+                bits &= ~0u << (r.left - x);
+            if (r.right - x < 32)
+                bits &= (1u << (r.right - x)) - 1u;
             if (!bits)
                 continue;
+            if (s->bpp == 8) {
+                uint8_t *px = s->bits + yy * s->pitch + x;
+                for (; bits; bits &= bits - 1u)
+                    px[__builtin_ctz(bits)] = v;
+                continue;
+            }
             for (int xx = r.left; xx < r.right; xx++)
                 if (bits & (1u << (xx - x)))
                     px_put(s, xx, yy, v);

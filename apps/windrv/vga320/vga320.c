@@ -253,6 +253,7 @@ const win_display_driver win_disp_vga320 = {
     WINDDI_VERSION, "VGA320", vga320_enable, vga320_disable,
     vga320_surface, vga320_set_palette, vga320_flush,
     "VGA 320x240 256 colours (VGA320.DRV)", 256,
+    NULL, NULL,
 };
 
 #ifndef VGA320_HOST_TEST

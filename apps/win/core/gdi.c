@@ -2102,12 +2102,13 @@ void gdi_begin_draw(wdc *dc, const RECT *b)
 
 void gdi_end_draw(wdc *dc, const RECT *b)
 {
+    int shown = dib_show_end();
     if (!dc->is_screen)
         return;
     RECT r;
     RECT scr = { 0, 0, win_sys.screen.width, win_sys.screen.height };
     if (IntersectRect(&r, b, &scr) && IntersectRect(&r, &r, &dc_eff(dc)->box)) {
-        if (win_sys.disp && win_sys.disp->flush && !win_sys.screen_real)
+        if (!shown && win_sys.disp && win_sys.disp->flush && !win_sys.screen_real)
             win_sys.disp->flush(r.left, r.top, r.right, r.bottom);
         if (gdi_overlay_hook)
             gdi_overlay_hook(dc->hwnd, &r);
@@ -2450,6 +2451,8 @@ static void draw_shape(wdc *dc, RECT box, int ew, int eh)
     const wclip *c = gdi_dc_clip(dc, &cl);
     int dashed = has_pen && pw == 1 && p->style >= PS_DASH && p->style <= PS_DASHDOTDOT;
 
+    if (!dashed)
+        dib_show(dc->surf);
     for (int y = box.top; y < box.bottom; y++) {
         int ol, orr, il = 0, ir = -1;
         if (!shape_row(box.left, box.top, box.right, box.bottom, ew, eh, y, &ol, &orr))
@@ -2884,6 +2887,7 @@ int WINAPI FillRect(HDC h, const RECT *rc, HBRUSH br)
     wfill f;
     gdi_realize_brush(dc, br, &f);
     gdi_begin_draw(dc, &r);
+    dib_show(dc->surf);
     fill_rect_dev(dc, &r, &f, 0xF0);
     gdi_end_draw(dc, &r);
     return 1;
@@ -2907,6 +2911,7 @@ int WINAPI FrameRect(HDC h, const RECT *rc, HBRUSH br)
         { r.left, r.top + 1, r.left + 1, r.bottom - 1 },
         { r.right - 1, r.top + 1, r.right, r.bottom - 1 },
     };
+    dib_show(dc->surf);
     for (int i = 0; i < 4; i++)
         fill_rect_dev(dc, &e[i], &f, 0xF0);
     gdi_end_draw(dc, &r);
@@ -2926,6 +2931,7 @@ void WINAPI InvertRect(HDC h, const RECT *rc)
     RECT r = *rc;
     lp_rect(dc, &r);
     gdi_begin_draw(dc, &r);
+    dib_show(dc->surf);
     fill_rect_dev(dc, &r, NULL, 0x55);
     gdi_end_draw(dc, &r);
 }
@@ -2955,6 +2961,7 @@ void WINAPI DrawFocusRect(HDC h, const RECT *rc)
         { r.left, r.top + 1, r.left + 1, r.bottom - 1 },
         { r.right - 1, r.top + 1, r.right, r.bottom - 1 },
     };
+    dib_show(dc->surf);
     for (int i = 0; i < 4; i++)
         fill_rect_dev(dc, &e[i], &f, 0x5A);
     gdi_end_draw(dc, &r);
@@ -2970,6 +2977,7 @@ BOOL WINAPI PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
     wfill f;
     gdi_realize_brush(dc, dc->brush, &f);
     gdi_begin_draw(dc, &r);
+    dib_show(dc->surf);
     fill_rect_dev(dc, &r, &f, (int)((rop >> 16) & 0xFF));
     gdi_end_draw(dc, &r);
     return TRUE;
@@ -3019,6 +3027,7 @@ BOOL WINAPI BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, D
         RECT sb = { sx, sy, sx + w, sy + h };
         cursor_exclude(&sb);
     }
+    dib_show(d->surf);
     dib_blit(d->surf, gdi_dc_clip(d, &cl), x, y, w, h, need_src ? s->surf : NULL,
              sx, sy, &f, r3, fg, bk);
     if (src_screen)
@@ -3060,6 +3069,7 @@ BOOL WINAPI StretchBlt(HDC hd, int x, int y, int w, int h,
     blt_colors(d, s, &fg, &bk);
     wclip cl;
     gdi_begin_draw(d, &b);
+    dib_show(d->surf);
     dib_stretch(d->surf, gdi_dc_clip(d, &cl), x, y, w, h, s->surf, sx, sy, sw, sh,
                 &f, (int)((rop >> 16) & 0xFF), fg, bk);
     gdi_end_draw(d, &b);

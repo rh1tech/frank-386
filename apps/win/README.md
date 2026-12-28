@@ -1490,7 +1490,10 @@ Identical sources give identical files only with the same compiler, Pico SDK
 and build type. The scripts fix the build type (MinSizeRel) and take the SDK
 2.2.0 and the Arm GNU Toolchain 14_2_Rel1 of the Pico VS Code extension (or
 `PICO_SDK_PATH` / `PICO_TOOLCHAIN_PATH`); they end with the compiler, the SDK
-and a SHA-256 of every file, so two builds can be compared. One project:
+and a SHA-256 of every file, so two builds can be compared. All of it is
+Thumb-2 code for the Cortex-M33 of an RP2350, without FPU registers
+(`apps/api/cortex-m33.cmake`); what draws every pixel is built with `-O2`, the
+rest for size. One project:
 
     cmake -S apps/win -B build-win                 # win31x/{win.com,winn.exe}
     cmake --build build-win

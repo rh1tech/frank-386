@@ -20,7 +20,8 @@ if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 # ====================================================================================
-set(PICO_BOARD pico CACHE STRING "Board type")
+set(PICO_BOARD pico2 CACHE STRING "Board type")
+set(PICO_NO_PICOTOOL ON)
 
 cmake_minimum_required(VERSION 3.22)
 include(pico_sdk_import.cmake)
@@ -31,6 +32,7 @@ pico_sdk_init()
 set(CMAKE_C_STANDARD 11)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../api/ez-publish.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../api/cortex-m33.cmake)
 
 file(GLOB WIN_CORE "${CMAKE_CURRENT_SOURCE_DIR}/core/*.c")
 file(GLOB WIN_USER "${CMAKE_CURRENT_SOURCE_DIR}/user/*.c")
@@ -43,6 +45,11 @@ add_executable(${PROJECT_NAME}
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/winmain_ez.c
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/ez_process.c
 )
+
+# The rest for size, as most of it runs once: less to fetch from PSRAM. These
+# draw every pixel there is.
+set_source_files_properties(core/dib.c core/gdi_text.c core/cursor.c drivers/dos/disp_vga.c
+    PROPERTIES COMPILE_OPTIONS "-O2")
 
 add_executable(win_loader
     core/ez_image.c
@@ -63,6 +70,7 @@ function(win_ez_target target filename)
         target_compile_options(${target} PRIVATE -fno-jump-tables -Wall -Wno-unused-parameter)
     endif()
     target_compile_definitions(${target} PRIVATE ELF_MODE)
+    ez_cortex_m33(${target})
     pico_enable_stdio_uart(${target} 0)
     pico_enable_stdio_usb(${target} 0)
 
@@ -74,7 +82,7 @@ function(win_ez_target target filename)
             -P ${CMAKE_CURRENT_SOURCE_DIR}/check_unresolved.cmake
         VERBATIM
     )
-    ez_publish(${target} "${COMPILED_WIN}/${filename}")
+    ez_publish(${target} "${COMPILED_WIN}/${filename}" --thumb2)
 endfunction()
 
 win_ez_target(winn winn.exe)

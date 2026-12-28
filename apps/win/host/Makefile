@@ -310,7 +310,7 @@ winhost: $(CORE) $(USER) $(HOST) host_main.c $(APPS) $(DLLS) $(X86RUN)
 
 # the VGA800 driver module, built in, with fake planar video memory
 winhost800: $(CORE) $(USER) $(HOST) host_main.c $(APPS) ../../windrv/vga800/vga800.c
-	$(CC) $(CFLAGS) $(INC) -I. -I../drivers/dos -DHOST_VGA800 -DWINDRV_HOST -o $@ $^
+	$(CC) $(CFLAGS) $(INC) -I. -I../drivers/dos -DHOST_VGA800 -DWINDRV_HOST -o $@ $^ -lm
 
 # winhost with the built-in VGA driver (640x480 in 16 colours, the target's
 # default), fake planar video memory

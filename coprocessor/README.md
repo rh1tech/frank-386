@@ -997,6 +997,16 @@ was reported in the captured benchmark round.
   an LDT (bit 2 set, as all of a program's are in Windows 3.1), WINN's are
   the GDT's ("Error 154 initializing memory manager"). It wants 4 MB free by
   GetFreeSpace as well, and QuickTime for Windows (QTIM.DLL) comes after.
+- [ ] A DOS program in a window: WINN gives it the whole screen
+  (`win_dos_exec`), and Windows waits until it ends. Alt+Enter, a console
+  window (COMMAND.COM, JITMODE) beside others, its text marked and copied.
+- [ ] Try on a board: WINN, its DLLs, drivers and programs as code for the
+  Cortex-M33 (they were built for a Cortex-M0+), and the screen written past
+  the XIP cache. All of `build_win` at once, as the display driver interface
+  is version 4. OWSPEED before: boxes 576/s, texts 1033/s, bitmaps 377/s,
+  API calls 8209/s, messages 1887/s (800x600x16).
+- [ ] Win16 code's 32-bit instructions (66h) mostly leave fast16 for XRIP:
+  OWSPEED's regs32 0.96 MIPS, regs16 9.39.
 - [ ] A busy program's menu bar, scroll bars and MDI child windows still
   wait until it looks at its messages.
 - [ ] A click on a minimized program's icon does not open its system menu

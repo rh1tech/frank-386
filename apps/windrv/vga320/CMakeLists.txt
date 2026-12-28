@@ -13,7 +13,8 @@ set(picoVscode ${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
 if(EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
-set(PICO_BOARD pico CACHE STRING "Board type")
+set(PICO_BOARD pico2 CACHE STRING "Board type")
+set(PICO_NO_PICOTOOL ON)
 
 cmake_minimum_required(VERSION 3.22)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../vga800/pico_sdk_import.cmake)
@@ -24,6 +25,7 @@ set(CMAKE_C_STANDARD 11)
 set(DRV_NAME "VGA320")
 set(WIN_DIR "${CMAKE_SOURCE_DIR}/../../win")
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../api/ez-publish.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../../api/cortex-m33.cmake)
 
 add_executable(${PROJECT_NAME}
     ${CMAKE_CURRENT_SOURCE_DIR}/vga320.c
@@ -44,6 +46,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     target_compile_options(${PROJECT_NAME} PRIVATE -fno-jump-tables -Wall -Wextra)
 endif()
 target_compile_definitions(${PROJECT_NAME} PRIVATE ELF_MODE)
+ez_cortex_m33(${PROJECT_NAME})
 pico_enable_stdio_uart(${PROJECT_NAME} 0)
 pico_enable_stdio_usb(${PROJECT_NAME} 0)
 
@@ -54,4 +57,4 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
         -DALLOW_UNRESOLVED=__ez_preinit_array_start,__ez_preinit_array_end,__ez_init_array_start,__ez_init_array_end,__ez_fini_array_start,__ez_fini_array_end
         -P ${CMAKE_CURRENT_SOURCE_DIR}/../vga800/check_unresolved.cmake
 )
-ez_publish(${PROJECT_NAME} "${COMPILED_WIN_SYSTEM}/${DRV_NAME}.DRV")
+ez_publish(${PROJECT_NAME} "${COMPILED_WIN_SYSTEM}/${DRV_NAME}.DRV" --thumb2)
