@@ -44,12 +44,12 @@ static void *pages(void *at, size_t size)
     return p == MAP_FAILED ? NULL : p;
 }
 void *xlat_test_calloc(size_t size) { return pages(NULL, size); }
-void *xlat_test_near(size_t size)
+void *xlat_test_near(size_t size)       /* (a store behind its end is a fault) */
 {
-    static uint32_t at = 0x00900000;
-    void *const p = pages((void *)at, size);
-    at += (uint32_t)(size + 4095u) & ~4095u;
-    return p;
+    static uintptr_t at = 0x00900000;
+    uint8_t *p = pages((void *)at, size);
+    at += (size + 0x1FFFFu) & ~0xFFFFu;
+    return p ? p + (-size & 0xFF8u) : NULL;
 }
 #define RUNS 4
 #else
@@ -1105,6 +1105,23 @@ static bool block_test(void)
 }
 #endif
 
+#if FAST16_JIT
+/* Of any size, what the traces have of their own and what is lent: the tables
+ * and banks stay in them (use_room(); a store behind a block is a fault) */
+static void placement(void)
+{
+    enum { MOST = 26624 };
+    uint8_t *const own = xlat_test_near(MOST), *const lent = xlat_test_near(0x40000);
+    static const uint32_t sizes[] = { 0x10000, 0x14000, 0x2A798, 0x40000 };
+    for (uint32_t size = 2048; size <= MOST; size += 8)
+        for (unsigned k = 0; k < sizeof(sizes) / sizeof(*sizes); ++k) {
+            jit32_start(own + MOST - size, size, k & 1u);
+            jit32_move(lent + 0x40000 - sizes[k], sizes[k]);
+            jit32_move(own + MOST - size, size);
+        }
+    jit32_stop();
+}
+#endif
 int main(int argc, char **argv)
 {
     const struct sigaction to_crash = { .sa_sigaction = crash, .sa_flags = SA_SIGINFO };
@@ -1178,6 +1195,9 @@ int main(int argc, char **argv)
     extern unsigned lent_codes;
     printf("display memory: lent %u times, %u of them with a copy of the code\n", vga_lends, lent_codes);
 #endif
+#endif
+#if FAST16_JIT
+    placement();
 #endif
     return failed != 0;
 }

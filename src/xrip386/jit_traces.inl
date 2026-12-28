@@ -364,12 +364,14 @@ static void forget_all(void)
     STATS.live = 0;
 }
 
-/* A part of what is free for a table: of the first, or of the second */
+/* A part of what is free for a table: of the first that has so much. The
+ * last one is what was lent, and has room for all of them (JIT32_BIG). */
 typedef struct { uint8_t *at; uint32_t left; } span_t;
-static void *part(span_t *a, span_t *b, uint32_t bytes)
+enum { SMALL, REST, LENT, SPANS };
+static void *part(span_t *s, uint32_t bytes)
 {
     bytes = (bytes + 3u) & ~3u;
-    span_t *const s = a->left >= bytes ? a : b;
+    while (s->left < bytes) ++s;
     s->at += bytes;
     s->left -= bytes;
     return s->at - bytes;
@@ -389,17 +391,17 @@ static void add_bank(uint8_t *where, uint32_t size)
  * of that is a bank, too. */
 static void use_room(uint8_t *where, uint32_t size)
 {
-    span_t place = { where, size }, rest = { NULL, 0 };
+    span_t span[SPANS] = { [LENT] = { where, size } };
     if (where != home && size >= JIT32_BIG) {
-        span_t small = { (uint8_t *)jit16_tables.slot, sizeof(jit16_tables.slot) };
-        rest = (span_t){ home, home_size };
+        span[SMALL] = (span_t){ (uint8_t *)jit16_tables.slot, sizeof(jit16_tables.slot) };
+        span[REST] = (span_t){ home, home_size };
         const uint32_t slots = BIG_SLOTS(size);
         max_traces = BIG_TRACES(size);
-        jit16_slot_t *const slot = (jit16_slot_t *)(void *)((uint8_t *)part(&rest, &place, N_COUNTS +
+        jit16_slot_t *const slot = (jit16_slot_t *)(void *)((uint8_t *)part(span + REST, N_COUNTS +
                                     (slots + JIT16_PROBES - 1u) * sizeof(jit16_slot_t)) + N_COUNTS);
-        PLACE = (struct jit_place){ part(&small, &rest, max_traces * 2u), slot, slots - 1u };
-        start = part(&small, &rest, (max_traces + 1u) * 2u);
-        number = part(&rest, &place, max_traces * 2u);
+        PLACE = (struct jit_place){ part(span + SMALL, max_traces * 2u), slot, slots - 1u };
+        start = part(span + SMALL, (max_traces + 1u) * 2u);
+        number = part(span + REST, max_traces * 2u);
     } else {
         max_traces = JIT16_TRACES;
         PLACE = (struct jit_place){ jit16_tables.heat, jit16_tables.slot, (1u << JIT16_BITS) - 1u };
@@ -408,8 +410,14 @@ static void use_room(uint8_t *where, uint32_t size)
     }
     n_traces = n_banks = 0;
     arena_size = 0;
-    add_bank(place.at, place.left);
-    add_bank(rest.at, rest.left);
+    add_bank(span[LENT].at, span[LENT].left);
+    add_bank(span[REST].at, span[REST].left);
+#if defined(XLAT_HOST_TEST)
+    for (const struct bank *b = bank; b != bank + n_banks; ++b) {       /* nothing but what is theirs */
+        const uintptr_t at = b->host + 4u * b->from, end = b->host + 4u * b->to;
+        if (!(at >= (uintptr_t)where && end <= (uintptr_t)where + size) && !(at >= (uintptr_t)home && end <= (uintptr_t)home + home_size)) abort();
+    }
+#endif
 }
 
 static void tick(uint32_t count)

@@ -62,12 +62,12 @@ static void *pages(void *at, size_t size)
     return p == MAP_FAILED ? NULL : p;
 }
 void *xlat_test_calloc(size_t size) { return pages(NULL, size); }
-void *xlat_test_near(size_t size)
+void *xlat_test_near(size_t size)       /* (a store behind its end is a fault) */
 {
     static uintptr_t at = 0x00900000;
-    void *p = pages((void *)at, size);
-    at += (size + 0xFFFFu) & ~0xFFFFu;
-    return p;
+    uint8_t *p = pages((void *)at, size);
+    at += (size + 0x1FFFFu) & ~0xFFFFu;
+    return p ? p + (-size & 0xFF8u) : NULL;
 }
 #endif
 
