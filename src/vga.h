@@ -57,7 +57,8 @@ uint8_t *vga_vbe101_write_span(VGAState *s, uint32_t addr, uint32_t *len);
  * pages of 320x200 or Wolfenstein's; in mode 13h, which has 64 KB, much more)
  * is lent to the traces of fast16 or fast32 (xlat_cache.c) while nothing of it is
  * shown. What the guest has there is in PSRAM then; the accesses in vga.c
- * go there. */
+ * go there. Of an adapter with less memory (MCGA: 64 KB) nothing is lent, but
+ * all of the buffer that it leaves. */
 #if FAST16_JIT && FAST32 && !defined(MURM_EXT_HOST) && !defined(MURM_EXT_SLAVE)
 #define VGA_LENDS 1
 #define VGA_LENT_FROM 0x31000u
@@ -74,7 +75,12 @@ extern uint32_t vga_lent_accesses;      /* since vga_lend() */
 extern volatile bool vga_lent_look;     /* vga_can_lend() may have changed: traces_room() */
 /* For who uses the memory past vga.c: all is in its place. for_good: and
  * stays there until the next start. */
-void vga_whole(bool for_good);
+void vga_make_whole(bool for_good);
+#include "video_profile.h"
+static inline void vga_whole(bool for_good)
+{
+    if (video_vram_mask == 0x3ffffu) vga_make_whole(for_good);  /* (else it always is) */
+}
 #else
 #define VGA_LENDS 0
 #define vga_whole(for_good) ((void)0)

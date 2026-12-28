@@ -1230,7 +1230,7 @@ int main(int argc, char **argv)
     if (mmap((void *)0x44000000, 0x800000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) return 2;
 #endif
 #ifdef VGA_C
-    display = vga_init(xlat_test_near(0x40000), 0x40000, NULL, 0, 0);   /* (traces may live in it) */
+    display = display_init(xlat_test_near(0x40000));   /* (traces may live in it) */
 #if FAST32
     fast32_test_traces = NULL;
 #endif

@@ -86,6 +86,10 @@ fi
 [[ "$out" == *-jit32 || "$out" == *-frames || "$out" == *-display ]] || qemu-arm "$out" --irq
 pids=()
 for k in $(seq "$(nproc)"); do
+    [[ "$out" != *-display ]] || {          # one of them with the least memory
+        export VIDEO=VGA512
+        [[ $k != 1 ]] || export VIDEO=MCGA
+    }
     qemu-arm "$out" "${1:-25000}" $((${2:-1} + k * 10000000)) | grep -v '^\[op_' & pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p"; done

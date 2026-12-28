@@ -15,19 +15,29 @@ PCIDevice *pci_register_device(PCIBus *b, const char *n, int d, uint16_t v, uint
 void pci_register_bar(PCIDevice *d, unsigned n, uint32_t size, int type, void *o, PCIBarSetFunc *f) { }
 size_t psram_usable_size(void) { return 8u << 20; }
 
+/* The display of an adapter: VIDEO=MCGA, as video= in config.ini */
+static uint32_t size(void) { return video_profile_vram_size(); }
+VGAState *display_init(uint8_t *memory)
+{
+    VideoAdapterProfile profile = VIDEO_ADAPTER_VGA512;
+    if (getenv("VIDEO") && !video_profile_parse(getenv("VIDEO"), &profile)) { fprintf(stderr, "no adapter %s\n", getenv("VIDEO")); exit(2); }
+    video_profile_set(profile);
+    return vga_init((char *)memory, (int)size(), NULL, 0, 0);
+}
 /* All of the display as the guest sees it, lent or not (fast16_test.c) */
 const uint32_t display_state = sizeof(VGAState);
+static uint32_t near(void) { return vga_near < size() ? vga_near : size(); }
 void display_get(void *state, uint8_t *memory)
 {
     memcpy(state, vga_lender, sizeof(VGAState));
-    memcpy(memory, vga_lender->vga_ram, vga_near);
-    if (vga_near < 0x40000u) memcpy(memory + vga_near, vga_far + vga_near, 0x40000u - vga_near);
+    memcpy(memory, vga_lender->vga_ram, near());
+    if (near() < size()) memcpy(memory + vga_near, vga_far + vga_near, 0x40000u - vga_near);
 }
 void display_put(const void *state, const uint8_t *memory)
 {
     memcpy(vga_lender, state, sizeof(VGAState));
-    memcpy(vga_lender->vga_ram, memory, vga_near);
-    if (vga_near < 0x40000u) memcpy(vga_far + vga_near, memory + vga_near, 0x40000u - vga_near);
+    memcpy(vga_lender->vga_ram, memory, near());
+    if (near() < size()) memcpy(vga_far + vga_near, memory + vga_near, 0x40000u - vga_near);
     vga_direct_update(vga_lender);
 }
 bool display_lent(void) { return vga_near < 0x40000u; }

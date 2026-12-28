@@ -74,6 +74,7 @@ void display_get(void *state, uint8_t *memory);
 void display_put(const void *state, const uint8_t *memory);
 void display_random(uint32_t (*rnd)(void));
 bool display_lent(void);
+VGAState *display_init(uint8_t *memory);
 static unsigned lent_programs;
 struct picture { uint8_t memory[0x40000], state[20480]; };
 static struct picture first_picture, last_picture, a_picture;
@@ -1147,7 +1148,7 @@ int main(int argc, char **argv)
     active_cpu = cpu;
     xrip_bind_memory();
 #ifdef VGA_C
-    display = vga_init(xlat_test_near(0x40000), 0x40000, NULL, 0, 0);
+    display = display_init(xlat_test_near(0x40000));
     if (display_state > sizeof(first_picture.state)) return 2;
 #endif
 #ifndef NO_PAGING

@@ -588,7 +588,7 @@ static void __not_in_flash_func(vga_direct_update)(const VGAState *s)
 #else
     const bool banded = false;
 #endif
-    if (!banded && mask == 0x3ffffu && ((s->gr[VGA_GFX_MISC] >> 2) & 3) == 1) {
+    if (!banded && ((s->gr[VGA_GFX_MISC] >> 2) & 3) == 1) {
         if (s->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M) {
             const uint32_t bank = s->bank_offset & mask & ~0xffffu;
             if ((s->sr[VGA_SEQ_PLANE_WRITE] & 15) == 15
@@ -599,7 +599,7 @@ static void __not_in_flash_func(vga_direct_update)(const VGAState *s)
                 now.base = s->vga_ram + bank;
                 now.linear = (uintptr_t)now.base - 0xA0000u;
             }
-        } else {
+        } else if (mask == 0x3ffffu) {  /* (less would begin again in the middle) */
             now.shift = 2;
             now.near = !(mode & 0x10) && !s->bank_offset;
 #if VGA_LENDS                       /* (who writes there looks for VGA_LENT_FROM only) */
@@ -872,11 +872,15 @@ static inline void vga_phys_memcpy(VGAState *s, uint32_t addr,
 }
 
 #if VGA_LENDS
+/* An adapter with less memory leaves the rest to the traces, whatever it shows. */
+static inline bool rest_is_free(void) { return video_vram_mask != 0x3ffffu; }
 /* All that is shown is before the part that can be lent. */
 uint32_t vga_can_lend(void)
 {
     const VGAState *const s = vga_lender;
-    if (!s || vga_phys_addr_mask(s) != 0x3ffffu || (s->vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED))
+    if (!s) return 0;
+    if (rest_is_free()) return video_profile_tail_offset();
+    if ((s->vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED))
         return 0;
 #ifdef VGA_VBE101_BANDED
     if (vbe101_psram || frank_scanout_mode()) return 0;
@@ -916,7 +920,7 @@ uint8_t *vga_lend(uint8_t *copy, uint32_t *size)
     const uint32_t from = vga_near != 0x40000u ? 0u : vga_can_lend();
     if (!from) return NULL;
     *size = 0x40000u - from;
-    dos_api_memcpy(copy, s->vga_ram + from, *size);
+    if (!rest_is_free()) dos_api_memcpy(copy, s->vga_ram + from, *size);
     vga_far = copy - from;
     vga_near = from;
     vga_lent_accesses = 0;
@@ -928,7 +932,7 @@ void vga_take_back(void)
 {
     VGAState *const s = vga_lender;
     if (vga_near == 0x40000u) return;
-    dos_api_memcpy(s->vga_ram + vga_near, vga_far + vga_near, 0x40000u - vga_near);
+    if (!rest_is_free()) dos_api_memcpy(s->vga_ram + vga_near, vga_far + vga_near, 0x40000u - vga_near);
     vga_near = 0x40000u;
     vga_direct_update(s);
     core0_first(false);

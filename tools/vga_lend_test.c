@@ -1,6 +1,7 @@
 /* Host test: src/vga.c with a part of its memory lent (vga_lend()) and with
  * the short ways of vga_direct, and without both: the same random accesses
  * read the same and leave the same. What is lent is overwritten meanwhile.
+ * Each fourth program has another adapter, with less memory.
  *   cc -O1 -w -DFAST32=1 -DFAST16_JIT=1 -DNO_PAGING -Itools/fast16_test/stub -Isrc -Idrivers/psram \
  *      tools/vga_lend_test.c src/video_profile.c -o vga-lend-test && ./vga-lend-test [programs] */
 #define __scratch_x(x)
@@ -21,11 +22,14 @@ static uint32_t seed;
 static uint32_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
 static uint8_t memory[2][0x40010], copy[VGA_LENT_BYTES + 16];
 static uint32_t reads[2];
-static unsigned lent_times, lent_more, far_accesses;
+static unsigned lent_times, lent_more, small_times, far_accesses;
 
 static void run(unsigned lending, uint32_t from)
 {
-    VGAState *const s = vga_init((char *)memory[lending], 0x40000, NULL, 0, 0);
+    static const uint8_t small[] = { VIDEO_ADAPTER_MCGA, VIDEO_ADAPTER_EGA128, VIDEO_ADAPTER_VGA128, VIDEO_ADAPTER_MCGA, VIDEO_ADAPTER_HERCULES, VIDEO_ADAPTER_TGA };
+    video_profile_set(from & 3u ? VIDEO_ADAPTER_VGA512 : small[from / 4u % sizeof(small)]);
+    const uint32_t size = video_profile_vram_size();
+    VGAState *const s = vga_init((char *)memory[lending], (int)size, NULL, 0, 0);
     uint32_t other = from * 7u + 1u, hash = 0;
     uint32_t lent = 0;                  /* so many bytes */
     seed = from * 2654435761u + 1u;
@@ -43,6 +47,7 @@ static void run(unsigned lending, uint32_t from)
                 } else if (vga_lend(copy, &lent)) {
                     memset(memory[1] + 0x40000u - lent, 0x5A, lent);
                     lent_times++;
+                    small_times += size != 0x40000u;
                     lent_more += lent > 0x40000u - VGA_LENT_FROM;
                 }
             }
@@ -75,7 +80,7 @@ static void run(unsigned lending, uint32_t from)
         case 8: { uint8_t b[300]; for (unsigned k = 0; k < sizeof(b); ++k) b[k] = (uint8_t)(v + k * 7u); vga_mem_write_string(s, a, b, (int)(v % sizeof(b))); break; }
         case 9: case 10:            /* as fast32 */
             a &= 0xffff;
-            if (vga_direct.base && (a << vga_direct.shift) < (vga_direct.shift ? VGA_LENT_FROM : 0x40000u))
+            if (vga_direct.base && (a << vga_direct.shift) < (vga_direct.shift ? VGA_LENT_FROM : size))
                 vga_direct.base[a << vga_direct.shift] = (uint8_t)v;
             else vga_mem_write(s, a, (uint8_t)v);
             break;
@@ -113,12 +118,13 @@ int main(int argc, char **argv)
 {
     const unsigned programs = argc > 1 ? (unsigned)atoi(argv[1]) : 300u;
     for (unsigned k = 1; k <= programs; ++k) {
+        memcpy(memory[1], memory[0], sizeof(memory[0]));   /* (a smaller adapter left other bytes behind its memory) */
         run(0, k);
         run(1, k);
         if (reads[0] != reads[1]) { printf("seed %u: other reads\n", k); return 1; }
-        for (unsigned a = 0; a < 0x40000; ++a)
+        for (unsigned a = 0; a < video_profile_vram_size(); ++a)
             if (memory[0][a] != memory[1][a]) { printf("seed %u: [%05x] %02x, lent %02x\n", k, a, memory[0][a], memory[1][a]); return 1; }
     }
-    printf("%u programs, the same; lent %u times (%u in mode 13h), %u accesses to what was lent\n", programs, lent_times, lent_more, far_accesses);
+    printf("%u programs, the same; lent %u times (%u in mode 13h, %u with less memory), %u accesses to what was lent\n", programs, lent_times, lent_more, small_times, far_accesses);
     return 0;
 }
