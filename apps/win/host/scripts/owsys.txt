@@ -1,6 +1,7 @@
 # Windows' own DLLs for a Win16 program on the i386 core: MMSYSTEM (no
 # devices, timeGetTime, timeSetEvent's procedure, a RIFF file through
-# mmio), TOOLHELP (timer, memory, tasks, modules, MemoryRead), VER (its
+# mmio), TOOLHELP (timer, memory, tasks, modules, MemoryRead, a task's
+# start and end), VER (its
 # VERSIONINFO, VerQueryValue, VerLanguageName, VerFindFile,
 # VerInstallFile) and LZEXPAND (a COMPRESS.EXE file, read expanded):
 #     ./winhost scripts/owsys.txt PROGMAN

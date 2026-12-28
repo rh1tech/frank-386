@@ -24,6 +24,7 @@
 #include "ne_exec.h"
 #include "ne_boot.h"
 #include "ne_guest.h"
+#include "ne_guest_api.h"
 #endif
 
 #if !(defined(__arm__) || defined(__thumb__))
@@ -502,7 +503,14 @@ static int run_app(wtask *t)
     h->hinstance = t->h;
     h->cmdline = t->cmdline;
     h->show = t->show;
+#ifdef TASK_NE
+    win_ne_notify(WIN_NE_NFY_STARTTASK, 0);
+    const int code = t->entry(h);
+    win_ne_notify(WIN_NE_NFY_EXITTASK, (uint8_t)code);
+    return code;
+#else
     return t->entry(h);
+#endif
 }
 
 #ifdef TASK_NE
@@ -828,6 +836,7 @@ UINT WINAPI WinExec(LPCSTR cmd, UINT show)
     t->info = win_app_info(path);
     lstrcpyn(t->cmdline, args, sizeof(t->cmdline));
     t->show = (int)show;
+    t->parent = task_current() != &kernel_task ? task_current()->h : 0;
     /* task_create() already gave the child a private copy of the caller's
      * drive and working directories.  Win16 WinExec must preserve that copy:
      * a setup stub run from A:\ can launch A:\BIN\INSTALL.EXE while the

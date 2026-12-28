@@ -133,6 +133,11 @@ uint32_t win_ne_blob_far(win_ne_guest_api_context *ctx, uint16_t len);
  * there is no 386 or no memory. Closed with the DLLs and the memory it has. */
 win_ne_guest_api_context *win_ne_host_open(void);
 void win_ne_host_close(win_ne_guest_api_context *ctx);
+/* ne_guest_sys.c: the current task starts (data its CS:IP) or ends (its
+ * exit code), told to those with TOOLHELP's NotifyRegister */
+#define WIN_NE_NFY_STARTTASK 4u
+#define WIN_NE_NFY_EXITTASK 5u
+void win_ne_notify(uint16_t id, uint32_t data);
 /* the trace's event (trace.c; none without it: the tests) */
 void win_trace_event(const char *name, uint32_t a, uint32_t b);
 /* ... with DS ds (a self-loading program's loader: its stack's) */

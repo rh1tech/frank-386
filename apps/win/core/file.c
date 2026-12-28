@@ -28,6 +28,7 @@
 #include <fnmatch.h>
 #include <sys/stat.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/statvfs.h>
 #include <time.h>
 #include <errno.h>
@@ -35,7 +36,7 @@
 #define F_RDWR O_RDWR
 #endif
 
-#define NFILES 16
+#define NFILES 48       /* files open at once, of all programs (WinBench 96's disk test: 36) */
 
 /* DOS's error of the last directory, search, attribute, rename or delete
  * call that failed (2 no such file, 3 no such path, 5 access denied, 12h no
@@ -267,10 +268,28 @@ LONG WINAPI _hread(HFILE f, void *buf, LONG n)
     return r < 0 ? HFILE_ERROR : r;
 }
 
+/* Nothing written makes f end at its position, shorter or longer, as INT 21h
+ * 40h has it (write() itself leaves DOS out of it) */
+static int end_here(HFILE f)
+{
+#ifdef FILE_HOST
+    const off_t at = lseek((int)f, 0, SEEK_CUR);
+    return at < 0 || ftruncate((int)f, at) ? -1 : 0;
+#else
+    union REGS r = { 0 };
+    r.h.ah = 0x40;
+    r.w.bx = (uint16_t)f;
+    int386(0x21, &r, &r);
+    return r.x.cflag ? -1 : 0;
+#endif
+}
+
 LONG WINAPI _hwrite(HFILE f, const void *buf, LONG n)
 {
     if (tracked(f) < 0 || n < 0)
         return HFILE_ERROR;
+    if (!n)
+        return end_here(f) ? HFILE_ERROR : 0;
     int r = (int)write((int)f, buf, (unsigned)n);
     return r < 0 ? HFILE_ERROR : r;
 }
@@ -533,6 +552,45 @@ static int dos_path(unsigned ofs, LPCSTR p)
     return 1;
 }
 
+/* DOS's searches keep all they know in the DTA: WINN's block has it for one
+ * (dta_ours), then DOS has back what it had */
+typedef struct { uint16_t seg, ofs; } dos_dta;
+
+static dos_dta dta_ours(void)
+{
+    union REGS r = { 0 };
+    struct SREGS s;
+    r.h.ah = 0x2F;
+    segread(&s);
+    int386x(0x21, &r, &r, &s);
+    const dos_dta was = { s.es, r.w.bx };
+    memset(&r, 0, sizeof(r));
+    r.h.ah = 0x1A;
+    r.w.dx = DB_DTA;
+    dos_call(&r);
+    return was;
+}
+
+static void dta_back(dos_dta was)
+{
+    const uint16_t error = last_error;
+    union REGS r = { 0 };
+    r.h.ah = 0x1A;
+    r.w.dx = was.ofs;
+    dos_call_seg(&r, was.seg);
+    last_error = error;
+}
+
+/* first: what DB_PATH1 names; else the DTA's search goes on */
+static int dos_find(int first, UINT attr)
+{
+    union REGS r = { 0 };
+    r.h.ah = first ? 0x4E : 0x4F;
+    r.w.cx = (uint16_t)(attr == 0x08 ? attr : attr & 0x16);
+    r.w.dx = DB_PATH1;
+    return dos_call(&r);
+}
+
 static BOOL dos_path_op(UINT ah, LPCSTR path)
 {
     if (!dos_path(DB_PATH1, path))
@@ -720,7 +778,11 @@ void win_file_task_workdir(wtask *task, LPCSTR exe)
 /* DOS critical errors (a drive without a disk) fail the call instead of
  * asking "Abort, Retry, Fail?" on a screen in graphics mode: INT 24h points
  * at "mov al,3 / iret" in the block. DOS puts the old vector back from the
- * PSP when WINN.EXE ends. */
+ * PSP when WINN.EXE ends.
+ *
+ * DOS has 20 handles for a program, five of them its standard ones: 67h
+ * makes them as many as WINN's files need and a few (the table a block of
+ * DOS's, freed with WINN.EXE's others). Refused, there are the 20. */
 void win_files_init(void)
 {
 #ifndef FILE_HOST
@@ -733,6 +795,10 @@ void win_files_init(void)
     r.w.ax = 0x2524;
     r.w.dx = DB_INT24;
     dos_call(&r);
+    r = (union REGS){ 0 };
+    r.w.ax = 0x6700;
+    r.w.bx = 5 + NFILES + 4;
+    int386(0x21, &r, &r);
 #endif
 }
 
@@ -800,21 +866,8 @@ int win_file_find(LPCSTR spec, UINT attr, WINFIND_N *out, int max, int dots)
 #else
     if (!dos_path(DB_PATH1, spec))
         return 0;
-    union REGS r = { 0 };
-    struct SREGS s;
-    r.h.ah = 0x2F;                          /* the DTA in use, put back after */
-    segread(&s);
-    int386x(0x21, &r, &r, &s);
-    uint16_t old_seg = s.es, old_ofs = r.w.bx;
-    memset(&r, 0, sizeof(r));
-    r.h.ah = 0x1A;
-    r.w.dx = DB_DTA;
-    dos_call(&r);
-    memset(&r, 0, sizeof(r));
-    r.h.ah = 0x4E;
-    r.w.cx = (uint16_t)(attr == 0x08 ? attr : attr & 0x16);
-    r.w.dx = DB_PATH1;
-    for (int ok = dos_call(&r); ok && n < max; ) {
+    const dos_dta was = dta_ours();
+    for (int ok = dos_find(1, attr); ok && n < max; ok = dos_find(0, 0)) {
         const unsigned char *dta = db_mem + DB_DTA;
         if (dots || dta[30] != '.') {
             WINFIND_N *f = &out[n++];
@@ -827,19 +880,76 @@ int win_file_find(LPCSTR spec, UINT attr, WINFIND_N *out, int max, int dots)
             f->size = (DWORD)dta[26] | ((DWORD)dta[27] << 8) | ((DWORD)dta[28] << 16) |
                       ((DWORD)dta[29] << 24);
         }
-        memset(&r, 0, sizeof(r));
-        r.h.ah = 0x4F;
-        ok = dos_call(&r);
     }
-    uint16_t error = last_error;
-    memset(&r, 0, sizeof(r));
-    r.h.ah = 0x1A;
-    r.w.dx = old_ofs;
-    dos_call_seg(&r, old_seg);
-    last_error = error;
+    dta_back(was);
 #endif
     return n;
 }
+
+#ifdef FILE_HOST
+/* the programs' last searches: what was there, and where (a program that
+ * deletes a tree leaves many unfinished) */
+static struct { char dir[128]; WINFIND_N *e; int n; } host_finds[2048];
+
+int win_file_search(LPCSTR spec, UINT attr, uint8_t dta[43])
+{
+    enum { MOST = 4096, SLOTS = sizeof(host_finds) / sizeof(host_finds[0]) };
+    static unsigned slot;
+    int at = 0;
+    if (spec) {
+        slot = (slot + 1u) % SLOTS;
+        free(host_finds[slot].e);
+        host_finds[slot].n = 0;
+        host_finds[slot].e = malloc(MOST * sizeof(WINFIND_N));
+        if (!host_finds[slot].e)
+            return 0;
+        host_finds[slot].n = win_file_find(spec, attr, host_finds[slot].e, MOST, 1);
+        if (!host_finds[slot].n || !win_file_resolve(spec, host_finds[slot].dir, sizeof(host_finds[slot].dir)))
+            return 0;
+        *(strrchr(host_finds[slot].dir, '\\') + 1) = 0;
+        memset(dta, 0, 43);
+        host_finds[slot].e = realloc(host_finds[slot].e, (size_t)host_finds[slot].n * sizeof(WINFIND_N));
+        dta[0] = (uint8_t)slot;
+        dta[1] = (uint8_t)(slot >> 8);
+        dta[12] = (uint8_t)attr;
+    } else {
+        at = dta[13] | dta[14] << 8;
+    }
+    last_error = E_NO_MORE;
+    const unsigned i = dta[0] | dta[1] << 8;
+    while (i < SLOTS && at < host_finds[i].n) {
+        WINFIND_N f = host_finds[i].e[at++];
+        char full[300];
+        snprintf(full, sizeof(full), "%s%.12s", host_finds[i].dir, f.name);
+        if (f.name[0] != '.' && access(host_path(full), F_OK))
+            continue;                       /* deleted since */
+        dta[13] = (uint8_t)at;
+        dta[14] = (uint8_t)(at >> 8);
+        dta[21] = f.attr;
+        for (int k = 0; k < 4; k++) {
+            dta[22 + k] = (uint8_t)((f.time | (DWORD)f.date << 16) >> (8 * k));
+            dta[26 + k] = (uint8_t)(f.size >> (8 * k));
+        }
+        memset(dta + 30, 0, 13);
+        memcpy(dta + 30, f.name, 12);
+        return 1;
+    }
+    return 0;
+}
+#else
+int win_file_search(LPCSTR spec, UINT attr, uint8_t dta[43])
+{
+    if (spec ? !dos_path(DB_PATH1, spec) : !dos_block())
+        return 0;
+    const dos_dta was = dta_ours();
+    if (!spec)
+        memcpy(db_mem + DB_DTA, dta, 43);
+    const int ok = dos_find(spec != NULL, attr);
+    memcpy(dta, db_mem + DB_DTA, 43);
+    dta_back(was);
+    return ok;
+}
+#endif
 
 /* the same for WINN's own windows: without "." and ".." */
 int WINAPI WinFindFilesN(LPCSTR spec, UINT attr, WINFIND_N *out, int max)

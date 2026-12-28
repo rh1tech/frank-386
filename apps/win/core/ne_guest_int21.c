@@ -67,6 +67,12 @@ static int transfer(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *
     }
     if (!is_file(r->bx))
         return fail(u, r, E_HANDLE);
+    if (write && !r->cx) {              /* the file ends here from now on */
+        if (_lwrite((HFILE)r->bx, "", 0))
+            return fail(u, r, E_ACCESS);
+        r->ax = 0;
+        return ok(r);
+    }
     uint32_t done = 0;
     while (done < r->cx) {
         uint32_t n = r->cx - done;
@@ -280,33 +286,23 @@ static int country(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *r
     return fail(u, r, E_FUNCTION);
 }
 
-/* 4Eh, 4Fh: the search's next entry into the DTA (name at 30, attribute
- * at 21, time, date, size from 22); the entries are looked up anew each
- * time, so no search lives across the program's turns */
-static int find(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *r)
+/* 4Eh (spec), 4Fh (none): the search's next entry into the DTA (attribute
+ * at 21, time, date, size from 22, name at 30). The search is DOS's own, all
+ * of it in the DTA's first 21 bytes: a program has as many as it has DTAs,
+ * and may delete what it finds */
+static int find(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *r, const char *spec)
 {
-    int want = u->find.next + 1;
-    WINFIND_N *all = (WINFIND_N *)win_alloc((uint32_t)want * sizeof(WINFIND_N));
-    if (!all)
-        return fail(u, r, E_NO_MORE);
-    int n = win_file_find(u->find.spec, u->find.attr, all, want, 1);
-    if (n < want) {
-        win_free(all);
-        return fail(u, r, u->find.next ? E_NO_MORE : win_file_error());
-    }
-    const WINFIND_N *f = &all[want - 1];
     uint8_t d[43];
+    const uint32_t at = dta(ctx, u);
     memset(d, 0, sizeof(d));
-    d[21] = f->attr;
-    wr16(d + 22, f->time);
-    wr16(d + 24, f->date);
-    wr32(d + 26, f->size);
-    memcpy(d + 30, f->name, 12);
-    win_free(all);
-    uint32_t to = dta(ctx, u);
-    if (!win_ne_write(ctx, (uint16_t)(to >> 16), (uint16_t)to, d, sizeof(d)))
+    if (!spec && (!u->searched ||
+                  !win_ne_read(ctx, (uint16_t)(at >> 16), (uint16_t)at, d, sizeof(d))))
+        return fail(u, r, E_NO_MORE);
+    if (!win_file_search(spec, r->cx, d))
+        return fail(u, r, spec ? win_file_error() : E_NO_MORE);
+    u->searched = 1;
+    if (!win_ne_write(ctx, (uint16_t)(at >> 16), (uint16_t)at, d, sizeof(d)))
         return fail(u, r, E_ACCESS);
-    u->find.next = want;
     return ok(r);
 }
 
@@ -375,6 +371,9 @@ static __attribute__((noinline)) int paths(win_ne_guest_api_context *ctx, ne_use
     case 0x41:                          /* delete */
         return DeleteFileN(path) ? ok(r) : fail(u, r, win_file_error());
     case 0x43: {                        /* attributes: AL 0 get (CX), 1 set */
+        const size_t n = strlen(path);
+        if (n > 1 && (path[n - 1] == '\\' || path[n - 1] == '/') && path[n - 2] != ':')
+            return fail(u, r, E_NO_PATH);   /* "DIR\": to DOS no name (WinBench 96 checks) */
         int at = win_file_attr(path, (r->ax & 0xff) == 1, r->cx);
         if (at < 0)
             return fail(u, r, win_file_error());
@@ -382,10 +381,7 @@ static __attribute__((noinline)) int paths(win_ne_guest_api_context *ctx, ne_use
         return ok(r);
     }
     case 0x4e:                          /* find first: CX the attributes */
-        lstrcpyn(u->find.spec, path, sizeof(u->find.spec));
-        u->find.attr = r->cx;
-        u->find.next = 0;
-        return find(ctx, u, r);
+        return find(ctx, u, r, path);
     case 0x56:                          /* rename DS:DX to ES:DI */
         if (!name_at(ctx, r->es, r->di, to, sizeof(to)))
             return fail(u, r, E_NO_PATH);
@@ -945,9 +941,7 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
     case 0x47:
         return getcwd_(ctx, u, r);
     case 0x4f:                          /* find next */
-        if (!u->find.spec[0])
-            return fail(u, r, E_NO_MORE);
-        return find(ctx, u, r);
+        return find(ctx, u, r, NULL);
     case 0x51: case 0x62:               /* its PSP */
         r->bx = ctx->image->psp.selector;
         return 1;

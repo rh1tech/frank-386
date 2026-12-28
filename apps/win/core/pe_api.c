@@ -2030,8 +2030,8 @@ static int kernel32(pe_args *a, uint16_t service, uint32_t *eax)
                 break;
             if (ov)
                 _llseek((HFILE)fd, (LONG)pe_rd32(ov + 8), 0);
-            LONG r = service == PEF_ReadFile ? _hread((HFILE)fd, p, (LONG)n)
-                                             : _hwrite((HFILE)fd, p, (LONG)n);
+            LONG r = !n ? 0 : service == PEF_ReadFile ? _hread((HFILE)fd, p, (LONG)n)
+                                                      : _hwrite((HFILE)fd, p, (LONG)n);
             if (r < 0) {
                 ctx->last_error = ERROR_ACCESS_DENIED;
                 r = 0;

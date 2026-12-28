@@ -3,8 +3,8 @@
  * has them:
  *
  *   TOOLHELP  the tasks, WINN's modules, the timer, the memory as
- *             GetFreeSpace has it, MemoryRead/Write; notifications and
- *             interrupt handlers taken, never called
+ *             GetFreeSpace has it, MemoryRead/Write; the notifications of a
+ *             task's start and end; interrupt handlers taken, never called
  *
  * and the native DLLs' calls (core/windll.c, ddi/windll.h: LZEXPAND, VER,
  * DDEML, MMSYSTEM): the program's arguments and memory for the DLL.
@@ -77,9 +77,12 @@ static int task_entry(args *a, uint32_t far, HTASK t)
     memset(e, 0, sizeof(e));
     wr32(e, 40);
     wr16(e + 4, t);
+    wr16(e + 6, k->parent);
     ne_user *n = ne_user_of(t);
+    /* a program's own instance is its DGROUP, one it has started is what
+     * WinExec gave it */
     uint16_t inst = t;
-    if (n) {
+    if (n && n->ctx == a->ctx) {
         const win_ne_guest_image *g = n->ctx->image;
         inst = g->segments[g->info.auto_data ? g->info.auto_data : g->info.ss_index].selector;
     }
@@ -144,10 +147,31 @@ static int module_entry(args *a, uint32_t far, uint16_t h)
     return wr_(a, far, e, sizeof(e));
 }
 
+/* The current task starts or ends: the programs that asked for it are told,
+ * their procedures called here, as Windows has it, so GetCurrentTask is the
+ * task it is about; the program waits meanwhile (as for SendMessage). One
+ * that returns nonzero has taken it from the others. */
+void win_ne_notify(uint16_t id, uint32_t data)
+{
+    const uint16_t words[3] = { id, (uint16_t)(data >> 16), (uint16_t)data };
+    const HTASK now = GetCurrentTask();
+    for (HTASK t = task_next(0), next; t; t = next) {
+        next = task_next(t);
+        ne_user *n = t != now ? ne_user_of(t) : NULL;
+        if (!n || !n->notify)
+            continue;
+        wtask *owner = task_from_handle(t);
+        task_lend(owner, 1);
+        const uint32_t taken = win_ne_call(n->ctx, n->notify, words, 3, NULL, 0);
+        task_lend(owner, -1);
+        if ((uint16_t)taken)
+            return;
+    }
+}
+
 static __attribute__((noinline)) int th_service(args *a, ne_user *u, uint16_t service,
                                                uint32_t *v, int *dword)
 {
-    (void)u;
     unsigned o = service - TH;
     uint8_t e[44];
     switch (o) {
@@ -214,7 +238,15 @@ static __attribute__((noinline)) int th_service(args *a, ne_user *u, uint16_t se
             wr_(a, dw(a, 4), e, 42);
         }
         return 1;
-    case 73: case 74: case 75: case 76:  /* notifications, interrupts: taken, never made */
+    case 73: case 74: {                 /* NotifyRegister(HTASK, proc, flags), NotifyUnRegister */
+        const HTASK t = o == 73 ? w(a, 10) : w(a, 4);
+        ne_user *n = t ? ne_user_of(t) : u;
+        *v = n && (o == 73 ? dw(a, 6) : n->notify) != 0;
+        if (*v)
+            n->notify = o == 73 ? dw(a, 6) : 0;
+        return 1;
+    }
+    case 75: case 76:                   /* interrupts: taken, never made */
         *v = 1;
         return 1;
     case 77:                            /* TerminateApp: not another's */

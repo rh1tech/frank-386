@@ -2323,6 +2323,10 @@ static __attribute__((noinline)) int bitmap_service(args *a, uint16_t service, u
          * reach to its end (as Windows' tiled ones) */
         uint16_t sel = (uint16_t)(far >> 16);
         uint32_t off = far & 0xffffu;
+        if (!n && service == 350) {     /* the file ends here from now on */
+            *v = (uint32_t)_hwrite(f, "", 0);
+            return 1;
+        }
         while (done < n) {
             uint32_t k = n - done < sizeof(buf) ? n - done : (uint32_t)sizeof(buf);
             LONG got;

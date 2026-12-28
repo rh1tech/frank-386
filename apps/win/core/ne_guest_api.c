@@ -464,6 +464,7 @@ __attribute__((weak)) int win_ne_guest_user(win_ne_guest_api_context *ctx, win_n
     (void)ctx; (void)cpu; (void)service; (void)value; (void)dword;
     return 0;
 }
+__attribute__((weak)) void win_ne_notify(uint16_t id, uint32_t data) { (void)id; (void)data; }
 __attribute__((weak)) void win_ne_user_start(win_ne_guest_api_context *ctx) { (void)ctx; }
 /* no names where ne_guest.c is not linked in */
 __attribute__((weak)) void win_ne_guest_undefined_text(const win_ne_guest_image *g,

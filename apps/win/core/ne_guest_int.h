@@ -89,10 +89,11 @@ typedef struct ne_user {
     uint32_t far;                       /* the program's lParam in the message it sends */
     const void *mdi;                    /* the MDICREATESTRUCT WM_MDICREATE makes a child of: */
     uint32_t mdi_far;                   /* the native copy, the program's own */
-    /* DOS (ne_guest_int21.c): the DTA (0: the PSP's), the search, the last
-     * error, the environment's block */
+    /* DOS (ne_guest_int21.c): the DTA (0: the PSP's), whether it had a
+     * search, the last error, the environment's block */
     uint32_t dta;
-    struct { char spec[128]; uint16_t attr; int next; } find;
+    uint8_t searched;
+    uint32_t notify;                    /* TOOLHELP's NotifyRegister: the procedure (ne_guest_sys.c) */
     uint16_t dos_error;
     uint16_t env;
     /* its icons (kind 2) and cursors (1), by number or name: nimages

@@ -717,13 +717,24 @@ static const win_ne_guest_segment *guest_stack(const ne_run *run, uint16_t *ss, 
     return NULL;
 }
 
+/* A callback's memory is on the program's stack, below what it waits with:
+ * the return address first. Programs write past the buffers they get, by a
+ * byte at least (WinBench 96's table ends a text cut to its WM_GETTEXT
+ * buffer after the buffer): room for that between the two. */
+#define BLOB_ROOM 16u
+
+static uint32_t blob_under(uint32_t top, uint32_t len)
+{
+    return len ? top - BLOB_ROOM - len : top;
+}
+
 uint32_t win_ne_blob_far(win_ne_guest_api_context *ctx, uint16_t len)
 {
     ne_run *run = ctx ? (ne_run *)ctx->exec : NULL;
     uint16_t ss, sp;
     if (!run || !guest_stack(run, &ss, &sp))
         return 0;
-    return (uint32_t)ss << 16 | (uint16_t)((sp - len) & ~1u);
+    return (uint32_t)ss << 16 | (uint16_t)(blob_under(sp, len) & ~1u);
 }
 
 uint32_t win_ne_callback(win_ne_guest_api_context *ctx, uint32_t proc, uint16_t hwnd,
@@ -812,7 +823,7 @@ static uint32_t call_with(win_ne_guest_api_context *ctx, uint32_t proc, const ui
     const uint32_t tss = run->gate.ring0_linear;
     uint16_t ss, top;
     const win_ne_guest_segment *stack = guest_stack(run, &ss, &top);
-    uint16_t at = (uint16_t)((top - len) & ~1u), args = (uint16_t)(at - 2u * (unsigned)n);
+    uint16_t at = (uint16_t)(blob_under(top, len) & ~1u), args = (uint16_t)(at - 2u * (unsigned)n);
     uint16_t sp = (uint16_t)(args - 4u);
     /* the ring 0 stack below the gateway's frame: room for the procedure's
      * calls (a gate's and an interrupt's frame, the gateway's registers,
@@ -1050,6 +1061,7 @@ static int execute(win_ne_guest_image *gp, const char *path, const char *cmdline
     api.yield = yield;
     api.exec = &run;
     win_ne_user_start(&api);
+    win_ne_notify(WIN_NE_NFY_STARTTASK, (uint32_t)gp->cs << 16 | gp->ip);
     rc = take_back(cpu, &run.gate, run_guest(cpu, &run.gate));
     if (rc == WINX86_BAD_CONTEXT) {
         api.dead = 1;
@@ -1068,6 +1080,7 @@ static int execute(win_ne_guest_image *gp, const char *path, const char *cmdline
     else if (api.dead)
         r->fault = api.fault;           /* in a callback */
     restore_cpu(cpu, &old);
+    win_ne_notify(WIN_NE_NFY_EXITTASK, (uint8_t)(api.exited ? api.exit_code : result));
     win_ne_user_end(&api);
     r->exited = api.exited;
     r->stopped = api.stopped;
@@ -1408,7 +1421,7 @@ uint32_t win_pe_blob(win_pe_ctx *ctx, uint32_t len)
     uint32_t top;
     if (!run || !gateway_entry32(&run->gate, &top, NULL))
         return 0;
-    return (top - len) & ~3u;
+    return blob_under(top, len) & ~3u;
 }
 
 uint32_t win_pe_call(win_pe_ctx *ctx, uint32_t proc, const uint32_t *args, int n, void *blob,
@@ -1427,7 +1440,7 @@ uint32_t win_pe_call(win_pe_ctx *ctx, uint32_t proc, const uint32_t *args, int n
     uint32_t top;
     if (!gateway_entry32(&run->gate, &top, NULL))
         return 0;
-    uint32_t at = (top - len) & ~3u, argp = at - 4u * (uint32_t)n, esp = argp - 4u;
+    uint32_t at = blob_under(top, len) & ~3u, argp = at - 4u * (uint32_t)n, esp = argp - 4u;
     uint16_t r0sp = guest_get16(boot + WIN_NE_BOOT_PM_SP_OFFSET);
     uint8_t *stack = (uint8_t *)win_pe_ptr(img, esp, top - esp);
     if (!stack || esp < img->stack_lo + 256u || top > img->stack_top ||
@@ -1579,6 +1592,7 @@ static int pe_execute(win_pe_image *img, const char *path, const char *cmdline, 
     run.gate.pe = &run;
     ctx->exec = &run;
     win_pe_start(ctx, cmdline);
+    win_ne_notify(WIN_NE_NFY_STARTTASK, 0);
     rc = take_back(cpu, &run.gate, run_guest(cpu, &run.gate));
     if (rc == WINX86_BAD_CONTEXT) {
         ctx->dead = 1;
@@ -1593,6 +1607,7 @@ static int pe_execute(win_pe_image *img, const char *path, const char *cmdline, 
     else if (ctx->dead)
         r->fault = ctx->fault;
     restore_cpu(cpu, &old);
+    win_ne_notify(WIN_NE_NFY_EXITTASK, (uint8_t)(ctx->exited ? ctx->exit_code : result));
     win_pe_end(ctx);
     r->exited = ctx->exited;
     r->stopped = ctx->stopped;

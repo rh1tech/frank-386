@@ -308,8 +308,11 @@ TOOLHELP's TimerCount, MemManInfo and SystemHeapInfo
 (the memory as GetFreeSpace has it), TaskFirst, TaskNext,
 TaskFindHandle, ModuleFirst, ModuleNext, ModuleFindName and
 ModuleFindHandle (WINN's modules), MemoryRead and MemoryWrite,
-NotifyRegister and InterruptRegister (taken, never called); the heaps'
-walks find nothing. VER's GetFileVersionInfo(Size), VerQueryValue, GetFileResource(Size),
+NotifyRegister (a task's start and end, NFY_STARTTASK and NFY_EXITTASK, told
+in that task to every other program that asked, until one returns nonzero: how
+WinBench 96 learns that a test's program has ended; the rest of the
+notifications are never made) and NotifyUnRegister, InterruptRegister (taken,
+never called); the heaps' walks find nothing. VER's GetFileVersionInfo(Size), VerQueryValue, GetFileResource(Size),
 VerLanguageName, VerFindFile and VerInstallFile (a copy, expanded by
 LZEXPAND's LZCopy); LZEXPAND's files compressed by COMPRESS.EXE ("SZDD"), read expanded
 (LZOpenFile finds FILE.TX_ for FILE.TXT, LZInit, LZRead, LZSeek, LZCopy,
@@ -569,7 +572,8 @@ of that height less the menu bar: 640x480, the taskbar hidden or
 Watcom's) calls it, by INT 21h or DOS3Call: files (3Ch, 3Dh, 3Eh, 3Fh, 40h,
 42h, 45h, 46h, 5Ah, 5Bh, 57h, 68h, 6Ch), IOCTL (44h: what a handle is, its
 position at the end or not, a drive fixed, removable, a network's or not),
-names (41h, 43h, 56h, 60h; find 4Eh/4Fh with the DTA, 1Ah/2Fh), directories
+names (41h, 43h, 56h, 60h; find 4Eh/4Fh, DOS's own search, all of it in the
+program's DTA, 1Ah/2Fh), directories
 and drives (39h, 3Ah, 3Bh, 47h, 0Eh, 19h, 1Bh, 1Ch, 36h), the date and time
 (2Ah, 2Ch; 2Bh and 2Dh refused), its PSP (51h/62h), the version (30h), a
 drive's parameter block (1Fh, 32h: a copy of DOS's), the
@@ -578,7 +582,9 @@ locks (5Ch: a file's bytes, among WINN's programs), exit (4Ch, INT 20h),
 and a few that need nothing (25h/35h: no handlers of its own, 33h, 50h, 54h,
 58h, 59h, 67h); memory (48h to 4Ah), a network's (5Dh to 5Fh) and long names
 (71h) fail as where there are none: done with WINN's own file functions, its files
-closed when its task ends, 16 open in all (then error 4); the standard handles 0-4 are no console (a
+closed when its task ends, 48 open in all (then error 4; DOS has to have as
+many: `FILES=60` in CONFIG.SYS; WinBench 96's disk test has 36 open); the
+standard handles 0-4 are no console (a
 write goes nowhere, a read gets nothing). A call that fails gives DOS's own
 error (39h: 3 without the directory above, 5 for one that is there), a
 search has "." and "..", one with attribute 08h the volume's label only:

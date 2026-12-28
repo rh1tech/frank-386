@@ -149,6 +149,18 @@ void user_paint_for_busy(wwnd *w)
         user_paint_for_busy(c);
 }
 
+/* What a child paints before its parents do (UpdateWindow in the parent's
+ * WM_SIZE) is off the area these have to paint: without WS_CLIPCHILDREN
+ * their background would go over it, and nothing paints the child again. */
+static void validate_parents(wwnd *w, const wrgn *painted)
+{
+    if (w->exstyle & WS_EX_TRANSPARENT) /* it shows what they paint */
+        return;
+    for (; (w->style & WS_CHILD) && w->parent && w->parent != U.desktop; w = w->parent)
+        if (!(w->parent->style & WS_CLIPCHILDREN) && w->parent->update.n)
+            user_validate(w->parent, painted);
+}
+
 HDC WINAPI BeginPaint(HWND hwnd, LPPAINTSTRUCT ps)
 {
     wwnd *w = user_wnd(hwnd);
@@ -163,6 +175,7 @@ HDC WINAPI BeginPaint(HWND hwnd, LPPAINTSTRUCT ps)
     wrgn upd;
     wrgn_init(&upd);
     wrgn_copy(&upd, &w->update);
+    validate_parents(w, &upd);
     wrgn_and_rect(&upd, &w->client);
     int erase = w->erase;
     wrgn_clear(&w->update);
