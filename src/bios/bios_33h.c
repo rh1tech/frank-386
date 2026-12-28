@@ -223,7 +223,7 @@ static void cursor_refresh(void)
 /* ------------------------------------------------------------------ */
 /* User event callback (INT 33h AX=000Ch/0014h)                        */
 /* ------------------------------------------------------------------ */
-static void mouse_callback(CPU *cpu, uint16_t events, int dx, int dy)
+static void mouse_callback(CPU *cpu, uint16_t events)
 {
     if (!(events & m.cb_mask) || (m.cb_seg == 0 && m.cb_off == 0))
         return;
@@ -237,8 +237,10 @@ static void mouse_callback(CPU *cpu, uint16_t events, int dx, int dy)
     CPU_BX = m.buttons;
     CPU_CX = (uint16_t)m.x;
     CPU_DX = (uint16_t)m.y;
-    CPU_SI = (uint16_t)(int16_t)dx;
-    CPU_DI = (uint16_t)(int16_t)dy;
+    /* The motion counters of AX=000Bh, not this packet's movement: SI 8.0 has
+     * its own pointer where they say, from the last AX=000Bh on. */
+    CPU_SI = (uint16_t)m.mickey_x;
+    CPU_DI = (uint16_t)m.mickey_y;
 
 #if XRIP_CLICK_PROFILE
     if (events & m.cb_mask & 0x0002u)
@@ -335,7 +337,7 @@ static void mouse_apply(CPU *cpu, int dx, int dy, uint8_t nb)
     if (events & 0x0002u)
         click_profile_mouse(false);
 #endif
-    mouse_callback(cpu, events, dx, dy);
+    mouse_callback(cpu, events);
 }
 
 /* ------------------------------------------------------------------ */

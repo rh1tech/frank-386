@@ -13,10 +13,13 @@
  * have their usual addresses again, without anything to write back.
  *
  * An access can cross the end of a page, and so go with the address of the
- * one to the first bytes of the other. PAST_PIECE bytes at both ends of a run
- * have two addresses for that, one of them closed, and past_fault() changes
- * which. (Else what crosses would have to go another way, and with it each
- * access to those pages.)
+ * one to the other: a trace that looked at a page goes on by that word for
+ * nearly 4 KB, a page behind it (PAGE_REACH in fast32_jit.c). PAST_PIECE bytes
+ * at both ends of a run have two addresses for that, one of them closed, and
+ * past_fault() changes which. (Else what crosses would have to go another way,
+ * and with it each access to those pages.) With less than a page, the trace
+ * would come to the closed part behind the piece at the beginning of a run,
+ * and at its end to memory that is in the cache, but past that.
  * Which pages: past_watch.inl.
  */
 #pragma once
@@ -39,7 +42,7 @@ extern const uint32_t *pm32_mpu_frame;
 #define PAST_BARRIER() __asm volatile("dsb" ::: "memory")
 #endif
 #ifndef PAST_PIECE
-#define PAST_PIECE 32u                  /* (a region of the MPU) */
+#define PAST_PIECE 4096u
 #endif
 #define PAST_RANGES 2u                  /* three holes for each */
 
