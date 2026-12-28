@@ -6,6 +6,7 @@
 #include "hardware/sync.h"
 #include "pico/bootrom.h"
 #include "pico/flash.h"
+#include "psram_init.h"
 
 extern char __ez_flash_start[], __ez_flash_end[];
 
@@ -70,17 +71,10 @@ static void __no_inline_not_in_flash_func(write_sector)(void *arg)
     uint32_t rcmd = qmi_hw->m[0].rcmd;
     if (op->erase) {
         flash_range_erase(op->offset, FLASH_SECTOR_SIZE);
-        qmi_hw->m[0].timing = timing;
-        qmi_hw->m[0].rfmt = rfmt;
-        qmi_hw->m[0].rcmd = rcmd;
-        __dsb();
+        qspi_flash_reads(timing, rcmd, rfmt);
     }
     flash_range_program(op->offset, op->data, FLASH_SECTOR_SIZE);
-    qmi_hw->m[0].timing = timing;
-    qmi_hw->m[0].rfmt = rfmt;
-    qmi_hw->m[0].rcmd = rcmd;
-    __dsb();
-    __isb();
+    qspi_flash_reads(timing, rcmd, rfmt);
 }
 
 bool ez_flash_store_sector(const ez_flash_span *span, size_t offset,

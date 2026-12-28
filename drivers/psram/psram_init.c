@@ -381,6 +381,66 @@ void psram_use_tuned(void) {
 #endif
 }
 
+/* ---- flash without a command for each read ----
+ * A read that does not go on where the last one ended sends EBh on one line,
+ * the address and a byte "mode" on four: 8 clocks of flash of some 38 until a
+ * line of the cache is there. After A0h for the mode the chip takes the next
+ * read without a command. The boot ROM has 00h there, and ends that mode of
+ * the chip before it looks for a program, and before it erases or writes. */
+#define FLASH_READ_QUAD 0xEBu
+#define FLASH_MODE_STAYS (0xA0u << QMI_M0_RCMD_SUFFIX_LSB)
+
+void __no_inline_not_in_flash_func(qspi_flash_reads)(uint32_t timing, uint32_t rcmd, uint32_t rfmt) {
+    qmi_hw->m[0].timing = timing;
+    qmi_hw->m[0].rcmd = rcmd;
+    qmi_hw->m[0].rfmt = rfmt | QMI_M0_RFMT_PREFIX_LEN_BITS;
+    __dsb();
+    if (!(rfmt & QMI_M0_RFMT_PREFIX_LEN_BITS)) {        /* one with the command first */
+        (void)*(const volatile uint32_t *)XIP_NOCACHE_NOALLOC_BASE;
+        __dsb();
+        qmi_hw->m[0].rfmt = rfmt;
+        __dsb();
+    }
+    __isb();
+}
+
+/* Do 64 words from all over the first MB come as before? */
+static bool PSRAM_BOOT_FUNC(flash_reads_short)(uint32_t rcmd, uint32_t rfmt) {
+    const volatile uint32_t *const flash = (const volatile uint32_t *)XIP_NOCACHE_NOALLOC_BASE;
+    uint32_t kept[64], wrong;
+    const uint32_t irq = save_and_disable_interrupts();
+    const uint32_t timing = qmi_hw->m[0].timing, rcmd_was = qmi_hw->m[0].rcmd, rfmt_was = qmi_hw->m[0].rfmt;
+    for (unsigned k = 0; k < 64u; ++k) kept[k] = flash[k * 4093u];
+    qspi_flash_reads(timing, rcmd, rfmt);
+    /* (a chip that still waits for a command gets 00h with this address: none) */
+    wrong = flash[0] ^ kept[0];
+    for (unsigned round = 0; !wrong && round < 32u; ++round)
+        for (unsigned k = 0; k < 64u; ++k) wrong |= flash[k * 4093u] ^ kept[k];
+    if (wrong) {                        /* with mode 00h it takes commands again */
+        qmi_hw->m[0].rcmd = rcmd_was;
+        __dsb();
+        (void)flash[0];
+        __dsb();
+        qmi_hw->m[0].rfmt = rfmt_was;
+        __dsb();
+    }
+    restore_interrupts(irq);
+    return !wrong;
+}
+
+bool qspi_short_reads(void) {
+    const uint32_t rcmd = qmi_hw->m[0].rcmd, rfmt = qmi_hw->m[0].rfmt;
+    /* as the boot ROM sets it: EBh, all else on four lines, two clocks for the mode and four to wait */
+    const uint32_t quad = QMI_M0_RFMT_ADDR_WIDTH_VALUE_Q << QMI_M0_RFMT_ADDR_WIDTH_LSB |
+                          QMI_M0_RFMT_SUFFIX_WIDTH_VALUE_Q << QMI_M0_RFMT_SUFFIX_WIDTH_LSB |
+                          QMI_M0_RFMT_DUMMY_WIDTH_VALUE_Q << QMI_M0_RFMT_DUMMY_WIDTH_LSB |
+                          QMI_M0_RFMT_DATA_WIDTH_VALUE_Q << QMI_M0_RFMT_DATA_WIDTH_LSB |
+                          QMI_M0_RFMT_SUFFIX_LEN_VALUE_8 << QMI_M0_RFMT_SUFFIX_LEN_LSB |
+                          4u << QMI_M0_RFMT_DUMMY_LEN_LSB;
+    return rcmd == FLASH_READ_QUAD && rfmt == (quad | QMI_M0_RFMT_PREFIX_LEN_BITS) &&
+           flash_reads_short(rcmd | FLASH_MODE_STAYS, quad);
+}
+
 static volatile bool qspi_held, qspi_yielded;
 
 void __no_inline_not_in_flash_func(qspi_yield)(void) {

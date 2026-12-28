@@ -83,7 +83,8 @@ static void say_clocks(const struct jit_shell *shell, const char *before)
     say(shell, "%sCPU %u MHz, PSRAM %u, flash %u\n", before, mhz,
         psram_detected_size() ? mhz / (unsigned)(psram ? psram : 256u) : 0u, mhz / (unsigned)(flash ? flash : 256u));
 #if FAST16_STATS
-    say(shell, "flash delay %u of 0-7; of 8704 words wrong at the start:",
+    say(shell, "flash reads with%s a command each, delay %u of 0-7; of 8704 words wrong at the start:",
+        qmi_hw->m[0].rfmt & QMI_M0_RFMT_PREFIX_LEN_BITS ? "" : "out",
         (unsigned)((qmi_hw->m[0].timing & QMI_M0_TIMING_RXDELAY_BITS) >> QMI_M0_TIMING_RXDELAY_LSB));
     for (unsigned k = 0; k < 8u; ++k) say(shell, " %u", (unsigned)qspi_flash_wrong[k]);
     say(shell, "\n");

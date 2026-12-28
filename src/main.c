@@ -1724,12 +1724,14 @@ flash_ensure_qe(uint8_t jedec[3]) {
     return (rx[1] & 0x02) ? 1 : -2;
 }
 
+static bool flash_known;        /* a vendor whose chips read on after EBh with mode A0h, and QE is set */
 static void flash_qe_fixup(void) {
     uint8_t jedec[3];
     uint32_t irq = save_and_disable_interrupts();
     int r = flash_ensure_qe(jedec);
     restore_interrupts(irq);
     const uint8_t mfr = jedec[0];
+    flash_known = r >= 0;
 #ifndef NO_PAGING
     if (mfr != 0 && mfr != 0xffu)
         ez_flash_set_jedec_capacity(jedec[2]);
@@ -2296,8 +2298,12 @@ static bool init_hardware(void) {
     }
 
     boot_watch_step(BOOT_TUNE);
-    if (res == FR_OK && !config_safe_setup)
-        tune_memory_clocks();   // core 1 does not run yet
+    if (!config_safe_setup) {   // core 1 does not run yet
+        if (res == FR_OK)
+            tune_memory_clocks();
+        if (flash_known && !qspi_short_reads())
+            printf("Flash takes a command for each read\n");
+    }
 
     // Initialize VGA early so we can show errors on screen
     boot_watch_step(BOOT_VIDEO);

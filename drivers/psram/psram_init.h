@@ -57,6 +57,17 @@ void psram_reset_init(uint cs_pin);
  */
 void qspi_tune(int flash_mhz, int psram_mhz);
 void psram_use_tuned(void);
+
+/**
+ * Boot only, before core 1 runs: flash reads without a command each time from
+ * here on, if the chip does that. Not for one of a vendor that is not known.
+ */
+bool qspi_short_reads(void);
+/**
+ * Flash reads with these registers again after what left the chip waiting for
+ * a command (the SDK's flash functions). IRQs off, core 1 held.
+ */
+void qspi_flash_reads(uint32_t timing, uint32_t rcmd, uint32_t rfmt);
 #if FAST16_STATS
 extern uint16_t qspi_flash_wrong[8];    /* by delay: words of 8704 that flash read wrong then */
 #endif
