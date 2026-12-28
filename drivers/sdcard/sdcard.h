@@ -50,9 +50,9 @@ extern volatile bool sdcard_reading;
 void sdcard_idle(void);
 
 /* The clock of the bus, and the time that the card takes for one of many sectors
- * in a row: now (sdcard_measure()), and as the card started. 0: not known. */
+ * in a row, from the last sdcard_measure(). 0: not known. */
 typedef struct {
-    uint16_t mhz, us, plain_mhz, plain_us;
+    uint16_t mhz, us;
 } sdcard_speed_t;
 extern sdcard_speed_t sdcard_speed;
 void sdcard_measure(void);

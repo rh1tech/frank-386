@@ -283,8 +283,8 @@ int main(int argc, char **argv)
     sdcard_measure();
     assert(bus_hz() == (PIO_BUS ? 50400000 : 24000000));
     if (PIO_BUS) {
-        assert(sdcard_speed.mhz == 50 && sdcard_speed.plain_mhz == 32);
-        printf("sdcard: %u MHz, %u us a sector; %u and %u at the start\n", sdcard_speed.mhz, sdcard_speed.us, sdcard_speed.plain_mhz, sdcard_speed.plain_us);
+        assert(sdcard_speed.mhz == 50);
+        printf("sdcard: %u MHz, %u us a sector\n", sdcard_speed.mhz, sdcard_speed.us);
     }
     for (unsigned step = 0; step < steps; ++step) {
         const uint32_t mhz = bus_hz() / 1000000u;

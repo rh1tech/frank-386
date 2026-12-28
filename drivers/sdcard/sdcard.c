@@ -1039,8 +1039,6 @@ bool find_speed (void)		/* false: it has to start again, and stay as it is then 
 	DWORD sectors;
 
 	if (disk_ioctl(0, GET_SECTOR_COUNT, &sectors) != RES_OK || !sectors) return true;
-	sdcard_speed.plain_us = time_sectors(sectors);
-	sdcard_speed.plain_mhz = bus_mhz();
 	if (plain_only) {
 		plain_only = false;
 		return true;
