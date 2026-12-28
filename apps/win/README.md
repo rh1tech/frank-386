@@ -1612,6 +1612,14 @@ in memory. GetFreeSpace and DPMI 0500h count the discardable code as free,
 GlobalCompact discards until a block of its size is free. (Paging, a swap
 file: none. Data and resources stay where they are.)
 
+A module is loaded a segment at a time: all its segments get their
+selectors (and those that stay, their memory) first, then each is read into
+a buffer, relocated and written to its place. When there is no memory for
+the buffer, discardable code goes, too. LoadLibrary answers why a DLL did
+not load: 2 no file, 8 no memory, 11 not one WINN can load; it can be tried
+again. (Delphi 1.0 calls each of them "Could not find Expert": its
+EXPTDEMO.DLL is what it loads last, when most of the memory is in use.)
+
 ## Keyboard
 
 Alt+Tab and Alt+Esc switch between applications (to one waiting in a

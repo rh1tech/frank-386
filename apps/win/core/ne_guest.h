@@ -120,7 +120,7 @@ typedef struct {
  * (its dependencies first: the order its entries are called in), whether
  * that has been done. */
 #define WIN_NE_GUEST_DLLS 32u
-#define WIN_NE_GUEST_DLL_SEGMENTS 256u   /* Delphi with OLE 2: 190 in 14 DLLs */
+#define WIN_NE_GUEST_DLL_SEGMENTS 256u   /* Delphi with OLE 2: 218 in 16 DLLs */
 typedef struct {
     char name[9];
     char path[160];
@@ -158,6 +158,8 @@ typedef struct {
     uint16_t dll_count, dll_segment_count;
     uint8_t dll_order;
     win_ne_guest_segment dll_segments[WIN_NE_GUEST_DLL_SEGMENTS];
+    uint8_t dll_error;                  /* why the last one did not load, LoadLibrary's: 2 no
+                                         * file, 8 no memory, 11 not one WINN can load */
     /* the functions it imports by name that WINN has not (its calls of
      * them end it: WIN_NE_SERVICE_UNDEFINED) */
     char undefined[8][32];

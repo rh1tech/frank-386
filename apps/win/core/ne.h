@@ -115,6 +115,19 @@ int win_ne_load_image(const char *path, win_ne_image *image,
                       win_ne_selector_cb assign, win_ne_resolve_cb resolve,
                       void *opaque);
 void win_ne_free_image(win_ne_image *image);
+/* A segment's data, its fixups applied: 1 once it is where it belongs (data
+ * is the loader's, the next segment's after it). */
+typedef int (*win_ne_store_cb)(void *opaque, uint16_t index, uint16_t flags,
+                               uint8_t *data, uint32_t size);
+/* The same without an image: all the segments have their selectors first,
+ * then one after the other is read, relocated and given to store, so that
+ * no more than one is in memory here (a module's DLLs are loaded as their
+ * first import is resolved, each with one of its own). */
+int win_ne_load_segments(const char *path, win_ne_selector_cb assign,
+                         win_ne_resolve_cb resolve, win_ne_store_cb store, void *opaque);
+/* No memory for a segment's data: 1 if some was made free (to try again);
+ * NULL: there is none to be had. */
+extern int (*win_ne_make_room)(void);
 /* A segment loaded again from the file (when it is not present: loaded on
  * call, or discarded): its data and its fixups (resolve as for
  * win_ne_load_image) into data, bytes long (segs[segno].size, zeroed by the

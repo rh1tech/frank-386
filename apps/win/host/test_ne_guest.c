@@ -124,6 +124,40 @@ static void reset_guest(void)
     nactive = alloc_calls = free_calls = write_calls = fail_write = 0;
     fail_alloc = alloc_attempts = 0;
 }
+static void save_fixture(const char *path, uint8_t *b);
+/* LoadLibrary: why a DLL did not load, and one there was no memory for is
+ * there once there is some */
+static void test_library(const char *path, const win_ne_guest_io *io)
+{
+    char dir[] = "/tmp/winn-dll-XXXXXX", dll[64], none[64];
+    uint8_t file[IMAGE_BYTES];
+    win_ne_guest_image img;
+    assert(mkdtemp(dir));
+    snprintf(dll, sizeof(dll), "%s/LIB.DLL", dir);
+    snprintf(none, sizeof(none), "%s/NONE.DLL", dir);
+    fixture(file);
+    save_fixture(dll, file);
+    reset_guest();
+    assert(win_ne_guest_load(path, &img, io, NULL) == WIN_NE_OK);
+    const unsigned had = nactive;
+    assert(win_ne_guest_load_library(&img, none) < 0 && img.dll_error == 2);
+    assert(win_ne_guest_load_library(&img, dll) < 0 && img.dll_error == 11);    /* a program */
+    w16(file + NE_BASE + 0x0c, 0x8000);         /* a library, its segment PRELOAD */
+    w16(file + NE_BASE + 0x44, 0x140);
+    save_fixture(dll, file);
+    fail_alloc = alloc_attempts + 1u;
+    assert(win_ne_guest_load_library(&img, dll) < 0 && img.dll_error == 8);
+    assert(nactive == had && !img.dll_count && !img.dll_segment_count);
+    fail_alloc = 0;
+    int d = win_ne_guest_load_library(&img, dll);
+    assert(d == 0 && nactive == had + 1u && win_ne_guest_dll_instance(&img, d));
+    assert(guest[img.dll_segments[0].linear] == 0x90);
+    assert(win_ne_guest_load_library(&img, dll) == d);
+    win_ne_guest_release(&img);
+    assert(!nactive);
+    unlink(dll);
+    rmdir(dir);
+}
 static void save_fixture(const char *path, uint8_t *b)
 {
     FILE *f = fopen(path, "wb");
@@ -270,6 +304,7 @@ int main(void)
     file[SEG1 + 0x40 + 2 + 6] = 3;
     save_fixture(path, file);
     assert(!win_ne_guest_unresolved(path, &u));
+    test_library(path, &io);
     unlink(path);
     puts("ne guest: PASS");
     return 0;

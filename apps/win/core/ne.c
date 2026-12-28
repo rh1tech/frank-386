@@ -30,6 +30,7 @@ static uint32_t rd32(const uint8_t *p)
 }
 
 void (*win_ne_reading)(void);
+int (*win_ne_make_room)(void);
 
 /* An NE file, and the two places of it read last. Its tables are read in
  * items of 1 to 64 bytes, a fixup here, the name it imports there. Each one
@@ -691,9 +692,19 @@ out:
     return rc;
 }
 
-int win_ne_load_image(const char *path, win_ne_image *image,
-                      win_ne_selector_cb assign, win_ne_resolve_cb resolve,
-                      void *opaque)
+static uint8_t *ne_segment_buffer(uint32_t bytes)
+{
+    uint8_t *data;
+    while (!(data = (uint8_t *)calloc(bytes, 1)))
+        if (!win_ne_make_room || !win_ne_make_room())
+            return NULL;
+    return data;
+}
+
+/* store NULL: each segment's data stays in image */
+static int ne_load(const char *path, win_ne_image *image,
+                   win_ne_selector_cb assign, win_ne_resolve_cb resolve,
+                   win_ne_store_cb store, void *opaque)
 {
     if (!image || !assign)
         return WIN_NE_BAD_IMAGE;
@@ -777,13 +788,6 @@ int win_ne_load_image(const char *path, win_ne_image *image,
             }
         }
         seg->size = mem_size;
-        seg->data = (uint8_t *)calloc(mem_size, 1);
-        if (!seg->data) {
-            rc = WIN_NE_NO_MEMORY;
-            goto out;
-        }
-        if (sector && !ne_read_data(f, size, ent, shift, seg->data, mem_size))
-            goto out;
         if (!assign(opaque, (uint16_t)i, seg->flags, mem_size, &seg->selector) ||
             !seg->selector) {
             rc = WIN_NE_UNRESOLVED;
@@ -791,17 +795,54 @@ int win_ne_load_image(const char *path, win_ne_image *image,
         }
     }
     for (unsigned i = 1; i <= nseg; i++) {
+        uint8_t ent[NE_SEG_SIZE];
+        win_ne_segment_image *seg = &image->segments[i];
         if (!WIN_NE_LOADER_SEGMENT(&info, i))
             continue;
+        rc = WIN_NE_BAD_IMAGE;
+        if (!read_at(f, size, segtab + (uint64_t)(i - 1) * NE_SEG_SIZE, ent, sizeof(ent)))
+            goto out;
+        seg->data = ne_segment_buffer(seg->size);
+        if (!seg->data) {
+            rc = WIN_NE_NO_MEMORY;
+            goto out;
+        }
+        if (rd16(ent) && !ne_read_data(f, size, ent, shift, seg->data, seg->size))
+            goto out;
         rc = ne_relocate(f, size, base, h, i, image, resolve, opaque);
         if (rc)
             goto out;
+        if (store) {
+            if (!store(opaque, (uint16_t)i, seg->flags, seg->data, seg->size)) {
+                rc = WIN_NE_IO_ERROR;
+                goto out;
+            }
+            free(seg->data);
+            seg->data = NULL;
+        }
     }
     rc = WIN_NE_OK;
 out:
     ne_close(f);
     if (rc)
         win_ne_free_image(image);
+    return rc;
+}
+
+int win_ne_load_image(const char *path, win_ne_image *image,
+                      win_ne_selector_cb assign, win_ne_resolve_cb resolve,
+                      void *opaque)
+{
+    return ne_load(path, image, assign, resolve, NULL, opaque);
+}
+
+int win_ne_load_segments(const char *path, win_ne_selector_cb assign,
+                         win_ne_resolve_cb resolve, win_ne_store_cb store, void *opaque)
+{
+    win_ne_image image;
+    int rc = store ? ne_load(path, &image, assign, resolve, store, opaque) : WIN_NE_BAD_IMAGE;
+    if (!rc)
+        win_ne_free_image(&image);
     return rc;
 }
 

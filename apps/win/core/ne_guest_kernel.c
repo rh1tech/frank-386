@@ -1596,6 +1596,7 @@ static __attribute__((noinline)) int kernel_misc(args *a, uint16_t service, uint
                 return 1;
             }
             int d = win_ne_guest_load_library(g, cmd);
+            *v = g->dll_error;
             if (d >= 0) {
                 win_ne_dll_init(c);
                 *v = win_ne_guest_dll_instance(g, d);
@@ -1721,14 +1722,17 @@ static __attribute__((noinline)) int kernel_strings(args *a, ne_user *u, uint16_
         char name[64] = "";
         int s = str_(a, dw(a, 4), name, sizeof(name)) && name[0] ? win_dll_load(name) : -1;
         uint16_t h = s >= 0 ? win_dll_handle(s) : module_handle(a, dw(a, 4));
+        *v = 2;                         /* file not found */
         if (!h && name[0] && !a->bad) {
             int d = win_ne_guest_load_library(g, name);
+            *v = g->dll_error;
             if (d >= 0) {
                 win_ne_dll_init(c);     /* its entry, and theirs it needs */
                 h = win_ne_guest_dll_instance(g, d);
             }
         }
-        *v = h ? h : 2;                 /* file not found */
+        if (h)
+            *v = h;
         return 1;
     }
     case 137: {                         /* FatalAppExit(UINT, LPCSTR): a message, the end */
