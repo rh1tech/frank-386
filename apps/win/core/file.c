@@ -92,6 +92,15 @@ static HFILE track(int fd, uint32_t name)
     return HFILE_ERROR;
 }
 
+/* no more files can be open: DOS's error 4 */
+int win_file_full(void)
+{
+    for (int i = 0; i < NFILES; i++)
+        if (!files[i].task)
+            return 0;
+    return 1;
+}
+
 static int tracked(HFILE f)
 {
     for (int i = 0; i < NFILES; i++)

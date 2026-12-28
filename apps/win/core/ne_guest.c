@@ -2052,6 +2052,33 @@ fail:
     return 0;
 }
 
+/* The same for a block that grows over 64 KB while the selectors behind its
+ * own are taken: it gets others, as in Windows, whose GlobalReAlloc gives
+ * another handle then. The caller frees the old block. 0: no memory. */
+uint16_t win_ne_guest_global_moved(win_ne_guest_image *g, uint16_t sel, uint32_t bytes,
+                                   int (*read)(void *, uint32_t, void *, uint32_t))
+{
+    const win_ne_guest_segment *s = win_ne_guest_global(g, sel);
+    if (!s || s < g->globals || s >= g->globals + WIN_NE_GUEST_GLOBALS ||
+        (s->flags & WIN_NE_GUEST_ALIAS) || !read || bytes <= 65536u)
+        return 0;
+    uint16_t to = global_alloc(g, bytes, 0);
+    const win_ne_guest_segment *n = to ? win_ne_guest_global(g, to) : NULL;
+    if (!n)
+        return 0;
+    uint32_t len = s->size < n->size ? s->size : n->size;
+    uint8_t buf[256];
+    for (uint32_t at = 0; at < len; at += sizeof(buf)) {
+        uint32_t part = len - at < sizeof(buf) ? len - at : (uint32_t)sizeof(buf);
+        if (!read(NULL, s->linear + at, buf, part) ||
+            !g->io.write(g->opaque, n->linear + at, buf, part)) {
+            win_ne_guest_global_free(g, to);
+            return 0;
+        }
+    }
+    return to;
+}
+
 int win_ne_guest_global_free(win_ne_guest_image *g, uint16_t sel)
 {
     win_ne_guest_segment *s = win_ne_guest_global(g, sel);

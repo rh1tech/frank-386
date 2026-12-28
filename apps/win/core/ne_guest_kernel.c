@@ -184,7 +184,11 @@ static uint16_t module_handle(args *a, uint32_t far)
     for (int i = 0; i < g->dll_count; i++)
         if (g->dlls[i].count && !lstrcmpi(g->dlls[i].name, base))
             return win_ne_guest_dll_instance(g, i);
-    return 0;
+    /* another program: its task, as WinExec gives (a setup's stub waits for
+     * the program it runs so); or this one, by the name in its file */
+    const HTASK t = task_of_module(name);
+    const ne_user *u = (const ne_user *)a->ctx->user;
+    return t && u && t == u->task ? dgroup(a->ctx) : t;
 }
 
 /* a resource the program found: its type and its number or name */
@@ -2001,8 +2005,8 @@ int ne_kernel_service(args *a, ne_user *u, uint16_t service, uint32_t *v, int *d
     case 47:                            /* GetModuleHandle(LPCSTR) */
         *v = module_handle(a, dw(a, 4));
         return 1;
-    case 48:                            /* GetModuleUsage */
-        *v = 1;
+    case 48:                            /* GetModuleUsage: 0 for a program that has ended */
+        *v = w(a, 4) == NE_DISPLAY_HANDLE || module_handle(a, w(a, 4)) || IsTask(w(a, 4));
         return 1;
     case 54:                            /* GetInstanceData: no other instance */
         *v = 0;

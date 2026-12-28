@@ -23,6 +23,9 @@ typedef struct {
     const win_ne_guest_image *image;
     int (*read)(void *opaque, uint32_t linear, void *dest, uint32_t bytes);
     void *opaque;
+    /* the machine's port, a byte or a word: read into v, or v written (out);
+     * NULL: a program's IN and OUT are faults */
+    void (*port)(uint16_t port, int bytes, int out, uint16_t *v);
     int invalid_args;  /* latched; reported only after the CPU leaves PE */
     uint16_t invalid_call;  /* the first call refused for it (its service) */
     uint16_t service;  /* the call it is in, 0 none (ne_exec.c) */
@@ -82,6 +85,9 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r);
  * they were (DPMI's: its error) (ne_guest_int21.c; without it, all of
  * them). */
 void win_ne_bios(win_ne_guest_api_context *ctx, unsigned vector, win_ne_dos_regs *r);
+/* An interrupt of the DOS below WINN (DPMI's simulated ones), segments, not
+ * selectors, in DS and ES: 1 made, 0 none there (ne_guest_dos.c) */
+int win_ne_dos_interrupt(unsigned vector, win_ne_dos_regs *r);
 
 /* The window and GDI services (ne_guest_user.c; without it, as in the
  * tests of the rest, there are none): 1 with the result in value (dword:

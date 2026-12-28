@@ -206,6 +206,10 @@ uint16_t win_ne_guest_global_alloc(win_ne_guest_image *g, uint32_t bytes);
 uint16_t win_ne_guest_global_alloc_low(win_ne_guest_image *g, uint32_t bytes);
 int win_ne_guest_global_realloc(win_ne_guest_image *g, uint16_t sel, uint32_t bytes,
                                 int (*read)(void *, uint32_t, void *, uint32_t));
+/* A copy of it with selectors of its own (over 64 KB, the ones behind sel's
+ * taken); sel is still there, for the caller to free. 0: no memory. */
+uint16_t win_ne_guest_global_moved(win_ne_guest_image *g, uint16_t sel, uint32_t bytes,
+                                   int (*read)(void *, uint32_t, void *, uint32_t));
 int win_ne_guest_global_free(win_ne_guest_image *g, uint16_t sel);
 /* Selectors of its own (AllocSelector ...), global entries with no memory
  * of their own (flags WIN_NE_GUEST_ALIAS; freed as a global block is): a

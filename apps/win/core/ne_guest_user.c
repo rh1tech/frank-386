@@ -303,20 +303,23 @@ static HMENU load_menu_named(args *a, const char *name);
 static __attribute__((noinline)) uint32_t ne_createwindow(args *a, ne_user *u, int ex)
 {
     DWORD exstyle = ex ? dw(a, 34) : 0;
-    char cls[64], title[128];
+    char cls[64], title[128], *text = title;
     LPCSTR c = name_or_atom(a, dw(a, 30), cls, sizeof(cls));
     uint32_t t = dw(a, 26);
     title[0] = 0;
-    if (t && !win_ne_string(a->ctx, (uint16_t)(t >> 16), (uint16_t)t, title, sizeof(title)))
-        a->bad = 1;
     DWORD style = dw(a, 22);
     int x = coord(w(a, 20)), y = coord(w(a, 18)), cx = coord(w(a, 16)), cy = coord(w(a, 14));
     HWND parent = w(a, 12);
     HMENU menu = w(a, 10);
     HINSTANCE inst = instance(u, w(a, 8));
     uint32_t param = dw(a, 4);
+    const uint32_t size = t ? ne_text_size(a, t) : 0;
     if (a->bad)
         return 0;
+    if (size > sizeof(title) && !(text = (char *)win_alloc(size)))     /* a static's text */
+        return 0;
+    if (size)
+        win_ne_read(a->ctx, (uint16_t)(t >> 16), (uint16_t)t, text, size);
     /* a top-level window without a menu of its own gets its class's */
     for (int i = 0; !menu && !(style & WS_CHILD) && c == cls && i < u->ncls; i++)
         if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, cls)) {
@@ -329,16 +332,19 @@ static __attribute__((noinline)) uint32_t ne_createwindow(args *a, ne_user *u, i
     CLIENTCREATESTRUCT client;
     const wclass *wc = user_find_class(c);
     if (param && wc && wc->wc.lpfnWndProc == user_mdiclient_proc) {
-        uint8_t guest[4];
+        uint8_t guest[4] = { 0 };
         if (!win_ne_read(a->ctx, (uint16_t)(param >> 16), (uint16_t)param,
                          guest, sizeof(guest)))
-            return a->bad = 1, 0;
+            a->bad = 1;
         client.hWindowMenu = rd16(guest);
         client.idFirstChild = rd16(guest + 2);
         create_param = &client;
     }
-    return CreateWindowEx(exstyle, c, title, style, x, y, cx, cy, parent, menu, inst,
-                          create_param);
+    const HWND h = a->bad ? 0 : CreateWindowEx(exstyle, c, text, style, x, y, cx, cy, parent,
+                                               menu, inst, create_param);
+    if (text != title)
+        win_free(text);
+    return h;
 }
 
 /* ---------------------------------------------------------------- resources */
@@ -475,7 +481,9 @@ static __attribute__((noinline)) HACCEL load_accelerators(args *a, ne_user *u, u
 }
 
 /* USER.176 LoadString(HINSTANCE, UINT, LPSTR, int): string id is the
- * (id % 16)th of block id / 16 + 1, each a length byte and the text */
+ * (id % 16)th of block id / 16 + 1, each a length byte and the text.
+ * Windows' own module's: its file's, where it is (USER's 514 and 515 are the
+ * user's name and organization, which a program's registration offers) */
 static __attribute__((noinline)) uint16_t load_string(args *a)
 {
     int max = (int16_t)w(a, 4);
@@ -485,7 +493,12 @@ static __attribute__((noinline)) uint16_t load_string(args *a)
     if (a->bad || max <= 0)
         return 0;
     uint32_t n;
-    uint8_t *d = resource(a, RT_STRING_, (uint16_t)(id / 16 + 1), &n);
+    uint8_t *d = NULL;
+    char path[128];
+    if (ne_system_file(a->inst, path, sizeof(path)))
+        win_ne_resource(path, RT_STRING_, (uint16_t)(id / 16 + 1), NULL, &d, &n);
+    else
+        d = resource(a, RT_STRING_, (uint16_t)(id / 16 + 1), &n);
     uint32_t at = 0;
     for (unsigned i = 0; d && i < id % 16u && at < n; i++)
         at += 1u + d[at];

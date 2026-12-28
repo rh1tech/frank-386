@@ -679,8 +679,9 @@ static int run_guest(CPU *cpu, win_ne_native_gate *gate)
  * for it, and every entry to protected mode loads it again). run_guest
  * ends elsewhere only when the bridge refuses the CPU, which it cannot do
  * for one it has run; and the program, in ring 3, cannot leave protected
- * mode, load tables, halt the CPU or forge the bridge's OUT itself (each a
- * #GP that ends it through the fault stub). Were the CPU anywhere else, in
+ * mode, load tables or halt the CPU (each a #GP that ends it through the
+ * fault stub) or forge the bridge's OUT (a #GP too: guest_port() makes it,
+ * for a device's port only). Were the CPU anywhere else, in
  * a mode and with tables the public CPU interface cannot restore, DOS
  * could not run again. */
 static int take_back(CPU *cpu, const win_ne_native_gate *gate, int rc)
@@ -730,6 +731,20 @@ uint32_t win_ne_callback(win_ne_guest_api_context *ctx, uint32_t proc, uint16_t 
 {
     const uint16_t words[5] = { hwnd, msg, wp, (uint16_t)(lp >> 16), (uint16_t)lp };
     return win_ne_call(ctx, proc, words, 5, NULL, 0);
+}
+
+/* the program's IN and OUT (ne_guest_api.c), as the CPU does them */
+static void guest_port(uint16_t port, int bytes, int out, uint16_t *v)
+{
+    const PC *pc = get_PC();
+    const CPU_CB *cb = &pc->cpu->cb;
+    if (out && bytes == 2 && cb->io_write16)
+        cb->io_write16(cb->io, port, *v);
+    else if (out && cb->io_write8)
+        cb->io_write8(cb->io, port, (uint8_t)*v);
+    else if (!out)
+        *v = bytes == 2 ? (cb->io_read16 ? cb->io_read16(cb->io, port) : 0xffffu) :
+                          (cb->io_read8 ? cb->io_read8(cb->io, port) : 0xffu);
 }
 
 /* the CPU, in its DOS context, at the callback entry of the trampoline */
@@ -965,6 +980,7 @@ static ne_run enter(CPU *cpu, const win_ne_guest_image *g, const win_ne_boot_arg
     api->virtual_if = 1;  /* new Win16 task starts with virtual IRQs enabled */
     api->image = g;
     api->read = read_guest;
+    api->port = guest_port;
     ne_run run = {
         .gate = { .dos_context = old, .api = api,
                   .scratch_linear = g->thunk_linear + WIN_NE_BOOT_OFFSET,

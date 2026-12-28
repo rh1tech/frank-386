@@ -12,12 +12,13 @@
 #include <stddef.h>
 #include "wincore.h"
 #include "ne_guest_api.h"
+#include "ne_boot.h"
 #include "ne_guest_int.h"
 
 #if defined(__arm__) || defined(__thumb__) || defined(WINN_NE_HOST)
 
 /* DOS's error codes */
-enum { E_FUNCTION = 1, E_NO_FILE = 2, E_NO_PATH = 3, E_ACCESS = 5, E_HANDLE = 6,
+enum { E_FUNCTION = 1, E_NO_FILE = 2, E_NO_PATH = 3, E_HANDLES = 4, E_ACCESS = 5, E_HANDLE = 6,
        E_NO_MORE = 18 };
 
 #define STD_HANDLES 5
@@ -327,6 +328,8 @@ static int getcwd_(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *r
 /* why a file could not be opened, made (create) or deleted: DOS's error */
 static uint16_t why(const char *path, int create)
 {
+    if (win_file_full())
+        return E_HANDLES;
     if (win_file_attr(path, 0, 0) >= 0)
         return E_ACCESS;
     uint16_t e = win_file_error();
@@ -393,10 +396,13 @@ static __attribute__((noinline)) int paths(win_ne_guest_api_context *ctx, ne_use
 
 static uint8_t bcd(unsigned v) { return (uint8_t)((v / 10u % 10u) << 4 | v % 10u); }
 
+static void real_interrupt_of(win_ne_guest_api_context *ctx, win_ne_dos_regs *r);
+
 /* INT 2Fh, the multiplex, as Windows 3.1 in 386 enhanced mode answers a
  * program: Windows there (its version GetVersion's), the idle calls, no
  * virtual devices' API, no XMS, which drives are CD-ROMs; the rest as
  * without anyone to answer */
+
 static void multiplex(win_ne_dos_regs *r)
 {
     uint16_t version = (uint16_t)GetVersion();          /* 0A03h: 3.10 */
@@ -644,10 +650,74 @@ static void dpmi(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
         if (r->si || !win_ne_guest_global_free(g, r->di))
             dpmi_fail(r, 0x8023);       /* a bad handle */
         break;
+    case 0x0300:
+        real_interrupt_of(ctx, r);
+        break;
     default:                            /* real mode calls, callbacks, the rest */
         dpmi_fail(r, DPMI_UNSUPPORTED);
         break;
     }
+}
+
+/* A real mode interrupt made for the program (DPMI 0300h): DOS's below WINN,
+ * its drivers' and the disks', but what would end or take the machine from
+ * WINN; the screen's, the keyboard's and Windows' as a program's own */
+static int real_interrupt(win_ne_guest_api_context *ctx, unsigned n, win_ne_dos_regs *q)
+{
+    const uint8_t ah = (uint8_t)(q->ax >> 8);
+    int dos = n == 0x13 || (n >= 0x5c && n < 0x70);
+    switch (n) {
+    case 0x21:                          /* not a program's end, start, or copy of a PSP */
+        dos = ah && ah != 0x26 && ah != 0x31 && ah != 0x4b && ah != 0x4c;
+        break;
+    case 0x2f:
+        dos = ah != 0x16;
+        break;
+    case 0x10:                          /* VESA's questions */
+        dos = q->ax == 0x4f00 || q->ax == 0x4f01 || q->ax == 0x4f03;
+        break;
+    case 0x15:                          /* the configuration table, the BIOS's data segment */
+        dos = ah == 0xc0 || ah == 0xc1;
+        break;
+    }
+    if (dos)
+        return win_ne_dos_interrupt(n, q);
+    if (n == 0x21 || !WIN_NE_BIOS_VECTOR(n) || n == 0x31)
+        return 0;
+    win_ne_bios(ctx, n, q);
+    return 1;
+}
+
+/* DPMI 0300h: interrupt BL, the registers in the 50 bytes at ES:DI, no words
+ * of the stack (CX) */
+static void real_interrupt_of(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
+{
+    enum { DI = 0, SI = 4, BX = 0x10, DX = 0x14, CX = 0x18, AX = 0x1c, FLAGS = 0x20,
+           ES = 0x22, DS = 0x24 };
+    uint8_t m[50];
+    if (r->cx || !win_ne_read(ctx, r->es, r->di, m, sizeof(m))) {
+        dpmi_fail(r, r->cx ? DPMI_UNSUPPORTED : DPMI_BAD_SELECTOR);
+        return;
+    }
+    win_ne_dos_regs q = { .ax = rd16(m + AX), .bx = rd16(m + BX), .cx = rd16(m + CX),
+                          .dx = rd16(m + DX), .si = rd16(m + SI), .di = rd16(m + DI),
+                          .ds = rd16(m + DS), .es = rd16(m + ES),
+                          .carry = m[FLAGS] & 1, .zero = (m[FLAGS] & 0x40) != 0 };
+    if (!real_interrupt(ctx, r->bx & 0xffu, &q)) {
+        dpmi_fail(r, DPMI_UNSUPPORTED);
+        return;
+    }
+    wr16(m + AX, q.ax);
+    wr16(m + BX, q.bx);
+    wr16(m + CX, q.cx);
+    wr16(m + DX, q.dx);
+    wr16(m + SI, q.si);
+    wr16(m + DI, q.di);
+    wr16(m + DS, q.ds);
+    wr16(m + ES, q.es);
+    m[FLAGS] = (uint8_t)((m[FLAGS] & ~0x41u) | (q.carry ? 1u : 0u) | (q.zero ? 0x40u : 0u));
+    if (!win_ne_write(ctx, r->es, r->di, m, sizeof(m)))
+        dpmi_fail(r, DPMI_BAD_SELECTOR);
 }
 
 void win_ne_bios(win_ne_guest_api_context *ctx, unsigned vector, win_ne_dos_regs *r)
@@ -667,6 +737,20 @@ void win_ne_bios(win_ne_guest_api_context *ctx, unsigned vector, win_ne_dos_regs
         break;
     case 0x12:                          /* conventional memory: 640K */
         r->ax = 640;
+        break;
+    case 0x13:                          /* the disks: none answers (a program has DOS's) */
+        r->ax = (uint16_t)(0x8000u | al);
+        r->carry = 1;
+        break;
+    case 0x14:                          /* a serial port (USER has them): no answer */
+        r->ax = 0x8000u;
+        break;
+    case 0x15:                          /* the system's: extended memory, none left (as under */
+        r->ax = ah == 0x88 ? 0 : (uint16_t)(0x8600u | al);      /* an XMS driver); the rest */
+        r->carry = ah != 0x88;          /* (APM, the configuration table) it has not */
+        break;
+    case 0x17:                          /* a printer: no answer */
+        r->ax = (uint16_t)(0x0100u | al);
         break;
     case 0x16:                          /* the keyboard: the program has its messages */
         if (ah == 0x00 || ah == 0x10) { /* a key: none comes this way */
@@ -718,7 +802,6 @@ void win_ne_bios(win_ne_guest_api_context *ctx, unsigned vector, win_ne_dos_regs
     default:                            /* DOS's others (22h ... 2Eh): as nobody's there */
         break;
     }
-    (void)al;
 }
 
 int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
@@ -787,6 +870,22 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
         r->bx = 0x5b;
         return 1;
     }
+    case 0x1f: case 0x32: {             /* the parameter block of the drive (DL), DOS's: a copy
+                                         * at DS:BX (the PSP's FCBs, which WINN does not fill) */
+        const uint16_t psp = ctx->image->psp.selector;
+        uint8_t dpb[33];
+        win_ne_dos_regs q = { .ax = r->ax, .dx = r->dx };
+        if (!win_ne_dos_interrupt(0x21, &q) || (q.ax & 0xff) ||
+            !ctx->read(ctx->opaque, ((uint32_t)q.ds << 4) + q.bx, dpb, sizeof(dpb)) ||
+            !win_ne_write(ctx, psp, 0x5c, dpb, sizeof(dpb))) {
+            r->ax = (uint16_t)(r->ax | 0xff);
+            return 1;
+        }
+        r->ax = (uint16_t)(r->ax & 0xff00);
+        r->ds = psp;
+        r->bx = 0x5c;
+        return 1;
+    }
     case 0x2b: case 0x2d:               /* set the date, the time: refused */
         r->ax = (uint16_t)(r->ax | 0xff);
         return 1;
@@ -838,7 +937,7 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
             return fail(u, r, E_HANDLE);
         HFILE f = win_file_dup((HFILE)r->bx, ah == 0x45 ? -1 : r->cx);
         if (f == HFILE_ERROR)
-            return fail(u, r, is_file(r->bx) ? 4 : E_HANDLE);   /* 4: no more handles */
+            return fail(u, r, is_file(r->bx) ? E_HANDLES : E_HANDLE);
         if (ah == 0x45)
             r->ax = (uint16_t)f;
         return ok(r);
@@ -878,6 +977,12 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
                               (uint32_t)r->si << 16 | r->di);
         return e ? fail(u, r, (uint16_t)e) : ok(r);
     }
+    case 0x58:                          /* DOS memory: AL 0 how it is allocated (first fit), */
+        if (al > 3)                     /* 2 the upper blocks with it (no); 1, 3 set */
+            return fail(u, r, E_FUNCTION);
+        if (!(al & 1))
+            r->ax = 0;
+        return ok(r);
     case 0x59:                          /* the last error: code, class, action, locus */
         r->ax = u->dos_error;
         r->bx = 0x0d01;                 /* class "not found"/action retry */

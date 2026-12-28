@@ -130,8 +130,7 @@
  * code (for those with one), EIP, CS, EFLAGS, ESP, SS */
 #define WIN_PE_SERVICE_EXCEPTION_ 0x2202u
 #define WIN_NE_EXCEPTION_VECTORS 18u
-#define WIN_NE_BIOS_VECTOR(v)    ((v) == 0x10u || (v) == 0x11u || (v) == 0x12u || \
-                                  (v) == 0x16u || (v) == 0x1au || \
+#define WIN_NE_BIOS_VECTOR(v)    (((v) >= 0x10u && (v) <= 0x17u) || (v) == 0x1au || \
                                   ((v) >= 0x22u && (v) < WIN_NE_IDT_VECTORS))
 
 

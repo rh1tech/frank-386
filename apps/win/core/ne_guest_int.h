@@ -87,6 +87,8 @@ typedef struct ne_user {
     struct { uint32_t far; void *native; UINT msg; } lent[NE_LENT];
     int lents;
     uint32_t far;                       /* the program's lParam in the message it sends */
+    const void *mdi;                    /* the MDICREATESTRUCT WM_MDICREATE makes a child of: */
+    uint32_t mdi_far;                   /* the native copy, the program's own */
     /* DOS (ne_guest_int21.c): the DTA (0: the PSP's), the search, the last
      * error, the environment's block */
     uint32_t dta;
@@ -245,6 +247,8 @@ int ne_own_handle(uint16_t h);
  * selector of its block, 0 if it is none; true if it was a locked one */
 uint16_t ne_icon_lock(args *a, ne_user *u, uint16_t icon);
 int ne_icon_unlock(args *a, ne_user *u, uint16_t icon);
+/* ne_guest_sys.c: the file of Windows' own module h, 0: it is none */
+int ne_system_file(uint16_t h, char *path, unsigned size);
 /* ne_guest_kernel.c: a program's printers' AbortProcs forgotten */
 void win_ne_abort_task_gone(win_ne_guest_api_context *ctx);
 void ne_more_end(const win_ne_guest_api_context *ctx);

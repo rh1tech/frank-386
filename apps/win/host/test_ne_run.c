@@ -3,9 +3,9 @@
  * calls through the RM gateway, exceptions and the yield vector (another
  * task's turn) through the private IDT, back to the DOS context.
  *
- * The program runs in ring 3: what it may not do (CLI, an OUT of its own,
- * leave protected mode, HLT) faults, a fault with its stack gone still has
- * one (ring 0's), and WINN gets the CPU back.
+ * The program runs in ring 3: what it may not do (leave protected mode,
+ * HLT) faults, an OUT of its own is not the bridge's, a fault with its stack
+ * gone still has one (ring 0's), and WINN gets the CPU back.
  *
  *     ./test_ne_run NEDIALOG.EXE NELOOP-fixture.exe NEFAULT.EXE NEHANG.EXE \
  *                   NESTACK.EXE NECLI.EXE NEOUT.EXE NECR0.EXE NEHLT.EXE \
@@ -94,11 +94,12 @@ int main(int argc, char **argv)
         else if (ends_with(f, "NECLI.EXE"))      /* CLI: the task's virtual IF; the UD2 */
             assert(rc == WIN_NE_EXEC_FAULT && r.fault.vector == 6 && r.fault.segment == 1 &&
                    (r.fault.cs & 3) == 3 && r.fault.ip == 6);
-        else if (ends_with(f, "NEOUT.EXE") ||
-                 ends_with(f, "NECR0.EXE") || ends_with(f, "NEHLT.EXE"))  /* #GP */
+        else if (ends_with(f, "NEOUT.EXE"))      /* OUT: a device's port, not the bridge; the UD2 */
+            assert(rc == WIN_NE_EXEC_FAULT && r.fault.vector == 6 && r.fault.segment == 1 &&
+                   (r.fault.cs & 3) == 3 && r.fault.ip == 12);
+        else if (ends_with(f, "NECR0.EXE") || ends_with(f, "NEHLT.EXE"))  /* #GP */
             assert(rc == WIN_NE_EXEC_FAULT && r.fault.vector == 13 && r.fault.segment == 1 &&
-                   (r.fault.cs & 3) == 3 &&
-                   r.fault.ip == (ends_with(f, "NEOUT.EXE") ? 11 : 5));
+                   (r.fault.cs & 3) == 3 && r.fault.ip == 5);
         else if (ends_with(f, "NEHANG.EXE"))     /* other tasks run; it ends when told */
             assert(rc == 0 && r.stopped && yields == 3);
         else if (ends_with(f, "NEFPU.EXE"))       /* the coprocessor, WIN87EM */

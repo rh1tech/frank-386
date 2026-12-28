@@ -1082,32 +1082,6 @@ int win_ne_resource_nth(const char *path, uint16_t type, int n, uint8_t **data,
            find_resource(path, type, NULL, 0, NULL, n, data, bytes, NULL);
 }
 
-int win_ne_description(const char *path, char *buf, uint32_t cap)
-{
-    if (!buf || !cap)
-        return 0;
-    buf[0] = 0;
-    ne_file in, *f = ne_open(&in, path);
-    if (!f)
-        return 0;
-    long end;
-    uint8_t mz[64], h[NE_HDR_SIZE], len = 0;
-    int ok = 0;
-    if ((end = ne_length(f)) >= 0) {
-        uint64_t size = (uint64_t)end;
-        uint64_t base;
-        if (read_at(f, size, 0, mz, sizeof(mz)) && rd16(mz) == 0x5a4d &&
-            read_at(f, size, base = rd32(mz + 0x3c), h, sizeof(h)) && rd16(h) == 0x454e &&
-            rd16(h + 0x20) && read_at(f, size, rd32(h + 0x2c), &len, 1) && len) {
-            uint32_t n = len < cap ? len : cap - 1;
-            ok = read_at(f, size, (uint64_t)rd32(h + 0x2c) + 1, buf, n);
-            buf[ok ? n : 0] = 0;
-        }
-    }
-    ne_close(f);
-    return ok;
-}
-
 /* the file and its NE header; NULL if it is none */
 static ne_file *open_header(ne_file *in, const char *path, uint64_t *size, uint64_t *base,
                             uint8_t h[NE_HDR_SIZE])
@@ -1125,6 +1099,48 @@ static ne_file *open_header(ne_file *in, const char *path, uint64_t *size, uint6
     }
     ne_close(f);
     return NULL;
+}
+
+/* the first name of a table of names (at: its place in the file) */
+static int first_name(ne_file *f, uint64_t size, uint64_t at, char *buf, uint32_t cap)
+{
+    uint8_t len;
+    if (!read_at(f, size, at, &len, 1) || !len)
+        return 0;
+    uint32_t n = len < cap ? len : cap - 1;
+    int ok = read_at(f, size, at + 1, buf, n);
+    buf[ok ? n : 0] = 0;
+    return ok;
+}
+
+int win_ne_description(const char *path, char *buf, uint32_t cap)
+{
+    if (!buf || !cap)
+        return 0;
+    buf[0] = 0;
+    uint64_t size, base;
+    uint8_t h[NE_HDR_SIZE];
+    ne_file in, *f = open_header(&in, path, &size, &base, h);
+    if (!f)
+        return 0;
+    int ok = rd16(h + 0x20) && first_name(f, size, rd32(h + 0x2c), buf, cap);
+    ne_close(f);
+    return ok;
+}
+
+int win_ne_module_name(const char *path, char *buf, uint32_t cap)
+{
+    if (!buf || !cap)
+        return 0;
+    buf[0] = 0;
+    uint64_t size, base;
+    uint8_t h[NE_HDR_SIZE];
+    ne_file in, *f = open_header(&in, path, &size, &base, h);
+    if (!f)
+        return 0;
+    int ok = first_name(f, size, base + rd16(h + 0x26), buf, cap);
+    ne_close(f);
+    return ok;
 }
 
 int win_ne_entry(const char *path, uint16_t ordinal, uint8_t *flags, uint16_t *segment,

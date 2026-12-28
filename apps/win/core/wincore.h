@@ -472,6 +472,7 @@ typedef struct wtask {
     int       quit, quit_code;  /* PostQuitMessage */
     int       exit_code;
     char      name[16];
+    char      module_name[16];  /* a Win16 program's in its file, if not that */
     char      cmdline[128];
     int       show;
     /* Virtual DOS filesystem state: independent of the underlying DOS cwd. */
@@ -506,6 +507,7 @@ void   task_lend(wtask *owner, int n);      /* SendMessage's: see wtask's lent *
 wtask *task_kernel(void);
 BOOL   task_ne_image_in_use(LPCSTR absolute_path);
 HTASK  task_next(HTASK h);                  /* 0: the first; 0 after the last */
+HTASK  task_of_module(LPCSTR name);         /* the program of the module (or file) name runs: its task */
 wtask *task_from_handle(HTASK h);
 wtask *task_create(const char *name, int (*run)(wtask *), uint32_t stack_size);
 int    task_yield(void);                 /* 1 if another task ran */
@@ -585,6 +587,7 @@ void   win_file_mscdex(uint16_t *ax, uint16_t *bx, uint16_t *cx);
 int    win_file_attr(LPCSTR path, int set, UINT attr);
 int    win_file_find(LPCSTR spec, UINT attr, WINFIND_N *out, int max, int dots);
 uint16_t win_file_error(void);      /* DOS's, of the last of these that failed */
+int      win_file_full(void);       /* no more files can be open (DOS's error 4) */
 BOOL   win_file_time(HFILE f, int set, WORD *date, WORD *time_);
 int    win_file_environment(char *buf, int size);
 /* GetTempFileName's: the Windows directory's TEMP, ~PRE1234.TMP (unique 0:

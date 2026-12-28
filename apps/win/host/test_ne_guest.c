@@ -268,6 +268,29 @@ int main(void)
     assert(!r32(guest + img.gdt_linear + (h & ~7)));
     assert(nactive == baseline - 1u);
 
+    /* One that grows over 64 KB with a neighbour: other selectors. */
+    baseline = nactive;
+    h = win_ne_guest_global_alloc(&img, 65536);
+    uint16_t next = win_ne_guest_global_alloc(&img, 32);
+    assert(h && next == h + 8);
+    block = win_ne_guest_global(&img, h);
+    guest[block->linear] = 0x5a;
+    guest[block->linear + 65535] = 0xa5;
+    assert(!win_ne_guest_global_realloc(&img, h, 71243, read_block));
+    fail_write = write_calls + 300u;
+    assert(!win_ne_guest_global_moved(&img, h, 71243, read_block));
+    assert(nactive == baseline + 2u);
+    fail_write = 0;
+    uint16_t moved = win_ne_guest_global_moved(&img, h, 71243, read_block);
+    assert(moved && moved != h && win_ne_guest_global(&img, h) == block);
+    assert(win_ne_guest_global_free(&img, h));
+    block = win_ne_guest_global(&img, moved);
+    assert(block->size == 71243 && guest[block->linear] == 0x5a &&
+           guest[block->linear + 65535] == 0xa5 && !guest[block->linear + 65536]);
+    check_desc(guest + img.gdt_linear + (moved & ~7) + 8, block->linear + 65536, 71243 - 65536, 0xf2);
+    assert(win_ne_guest_global_free(&img, moved) && win_ne_guest_global_free(&img, next));
+    assert(nactive == baseline);
+
     win_ne_guest_release(&img);
     assert(!nactive && alloc_calls == free_calls && !img.gdt);
 
