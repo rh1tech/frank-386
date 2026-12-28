@@ -83,6 +83,13 @@
 #define S_TABLE   188
 #define S_MASK    192
 #define S_SEG     196           /* the selectors */
+#define S_ESH     208           /* for the traces: ES and SS as host addresses */
+#define S_SSH     212
+#define S_CPU     216
+#define S_MODE    220
+#define S_KNOWN   224           /* SS and DS that S_MODE is for */
+#define S_SSCLEAN 232
+#define S_EDGE    236
 
 #include "fast16_jit.h"
 
@@ -413,6 +420,9 @@ fast16_run:
     str     r1, [r6, #S_OVR]
     str     r1, [r6, #S_CUT]
     str     r1, [r6, #S_RET]
+#if FAST16_JIT
+    str     r5, [r6, #S_CPU]
+#endif
     bl      .Lflags_in
     add     lr, r7, #T_EA
     mov     r8, #0
@@ -2510,243 +2520,230 @@ f16_movzx_m:
     .balign 4
 #endif
 /* ---- traces: translated code (fast16_jit.c) ----
- * r5, r6, r8, r11 as above, r8 less the instructions of the whole trace and
- * maybe below 0; r9, r10: DS and SS as host addresses, both at most LOWSEG,
- * so that no offset needs a check; r7 is the trace's own (SS:BP), r1-r4 cache
- * guest registers. All these stay in the helpers; r0, r12, lr do not. DF = 0. */
+ * Their registers:
+ *   r1-r4 AX CX DX BX, r5-r7 BP SI DI: zero-extended where a trace begins
+ *   r10  SP as a host address (SP = 0: behind the segment)
+ *   r11  DS as a host address           r8  instructions left, less the whole
+ *   r9   cpu_state                          trace: maybe below 0
+ *   r0, r12, lr: anything
+ * The guest's registers are in memory again when the interpreter goes on
+ * (.Lj_out). DS and SS are at most LOWSEG, so that no offset needs a check;
+ * S_ESH is ES as a host address, or 0: C or the helpers here do its accesses.
+ * DF = 0. S_CS is that of the trace's start, and so where it ends; the
+ * segment registers' bases are 16 times their selectors.
+ *
+ * A trace is of one of two kinds. With DS and SS clean, that is without
+ * translated code within their 64 KB (S_EDGE), its stores into them are
+ * stores. Otherwise (_b) each looks at the marks first. The kind is a part of
+ * the hash: the same CS:IP can have a trace of each. */
 #define LOWSEG    0x8F000
+#define KIND_B    256
 .macro FN name
     .thumb_func
     .global \name
 \name:
 .endm
-/* The end of an instruction run for a trace; r3 = 0, r0 = its return address */
-.Lj_stepped:
-    str     r3, [r6, #S_RET]
-    ldr     r1, [r6, #S_START]
-    cmp     r1, r4
-    beq     1f
-    ldr     r1, [r6, #S_KILLED]
-    cbnz    r1, 2f
-    add     r9, r9, r11
-    add     r10, r10, r11
-    bx      r0
-1:  ldrb    r2, [r5, #C_INTR]   /* a REP string: the rest after a look at the IRQs */
-    ldr     r1, [r6, #S_LEFT]
-    cbz     r2, 1f
-    ldr     r2, [r5, #C_FLAGS]
-    lsls    r2, r2, #22         /* IF */
-    bmi     4f
-1:  subs    r1, r1, #1
-    ble     4f
-    str     r1, [r6, #S_LEFT]
-    mov     lr, r0
-    ldr     r0, [r6, #S_CBASE]
-    subs    r0, r4, r0
-    add     r9, r9, r11
-    add     r10, r10, r11
-    b       f16j_step
-4:  bl      jit16_where
-    ldr     r1, [r6, #S_LEFT]
-    add     r1, r1, r0, lsr #16
-    str     r1, [r6, #S_LEFT]
-    b       3f
-2:  str     r3, [r6, #S_KILLED]
-    bl      jit16_where
-    add     r8, r8, r0, lsr #16
-3:  add     lr, r7, #T_EA
-    NEXT
 
-/* To IP r0: a trace, or the interpreter */
-.Lj_newcs:
-    cmp     r3, #0
-    bne     f16j_interp
-    ldr     r1, [r6, #S_CS]     /* a new CS: the window as in .Lrebase */
-    rsbs    r2, r1, #0xA0000
-    bls     f16j_interp
+/* Is there room on the stack at r10 for what a trace may push until the next
+ * look, and no translated code? a, b are lost. */
+.macro STACK_OK st, a, b, bad
+#ifdef JIT16_EXACT              /* tools/fast16_test: any SP */
+    ldr     \a, [\st, #S_SSH]
+    sub     \a, r10, \a
+    sub     \a, \a, #0x500
+    cmp     \a, #0xF600
+    bhs     \bad
+    ldr     \b, [\st, #S_MAPH]
+    add     \b, \b, r10, lsr #9
+    ldr     \a, [\b, #-2]
+    ldrh    \b, [\b, #2]
+    orrs    \a, \a, \b
+    bne     \bad
+#else
+    sub     \a, r10, #0x11000000
+    cmp     \a, #0x4000
+    blo     \bad
+    ldr     \a, [\st, #S_SSCLEAN]
+    cbnz    \a, .Lstack_ok\@      /* (none in its 64 KB) */
+    ldr     \b, [\st, #S_MAPH]
+    sub     \a, r10, #1         /* its block and those of 1536 bytes or more below it */
+    add     \b, \b, \a, lsr #9
+    ubfx    \a, \a, #6, #3
+    rsb     \a, \a, #7
+    ldr     \b, [\b, #-3]
+    lsls    \b, \b, \a
+    bne     \bad
+.Lstack_ok\@:
+#endif
+.endm
+
+/* The interpreter's registers and memory from a trace's. r0 stays. */
+.Lj_out:
+    ldr     r12, [r9, #S_CPU]
+    strh    r1, [r12, #C_AX]
+    strh    r2, [r12, #C_CX]
+    strh    r3, [r12, #C_DX]
+    strh    r4, [r12, #C_BX]
+    strh    r5, [r12, #C_BP]
+    strh    r6, [r12, #C_SI]
+    strh    r7, [r12, #C_DI]
+    mov     r6, r9
+    mov     r5, r12
+    ldr     r1, [r6, #S_SSH]
+    sub     r1, r10, r1
+    strh    r1, [r5, #C_SP]
+    ldrh    r1, [r6, #S_SEG]
+    lsls    r1, r1, #4
+    str     r1, [r6, #S_ES]
+    ldr     r10, [r6, #S_SS]
+    ldr     r1, [r6, #S_CS]
+    lsrs    r2, r1, #4
+    strh    r2, [r6, #S_SEG + 2]
+    rsb     r2, r1, #0xA0000    /* the window as in .Lrebase; 0 for others */
     cmp     r2, #0x10000
-    it      hi
-    movhi   r2, #0x10000
+    it      gt
+    movgt   r2, #0x10000
     subs    r2, r2, #MARGIN
-    bls     f16j_interp
+    it      mi
+    movmi   r2, #0
+    sub     r9, r11, #0x11000000
+    mov     r11, #0x11000000
     add     r1, r1, r11
     strd    r1, r2, [r6, #S_CBASE]
-    cmp     r0, r2
-    bhs     f16j_interp
-    b       .Lj_look
-.Lj_seen:                       /* a jump of the interpreter */
-    ldr     r1, [r6, #S_OVR]
-    cbnz    r1, 1f
+    str     r9, [r6, #S_DS]
+    ldr     r7, =fast16_tables
+    bx      lr
+
+/* Can a trace run now? Then r1 = 0, r10 and what is for the segments is set.
+ * r0, r12 stay, r2, r3 do not. */
+.Lj_ready:
+    ldrd    r1, r2, [r6, #S_SEG]        /* ES CS SS DS */
+    ldr     r3, [r6, #S_CS]
+    lsrs    r2, r1, #16
+    cmp     r3, r2, lsl #4
+    bne     9f
+    uxth    r1, r1
+    ldr     r3, [r6, #S_ES]
+    cmp     r3, r1, lsl #4
+    bne     9f
+    lsrs    r2, r1, #8
+    add     r2, r6, r2, lsl #1
+    ldrh    r2, [r2, #S_EDGE]
+    add     r3, r3, r11
+    cmp     r2, r1
+    it      hs
+    movhs   r3, #0
+    str     r3, [r6, #S_ESH]
+    add     r1, r10, r11        /* (r10: SS) */
+    str     r1, [r6, #S_SSH]
+    ldrh    r2, [r5, #C_SP]
+    cbz     r2, 8f              /* (a POP there would read behind the 64 KB) */
+    add     r10, r1, r2
+    STACK_OK r6, r1, r2, 8f
+    movs    r1, #0
+    bx      lr
+8:  ldr     r10, [r6, #S_SS]
+9:  movs    r1, #1
+    bx      lr
+
+/* The kind for the segments now, into S_MODE: 0 (no traces), 1 or KIND_B + 1.
+ * r0, r1, r4 stay. */
+.Lj_known:
+    push    {r4, lr}
+    ldrd    r2, r3, [r6, #S_SS]
+    strd    r2, r3, [r6, #S_KNOWN]
+    movs    r4, #0
+    str     r4, [r6, #S_MODE]
+    cmp     r2, #LOWSEG
+    it      ls
+    cmpls   r3, #LOWSEG
+    bhi     9f
+    ldrh    r4, [r6, #S_SEG + 4]
+    cmp     r2, r4, lsl #4
+    bne     9f
+    ldrh    r12, [r6, #S_SEG + 6]
+    cmp     r3, r12, lsl #4
+    bne     9f
+    lsrs    r2, r2, #12
+    add     r2, r6, r2, lsl #1
+    ldrh    r2, [r2, #S_EDGE]
+    subs    r2, r2, r4          /* carry clear: clean */
+    sbc     r2, r2, r2
+    str     r2, [r6, #S_SSCLEAN]
+    lsrs    r3, r3, #12
+    add     r3, r6, r3, lsl #1
+    ldrh    r3, [r3, #S_EDGE]
+    subs    r3, r3, r12
+    sbc     r3, r3, r3
+    ands    r2, r2, r3
+    ite     ne
+    movne   r2, #1
+    moveq   r2, #KIND_B + 1
+    str     r2, [r6, #S_MODE]
+9:  pop     {r4, pc}
+
+.Lj_seen:                       /* a jump of the interpreter to IP r0 */
+    ldr     r2, [r6, #S_OVR]
+    cbnz    r2, .Lj_no
     ldr     r1, [r6, #S_CS]     /* (no traces of code in upper memory) */
     cmp     r1, #0xA0000
-    bhs     1f
-    ldrb    r1, [r5, #C_FLAGS + 1]
-    lsls    r1, r1, #29         /* DF */
-    bmi     1f
-    cmp     r9, #LOWSEG
-    it      ls
-    cmpls   r10, #LOWSEG
-    bhi     1f
-    add     r9, r9, r11
-    add     r10, r10, r11
-    b       f16j_goto
-1:  b.w     .Lgoto
-    FN      f16j_ret            /* RET */
-    ldrh    r0, [r5, #C_SP]
-    add     r12, r0, #2
-    strh    r12, [r5, #C_SP]
-    ldrh    r0, [r10, r0]
-    FN      f16j_goto
-    ldrd    r1, r3, [r6, #S_CBASE]
-    cmp     r0, r3
-    bhs     .Lj_newcs
-.Lj_look:
-    ldr     r1, [r6, #S_CS]
-    adds    r2, r0, r1
-    add     r3, r0, r1, lsl #12
-    ldrd    lr, r1, [r6, #S_TABLE]
-    ands    r1, r1, r2
-    add     r1, lr, r1, lsl #3
-    ldrd    r4, r12, [r1]
-    cmp     r4, r3
+    bhs     .Lj_no
+    ldrd    r2, r3, [r6, #S_SS]
+    ldrd    r4, r12, [r6, #S_KNOWN]
+    cmp     r2, r4
     it      eq
-    bxeq    r12
-    adds    r4, r4, #1
-    beq     .Lj_count
-    ldrd    r4, r12, [r1, #8]
-    cmp     r4, r3
-    it      eq
-    bxeq    r12
-    adds    r4, r4, #1
-    beq     .Lj_count
-    ldrd    r4, r12, [r1, #16]
-    cmp     r4, r3
-    it      eq
-    bxeq    r12
-    ldrd    r4, r12, [r1, #24]
-    cmp     r4, r3
-    it      eq
-    bxeq    r12
-.Lj_count:                      /* no trace: r2 = the linear address, lr = the table */
-    ubfx    r2, r2, #0, #JIT16_COUNT_BITS
-    sub     r1, lr, #1 << JIT16_COUNT_BITS
-    ldrb    r3, [r1, r2]
-    adds    r3, r3, #1
-    strb    r3, [r1, r2]
-    lsls    r3, r3, #24
-    bne     f16j_interp
+    cmpeq   r3, r12
+    it      ne
+    blne    .Lj_known
+    ldr     r2, [r6, #S_MODE]
+    cbz     r2, .Lj_no
+    ldrb    r3, [r5, #C_FLAGS + 1]
+    lsls    r3, r3, #29         /* DF */
+    bmi     .Lj_no
+    adds    r3, r0, r1
+    add     r12, r0, r1, lsl #12
+    subs    r2, r2, #1
+    adds    r2, r2, r3
+    ldrd    r1, r4, [r6, #S_TABLE]
+    ands    r2, r2, r4
+    add     r2, r1, r2, lsl #3
+    .rept JIT16_PROBES
+    ldrd    r4, lr, [r2], #8
+    cmp     r4, r12
+    beq     1f
+    .endr
+    ubfx    r3, r3, #0, #JIT16_COUNT_BITS
+    sub     r1, r1, #1 << JIT16_COUNT_BITS
+    ldrb    r2, [r1, r3]
+    adds    r2, r2, #1
+    strb    r2, [r1, r3]
+    lsls    r2, r2, #24
+    bne     .Lj_no
     b.w     .Lcut
-    FN      f16j_interp
-    ldr     r7, =fast16_tables
-    ldr     r9, [r6, #S_DS]
-    ldr     r10, [r6, #S_SS]
+1:  mov     r12, lr
+    bl      .Lj_ready
+    cbz     r1, .Lj_in
+.Lj_no:
     add     lr, r7, #T_EA
     b.w     .Lgoto
-
-/* CS becomes r0; the trace goes on there */
-    FN      f16j_setcs
-    strh    r0, [r6, #S_SEG + 2]
-    lsls    r0, r0, #4
-    str     r0, [r6, #S_CS]
-    add     r12, r0, r11
-    rsb     r0, r0, #0xA0000
-    cmp     r0, #0x10000
-    it      hi
-    movhi   r0, #0x10000
-    sub     r0, r0, #MARGIN
-    strd    r12, r0, [r6, #S_CBASE]
-    bx      lr
-/* RETF pops r0 = CS:IP */
-    FN      f16j_popf
-    ldrh    r0, [r5, #C_SP]
-    add     r12, r0, #4
-    strh    r12, [r5, #C_SP]
-    cmp     r12, #0x10000
-    itt     ls
-    ldrls   r0, [r10, r0]
-    bxls    lr
-    push    {r1-r3, lr}
-    bl      f16_popped32
-    pop     {r1-r3, pc}
-/* To r0 = CS:IP */
-    FN      f16j_far
-    ldr     r1, [r6, #S_CS]
-    lsrs    r2, r0, #16
-    cmp     r1, r2, lsl #4
-    beq     1f
-    bl      .Lnew_cs
-1:  uxth    r0, r0
-    b       f16j_goto
-
-/* A trace exit to IP r0: MOVW r0, BL here. It becomes a branch when there is
- * a trace; a frequent one gets its own. */
-    FN      f16j_link
-    mov     r4, lr
-    ldr     r1, [r6, #S_CS]
-    adds    r2, r0, r1
-    add     r3, r0, r1, lsl #12
-    ldrd    lr, r1, [r6, #S_TABLE]
-    ands    r1, r1, r2
-    add     r1, lr, r1, lsl #3
-    ldr     r12, [r1]
-    cmp     r12, r3
-    beq     1f
-    ldr     r12, [r1, #8]!
-    cmp     r12, r3
-    beq     1f
-    ldr     r12, [r1, #8]!
-    cmp     r12, r3
-    beq     1f
-    ldr     r12, [r1, #8]!
-    cmp     r12, r3
-    bne     .Lj_count
-1:  ldr     r12, [r1, #4]
-    push    {r3, r12}
-    mov     r1, r4
-    mov     r2, r12
-    bl      jit16_linked
-    pop     {r3, r12}
+.Lj_in:                         /* into a trace at r12 */
+    add     r11, r9, r11
+    mov     r9, r6
+    ldrh    r1, [r5, #C_AX]
+    ldrh    r2, [r5, #C_CX]
+    ldrh    r3, [r5, #C_DX]
+    ldrh    r4, [r5, #C_BX]
+    ldrh    r6, [r5, #C_SI]
+    ldrh    r7, [r5, #C_DI]
+    ldrh    r5, [r5, #C_BP]
     bx      r12
-
-/* The batch is over: SUBS r8, #n; IT MI; BLMI here. The next one may end
- * within the trace: r8 is below 0 then. */
-    FN      f16j_refill
-    ldrh    r2, [lr, #-15]      /* its number */
-    ldr     r1, [r6, #S_HEAT]
-    ldrh    r3, [r1, r2, lsl #1]
-    adds    r3, r3, #1
-    strh    r3, [r1, r2, lsl #1]
-    ldrb    r3, [lr, #-9]
-    add     r8, r8, r3
-    ldr     r1, [r6, #S_LEFT]
-    adds    r1, r1, r8
-    ble     3f
-    ldrb    r2, [r5, #C_INTR]
-    cbnz    r2, 2f
-1:  cmp     r1, #128
-    ite     hi
-    movhi   r8, #128
-    movls   r8, r1
-    subs    r1, r1, r8
-    str     r1, [r6, #S_LEFT]
-    sub     r8, r8, r3
-    bx      lr
-2:  ldr     r2, [r5, #C_FLAGS]
-    lsls    r2, r2, #22         /* IF */
-    bpl     1b
-3:  str     r1, [r6, #S_LEFT]
-    mov     r8, #0
-    ldrh    r0, [lr, #-13]      /* its IP */
-    b.w     .Lleave
 
 /* The interpreter runs the instruction at IP r0 for a trace */
     FN      f16j_step
-    str     lr, [r6, #S_RET]
-    str     r8, [r6, #S_KEPT]
+    str     lr, [r9, #S_RET]
+    str     r8, [r9, #S_KEPT]
+    bl      .Lj_out
     ldr     r1, [r6, #S_CBASE]
-    ldr     r7, =fast16_tables
-    ldr     r9, [r6, #S_DS]
-    ldr     r10, [r6, #S_SS]
     adds    r4, r1, r0
     str     r4, [r6, #S_START]
     movs    r3, #1
@@ -2755,167 +2752,364 @@ f16_movzx_m:
     add     lr, r7, #T_EA
     ldrb    r2, [r4], #1
     ldr     pc, [r7, r2, lsl #2]
+/* It is done; r3 = 0, r0 = the trace's return address */
+.Lj_stepped:
+    str     r3, [r6, #S_RET]
+    ldr     r1, [r6, #S_START]
+    cmp     r1, r4
+    beq     1f
+    ldr     r1, [r6, #S_KILLED]
+    cbnz    r1, 2f
+    ldrd    r1, r2, [r6, #S_SS]
+    ldrd    r3, r12, [r6, #S_KNOWN]
+    cmp     r1, r3
+    it      eq
+    cmpeq   r2, r12
+    beq     5f
+    ldr     r1, [r6, #S_MODE]
+    bl      .Lj_known
+    ldr     r2, [r6, #S_MODE]
+    cmp     r1, r2
+    bne     2f
+5:  mov     r12, r0
+    bl      .Lj_ready
+    cmp     r1, #0
+    beq     .Lj_in
+    mov     r0, r12
+    b       2f
+1:  ldr     r1, [r6, #S_KILLED]
+    cmp     r1, #0
+    bne     2f
+    ldrb    r2, [r5, #C_INTR]   /* a REP string: the rest after a look at the IRQs */
+    ldr     r1, [r6, #S_LEFT]
+    cbz     r2, 1f
+    ldr     r2, [r5, #C_FLAGS]
+    lsls    r2, r2, #22         /* IF */
+    bmi     4f
+1:  subs    r1, r1, #1
+    ble     4f
+    str     r1, [r6, #S_LEFT]
+    str     r0, [r6, #S_RET]
+    str     r8, [r6, #S_KEPT]
+    movs    r3, #1
+    str     r3, [r6, #S_OVR]
+    mov     r8, #0
+    add     lr, r7, #T_EA
+    ldrb    r2, [r4], #1
+    ldr     pc, [r7, r2, lsl #2]
+4:  bl      jit16_where
+    ldr     r1, [r6, #S_LEFT]
+    add     r1, r1, r0, lsr #16
+    str     r1, [r6, #S_LEFT]
+    b       3f
+2:  movs    r3, #0
+    str     r3, [r6, #S_KILLED]
+    bl      jit16_where
+    add     r8, r8, r0, lsr #16
+3:  add     lr, r7, #T_EA
+    NEXT
+
+/* To IP r0: a trace, or the interpreter. r0 = CS:IP for _far. */
+.macro JGOTO b, kind
+    FN      f16j_far\b
+    lsr     r12, r0, #16
+    lsl     r12, r12, #4
+    str     r12, [r9, #S_CS]
+    uxth    r0, r0
+    FN      f16j_goto\b
+    ldr     r12, [r9, #S_CS]
+    add     lr, r12, r0
+    add     r0, r0, r12, lsl #12
+    .if \kind
+    add     lr, lr, #\kind
+    .endif
+    ldr     r12, [r9, #S_MASK]
+    and     lr, lr, r12
+    ldr     r12, [r9, #S_TABLE]
+    add     lr, r12, lr, lsl #3
+    ldr     r12, [lr]
+    cmp     r12, r0
+    it      eq
+    ldreq   pc, [lr, #4]
+    .rept JIT16_PROBES - 1
+    ldr     r12, [lr, #8]!
+    cmp     r12, r0
+    it      eq
+    ldreq   pc, [lr, #4]
+    .endr
+    b       .Lj_count
+.endm
+    JGOTO   , 0
+    JGOTO   _b, KIND_B
+.Lj_count:                      /* no trace for the tag r0 */
+    uxth    r0, r0
+    ldr     r12, [r9, #S_CS]
+    add     r12, r12, r0
+    ubfx    r12, r12, #0, #JIT16_COUNT_BITS
+    ldr     lr, [r9, #S_TABLE]
+    sub     lr, lr, #1 << JIT16_COUNT_BITS
+    add     lr, lr, r12
+    ldrb    r12, [lr]
+    add     r12, r12, #1
+    strb    r12, [lr]
+    lsls    r12, r12, #24
+    bne     f16j_interp
+    bl      .Lj_out
+    add     lr, r7, #T_EA
+    b.w     .Lcut
+    FN      f16j_interp
+    bl      .Lj_out
+    add     lr, r7, #T_EA
+    b.w     .Lgoto
+
+/* A trace exit to IP r0: MOVW r0, BL here. It becomes a branch when there is
+ * a trace; a frequent one gets its own. */
+.macro JLINK b, kind
+    FN      f16j_link\b
+    push    {r1-r5, lr}
+    ldr     r1, [r9, #S_CS]
+    adds    r2, r0, r1
+    add     r3, r0, r1, lsl #12
+    .if \kind
+    add     r2, r2, #\kind
+    .endif
+    b       .Lj_link
+.endm
+    JLINK   _b, KIND_B
+    JLINK   , 0
+.Lj_link:
+    ldrd    r4, r1, [r9, #S_TABLE]
+    ands    r1, r1, r2
+    add     r1, r4, r1, lsl #3
+    .rept JIT16_PROBES
+    ldrd    r4, r5, [r1], #8
+    cmp     r4, r3
+    beq     1f
+    .endr
+    mov     r0, r3
+    pop     {r1-r5, lr}
+    b       .Lj_count
+1:  mov     r0, r3
+    ldr     r1, [sp, #20]
+    mov     r2, r5
+    bl      jit16_linked
+    mov     r12, r5
+    pop     {r1-r5, lr}
+    bx      r12
+
+/* The batch is over: SUBS r8, #n; IT MI; BLMI here. The next one may end
+ * within the trace: r8 is below 0 then. */
+    FN      f16j_refill
+    push    {r1-r4}
+    ldrh    r2, [lr, #-15]      /* its number */
+    ldr     r1, [r9, #S_HEAT]
+    ldrh    r3, [r1, r2, lsl #1]
+    adds    r3, r3, #JIT16_SLICE / 128
+    strh    r3, [r1, r2, lsl #1]
+    ldrb    r3, [lr, #-9]
+    add     r8, r8, r3
+    ldr     r1, [r9, #S_LEFT]
+    adds    r1, r1, r8
+    ble     3f
+    ldr     r4, [r9, #S_CPU]
+    ldrb    r2, [r4, #C_INTR]
+    cbnz    r2, 2f
+1:  STACK_OK r9, r2, r4, 4f
+    cmp     r1, #JIT16_SLICE
+    ite     hi
+    movhi   r8, #JIT16_SLICE
+    movls   r8, r1
+    subs    r1, r1, r8
+    str     r1, [r9, #S_LEFT]
+    sub     r8, r8, r3
+    pop     {r1-r4}
+    bx      lr
+2:  ldr     r2, [r4, #C_FLAGS]
+    lsls    r2, r2, #22         /* IF */
+    bpl     1b
+3:  str     r1, [r9, #S_LEFT]
+    mov     r8, #0
+    ldrh    r0, [lr, #-13]      /* its IP */
+    pop     {r1-r4}
+    bl      .Lj_out
+    b.w     .Lleave
+4:  str     r1, [r9, #S_LEFT]
+    mov     r8, #0
+    ldrh    r0, [lr, #-13]
+    pop     {r1-r4}
+    b       f16j_interp
+
+/* REP MOVS, REP STOS: r12 = the opcode | IP << 16, r0 = the source segment */
+    FN      f16j_string
+    push    {r1-r3, r12, lr}
+    ldr     lr, [r9, #S_CPU]
+    strh    r1, [lr, #C_AX]
+    strh    r2, [lr, #C_CX]
+    strh    r6, [lr, #C_SI]
+    strh    r7, [lr, #C_DI]
+    ldrh    r3, [r9, #S_SEG]
+    lsls    r3, r3, #4
+    str     r3, [r9, #S_ES]
+    mov     r2, r0
+    uxtb    r0, r12
+    movs    r1, #1
+    mov     r3, #256
+    bl      f16_string
+    ldr     lr, [r9, #S_CPU]
+    ldrh    r2, [lr, #C_CX]
+    str     r2, [sp, #4]
+    ldrh    r6, [lr, #C_SI]
+    ldrh    r7, [lr, #C_DI]
+    cbz     r0, 1f
+    ldr     r0, [r9, #S_KILLED]
+    cbnz    r0, 2f
+    pop     {r1-r3, r12, pc}
+1:  pop     {r1-r3, r12, lr}    /* the interpreter does the rest */
+    lsr     r0, r12, #16
+    b       f16j_step
+2:  pop     {r1-r3, r12, lr}
+/* This trace must not go on */
+    FN      f16j_quit
+    push    {r0-r3, r12, lr}
+    b       .Lj_quit
+/* SP = r12 */
+    FN      f16j_setsp
+    uxth    r12, r12
+    ldr     r10, [r9, #S_SSH]
+    add     r10, r10, r12
+    cmp     r12, #0
+    beq     f16j_quit
+/* SP changed by much */
+    FN      f16j_spcheck
+    push    {r0-r3, r12, lr}
+    STACK_OK r9, r0, r1, .Lj_quit
+    pop     {r0-r3, r12, pc}
+/* DS = r12. _b: and this trace, or what comes next, is of that kind; _ba: it
+ * was, and what comes next is not. */
+.macro JSETDS name
+    FN      \name
+    strh    r12, [r9, #S_SEG + 6]
+    lsl     r11, r12, #4
+    str     r11, [r9, #S_KNOWN + 4]
+    add     r11, r11, #0x11000000
+    lsr     r0, r12, #8
+    add     r0, r9, r0, lsl #1
+    ldrh    r0, [r0, #S_EDGE]
+    cmp     r0, r12
+.endm
+    JSETDS  f16j_setds_ba
+    bhs     .Lj_other
+    ldr     r0, [r9, #S_SSCLEAN]
+    cmp     r0, #0
+    beq     .Lj_other
+    movs    r0, #1
+    str     r0, [r9, #S_MODE]
+    bx      lr
+    JSETDS  f16j_setds
+    it      lo
+    bxlo    lr
+    b       .Lj_other
+    JSETDS  f16j_setds_b
+    blo     1f
+    cmp     r12, #LOWSEG >> 4
+    bhi     .Lj_other
+2:  movw    r0, #KIND_B + 1
+    str     r0, [r9, #S_MODE]
+    bx      lr
+1:  ldr     r0, [r9, #S_SSCLEAN]
+    cmp     r0, #0
+    beq     2b                  /* (both clean: not this kind) */
+/* DS changed so that this trace cannot go on: the interpreter does, and
+ * finds the kind */
+.Lj_other:
+    mov     r0, #-1
+    str     r0, [r9, #S_KNOWN + 4]
+    push    {r0-r3, r12, lr}
+    b       .Lj_quit
     .ltorg
 
-/* Memory. The value in one of r1-r4.
- *   read, write: linear address r0; r0 stays
- *   eread, ewrite: ES, offset r0 (16 bits of it); r0 becomes linear
- *   dwrite: host address r0 in DS or SS; r0 stays */
-.macro JREAD n, bits, ld, limit
-    FN      f16j_eread\bits\()_\n
-    ldr     r12, [r6, #S_ES]
-    uxtah   r0, r12, r0
+/* Memory by ES, at offset r0, when S_ESH is 0: r12 is read or written; r0 is
+ * lost. */
+.macro JREAD bits, ld, limit
+    FN      f16j_eread\bits
+    ldrh    r12, [r9, #S_SEG]
+    uxth    r0, r0
+    add     r0, r0, r12, lsl #4
     cmp     r0, #\limit
+    add     r12, r0, #0x11000000
     itt     lo
-    \ld\()lo r\n, [r11, r0]
+    \ld\()lo r12, [r12]
     bxlo    lr
-    FN      f16j_read\bits\()_\n
-    push    {r0-r3, r12, lr}
-    bl      f16_read\bits
-    .if \n == 4
-    mov     r4, r0
+    push    {r1-r3, lr}
+    .if \bits == 32
+    push    {r0, r1}
+    bl      f16_read16
+    str     r0, [sp, #4]
+    ldr     r0, [sp]
+    adds    r0, r0, #2
+    bl      f16_read16
+    pop     {r1, r2}
+    orr     r0, r2, r0, lsl #16
     .else
-    str     r0, [sp, #(4 * \n)]
+    bl      f16_read\bits
     .endif
-    pop     {r0-r3, r12, pc}
+    mov     r12, r0
+    pop     {r1-r3, pc}
 .endm
-.macro JWRITE n, bits, st, limit
-    FN      f16j_ewrite\bits\()_\n
-    ldr     r12, [r6, #S_ES]
-    uxtah   r0, r12, r0
-    FN      f16j_write\bits\()_\n
+.macro JWRITE bits, st, limit
+    FN      f16j_ewrite\bits
+    push    {r1, lr}
+    ldrh    r1, [r9, #S_SEG]
+    uxth    r0, r0
+    add     r0, r0, r1, lsl #4
     cmp     r0, #\limit
     bhs     1f
-    \st     r\n, [r11, r0]
-    ldr     r12, [r6, #S_MAP]
-    add     r12, r12, r0, lsr #9
-    ldrb    r12, [r12]
-    cmp     r12, #0
-    it      eq
-    bxeq    lr
-1:  push    {r0-r3, r12, lr}
-    .if \n != 1
-    mov     r1, r\n
-    .endif
-    b       .Lj_write\bits
-.endm
-.macro JDWRITE n, bits, st
-    FN      f16j_dwrite\bits\()_\n
-    \st     r\n, [r0]
-    ldr     r12, [r6, #S_MAPH]
-    add     r12, r12, r0, lsr #9
-    ldrb    r12, [r12]
-    cmp     r12, #0
-    it      eq
-    bxeq    lr
+    ldr     r1, [r9, #S_MAP]
+    add     r1, r1, r0, lsr #9
+    ldrb    r1, [r1]
+    cbnz    r1, 1f
+    add     r0, r0, #0x11000000
+    \st     r12, [r0]
+    pop     {r1, pc}
+1:  pop     {r1, lr}
     push    {r0-r3, r12, lr}
-    sub     r0, r0, r11
-    .if \n != 1
-    mov     r1, r\n
-    .endif
     b       .Lj_write\bits
+/* There are marks near the host address r0 */
+    FN      f16j_dwrite\bits
+    push    {r0-r3, r12, lr}
+    sub     r0, r0, #0x11000000
+.Lj_write\bits:
+    ubfx    r1, r12, #0, #\bits
+    bl      f16_write\bits
+    b       .Lj_written
 .endm
-.macro JSTACK n
-    FN      f16j_push_\n
-    ldrh    r0, [r5, #C_SP]
-    subs    r0, r0, #2
-    uxth    r0, r0
-    strh    r0, [r5, #C_SP]
-    add     r0, r0, r10
-    JDWRITE \n, 16, strh
-    FN      f16j_pop_\n
-    ldrh    r0, [r5, #C_SP]
-    add     r12, r0, #2
-    strh    r12, [r5, #C_SP]
-    ldrh    r\n, [r10, r0]
-    bx      lr
-.endm
-.macro JPUSH32 n                /* CS:IP */
-    FN      f16j_push32_\n
-    ldrh    r0, [r5, #C_SP]
-    subs    r0, r0, #4
-    uxth    r0, r0
-    strh    r0, [r5, #C_SP]
-    cmp     r0, #0xFF00
-    add     r0, r0, r10
-    bhs     1f
-    str     r\n, [r0]
-    ldr     r12, [r6, #S_MAPH]
-    add     r12, r12, r0, lsr #9
-    ldrb    r12, [r12]
-    ubfx    r0, r0, #0, #9
-    cmp     r0, #508            /* (within one block of marks) */
-    bhi     1f
-    cmp     r12, #0
-    it      eq
-    bxeq    lr
-1:  push    {r0-r3, r12, lr}
-    mov     r0, r\n
-    b       .Lj_push32
-.endm
-.irp n, 1, 2, 3, 4
-    JREAD   \n, 8, ldrb, LIMIT8
-    JREAD   \n, 16, ldrh, LIMIT16
-    JWRITE  \n, 8, strb, LIMIT8
-    JWRITE  \n, 16, strh, LIMIT16
-    JDWRITE \n, 8, strb
-    JSTACK  \n
-    JPUSH32 \n
-.endr
-.Lj_push32:
-    bl      f16_push32
-    b       1f
-.Lj_write8:
-    uxtb    r1, r1
-    bl      f16_write8
-    b       1f
-.Lj_write16:
-    uxth    r1, r1
-    bl      f16_write16
-1:  ldr     r0, [r6, #S_KILLED]
-    cbnz    r0, 2f
+    JREAD   8, ldrb, LIMIT8
+    JREAD   16, ldrh, LIMIT16
+    JREAD   32, ldr, LIMIT16
+    JWRITE  8, strb, LIMIT8
+    JWRITE  16, strh, LIMIT16
+.Lj_written:
+    ldr     r0, [r9, #S_KILLED]
+    cbnz    r0, .Lj_quit
     pop     {r0-r3, r12, pc}
-2:  movs    r0, #0              /* this trace, maybe: the interpreter goes on */
-    str     r0, [r6, #S_KILLED]
+/* This trace must not go on. sp: r0-r3, r12, and where it would */
+.Lj_quit:
+    movs    r0, #0
+    str     r0, [r9, #S_KILLED]
     ldr     r0, [sp, #20]
-    mov     r1, sp
-    mov     r2, r4
-    mov     r3, r5
     bl      jit16_leave
-    add     sp, sp, #24
     add     r8, r8, r0, lsr #16
     uxth    r0, r0
+    ldrd    r1, r2, [sp, #4]
+    ldr     r3, [sp, #12]
+    add     sp, sp, #24
     b       f16j_interp
-/* DS = r1-r4 */
-.macro JSETDS n
-    FN      f16j_setds_\n
-    strh    r\n, [r6, #S_SEG + 6]
-    lsls    r0, r\n, #4
-    str     r0, [r6, #S_DS]
-    cmp     r0, #LOWSEG
-    add     r9, r0, r11
-    it      ls
-    bxls    lr
-    push    {r0-r3, r12, lr}
-    b       2b
-.endm
-.irp n, 1, 2, 3, 4
-    JSETDS  \n
-.endr
 
-/* Flags. r0 = r0 op r12, both at bit 31 then; the host's flags are x86's,
- * after SUB with C inverted. ADC and SBB: host C as ARM has it. INC and DEC:
- * host C is anything. */
+/* ADC, SBB: r0 = r0 op r12, both at bit 31 then, all flags in memory. The
+ * host's C is as ARM has it. */
 .macro JFLAGS name, bits
     FN      f16j_\name\()\bits
     lsl     r0, r0, #(32 - \bits)
-    .ifc \name, logic
-    adds    r0, r0, #0
-    mrs     r12, apsr
-    orr     r12, r12, #(4 - \bits / 8)     /* 3 or 2: AF = 0, 8 bits */
-    strd    r0, r12, [r6, #S_RES]
-    bx      lr
-    .else
     lsl     r12, r12, #(32 - \bits)
     .ifc \name, adc
     mvn     r0, r0              /* the carry goes through the bits below */
@@ -2923,16 +3117,7 @@ f16_movzx_m:
     lsl     r0, r0, #(32 - \bits)
     mvn     r0, r0
     .endif
-    strd    r0, r12, [r6, #S_DST]
-    .ifc \name, add
-    adds    r0, r0, r12
-    mrs     r12, apsr
-    .endif
-    .ifc \name, sub
-    subs    r0, r0, r12
-    mrs     r12, apsr
-    eor     r12, r12, #0x20000000
-    .endif
+    strd    r0, r12, [r9, #S_DST]
     .ifc \name, adc
     adcs    r0, r0, r12
     mrs     r12, apsr
@@ -2945,15 +3130,9 @@ f16_movzx_m:
     .if (\bits == 8)
     orr     r12, r12, #1
     .endif
-    .ifc \name, adc
     ZFIX    \bits
-    .endif
-    .ifc \name, sbb
-    ZFIX    \bits
-    .endif
-    strd    r0, r12, [r6, #S_RES]
+    strd    r0, r12, [r9, #S_RES]
     bx      lr
-    .endif
 .endm
 .macro ZFIX bits
     cmp     r0, #(1 << (32 - \bits))
@@ -2961,42 +3140,67 @@ f16_movzx_m:
     orrlo   r12, r12, #0x40000000
     bichs   r12, r12, #0x40000000
 .endm
-.macro JSTEP name, bits
-    FN      f16j_\name\()\bits
+/* r0 << r12, >> r12 (below 32). r0 = the result then (above it is anything),
+ * all flags in memory. */
+.macro JSHIFT bits
+    FN      f16j_shl\bits
+    cmp     r12, #0
+    it      eq
+    bxeq    lr
     lsl     r0, r0, #(32 - \bits)
-    mov     r12, #(1 << (32 - \bits))
-    strd    r0, r12, [r6, #S_DST]
-    .ifc \name, inc
-    adds    r0, r0, r12
-    .else
-    subs    r0, r0, r12
-    .endif
+    lsls    r0, r0, r12
     mrs     r12, apsr
-    str     r0, [r6, #S_RES]
-    ldr     r0, [r6, #S_NZ]     /* C stays */
-    ubfx    r0, r0, #29, #1
-    bfi     r12, r0, #29, #1
-    .if (\bits == 8)
-    orr     r12, r12, #1
+    str     r0, [r9, #S_RES]
+    eor     r0, r12, r12, lsl #2        /* V = C ^ N */
+    lsrs    r0, r0, #31
+    bfi     r12, r0, #28, #1
+    add     r12, r12, #(4 - \bits / 8)
+    str     r12, [r9, #S_NZ]
+    ldr     r0, [r9, #S_RES]
+    lsrs    r0, r0, #(32 - \bits)
+    bx      lr
+    FN      f16j_shr\bits
+    cmp     r12, #0
+    it      eq
+    bxeq    lr
+    push    {r1, r2}
+    ubfx    r1, r0, #(\bits - 1), #1    /* V = the sign, by one */
+    cmp     r12, #1
+    it      ne
+    movne   r1, #0
+    .if \bits == 8
+    uxtb    r0, r0
+    .else
+    uxth    r0, r0
     .endif
-    ldr     r0, [r6, #S_RES]
-    str     r12, [r6, #S_NZ]
+    lsrs    r0, r0, r12
+    b       1f
+    FN      f16j_sar\bits
+    cmp     r12, #0
+    it      eq
+    bxeq    lr
+    push    {r1, r2}
+    movs    r1, #0
+    .if \bits == 8
+    sxtb    r0, r0
+    .else
+    sxth    r0, r0
+    .endif
+    asrs    r0, r0, r12
+1:  mrs     r12, apsr
+    bfi     r12, r1, #28, #1
+    add     r12, r12, #(4 - \bits / 8)
+    lsl     r1, r0, #(32 - \bits)
+    strd    r1, r12, [r9, #S_RES]
+    pop     {r1, r2}
     bx      lr
 .endm
-    JFLAGS  add, 8
-    JFLAGS  add, 16
-    JFLAGS  sub, 8
-    JFLAGS  sub, 16
     JFLAGS  adc, 8
     JFLAGS  adc, 16
     JFLAGS  sbb, 8
     JFLAGS  sbb, 16
-    JFLAGS  logic, 8
-    JFLAGS  logic, 16
-    JSTEP   inc, 8
-    JSTEP   inc, 16
-    JSTEP   dec, 8
-    JSTEP   dec, 16
+    JSHIFT  8
+    JSHIFT  16
 #endif
 
 .Lflags_out:                    /* into EFLAGS */

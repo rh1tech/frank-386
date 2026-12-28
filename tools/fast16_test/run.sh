@@ -3,6 +3,7 @@
 # random real-mode programs, on ARM code under qemu-user.
 #   tools/fast16_test/run.sh [programs per CPU] [seed]
 #   tools/fast16_test/run.sh --jit [programs per CPU] [seed]     with its traces (fast16_jit.c)
+#   tools/fast16_test/run.sh --frames [programs per CPU] [seed]  the same with the traces' fast ways for the stack
 #   tools/fast16_test/run.sh --32 [programs per CPU] [seed]      fast32 (fast32_m33.S), flat protected mode; and with paging (fast32p_m33.S)
 #   tools/fast16_test/run.sh --jit32 [programs per CPU] [seed]   and its traces (fast32_jit.c)
 #   tools/fast16_test/run.sh --protected [programs per CPU] [seed]      fast16 in 16-bit protected mode
@@ -26,15 +27,17 @@ if [[ "${1:-}" == --32 || "${1:-}" == --protected ]]; then
     for p in "${pids[@]}"; do wait "$p"; done
     exit
 fi
-if [[ "${1:-}" == --jit || "${1:-}" == --jit32 ]]; then
-    [[ "$1" == --jit ]] || {
+if [[ "${1:-}" == --jit || "${1:-}" == --frames || "${1:-}" == --jit32 ]]; then
+    exact=(-DJIT16_EXACT=1)
+    [[ "$1" != --frames ]] || { exact=(-DJIT16_FRAMES=1); out="$out-frames"; }
+    [[ "$1" != --jit32 ]] || {
         sources[0]=fast32_test.c; out="$out-jit32"
         flags+=(-DF32_PAST_PAGES=1 -DF32_PAST_CACHE=1 -DPAST_LEAST=1u -DPAST_WORTH=1 -DPAST_PAGE=0 -DPAST_GAP=0 -DPAST_SAMPLES=1u -DPAST_ROUND=20000u -DPAST_FILL=0u
             -DPAST_WAIT=0u -DPAST_WAIT_MAX=0u -DPAST_LOOK=0u -DPAST_LOOKS=4u -DPAST_TIME=0u -DPAST_TIME_ANEW=0u -DPAST_BACK=0u -DPAST_SHORT=250000u -DPAST_AGO=4000000u      # (in no time)
             -DJIT32_TEST_LEAVES=3u)
     }
     shift
-    flags+=(-DFAST16_JIT=1 -DJIT16_EXACT=1 -DJIT16_HOT=1u -DJIT16_BIG_HOT=1u -DJIT16_ENOUGH=0u -DJIT32_HOT=1u -DXLAT=1 -DXLAT_HOST_TEST -DXLAT_ARENA_SIZE=524288u
+    flags+=(-DFAST16_JIT=1 "${exact[@]}" -DJIT16_HOT=1u -DJIT16_BIG_HOT=1u -DJIT16_ENOUGH=0u -DJIT32_HOT=1u -DXLAT=1 -DXLAT_HOST_TEST -DXLAT_ARENA_SIZE=524288u
         -DXLAT_SLICE_US=400u -DXLAT_TRACES=1 -DXLAT_HLE=1 -I../../src/fdos/xlat)
     sources+=(../../src/fdos/xlat/*.c ../../src/xrip386/fast16_jit.c ../../src/xrip386/fast32_jit.c)
     [[ "$out" != *-jit32 ]] || {        # with the copy of src/xrip386/lent_code.h, as memmap.ld.in has it
@@ -45,7 +48,7 @@ if [[ "${1:-}" == --jit || "${1:-}" == --jit32 ]]; then
     }
     # a small arena: every trace makes room for itself; a large one: they stay
     arm-linux-gnueabihf-gcc "${flags[@]}" -DJIT32_PATIENCE=1u -DXLAT_SRAM_ARENA_SIZE=1536u -DJIT32_TEST_ARENA=2560u -DJIT16_PAYS=0u -DJIT16_MARGIN=0u \
-        -DJIT16_BATCH=64u -DJIT32_BIG=0x3C00u -DJIT32_TRACES=40u -DJIT32_ENOUGH=0u -DROOM_WAIT=4096u -DROOM_WAIT_MAX=8192u "${sources[@]}" -lm -Wl,-z,noexecstack -o "$out-small"
+        -DJIT16_BATCH=64u -DJIT32_BIG=0x3C00u -DJIT32_TRACES=40u -DJIT16_BIG_TRACES=40u -DJIT16_BIG_SLOTS=1024u -DJIT32_ENOUGH=0u -DROOM_WAIT=4096u -DROOM_WAIT_MAX=8192u "${sources[@]}" -lm -Wl,-z,noexecstack -o "$out-small"
     arm-linux-gnueabihf-gcc "${flags[@]}" -DJIT32_PATIENCE=2u -DXLAT_SRAM_ARENA_SIZE=36864u -DJIT32_TEST_ARENA=24576u -DJIT32_ENOUGH=0u -DROOM_WAIT=4096u -DROOM_WAIT_MAX=8192u "${sources[@]}" -lm \
         -Wl,-z,noexecstack -o "$out"
     qemu-arm "$out-small" "${1:-25000}" "${2:-1}" | grep -v '^\[op_'
@@ -57,7 +60,7 @@ if [[ "${1:-}" == --bench ]]; then
     python3 -I count.py "$out" f
     exit
 fi
-[[ "$out" == *-jit32 ]] || qemu-arm "$out" --irq
+[[ "$out" == *-jit32 || "$out" == *-frames ]] || qemu-arm "$out" --irq
 pids=()
 for k in $(seq "$(nproc)"); do
     qemu-arm "$out" "${1:-25000}" $((${2:-1} + k * 10000000)) | grep -v '^\[op_' & pids+=($!)

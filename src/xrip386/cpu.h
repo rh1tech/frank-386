@@ -143,6 +143,17 @@ typedef struct {
     } f16;
 #endif
     uint16_t selector[6];
+#if FAST16 && FAST16_JIT
+    struct { // fast16_jit.c: for the traces of fast16
+        uint32_t es_host, ss_host; // as host addresses; es_host 0: C does the accesses
+        void *cpu;
+        uint32_t mode, known[2]; // the kind of traces for SS and DS as they are in known
+        uint32_t ss_clean;
+        /* The 64 KB from selector s on have no translated code and are all
+         * conventional memory if s > edge[s >> 8] */
+        uint16_t edge[256];
+    } t16;
+#endif
 } cpu_state_t;
 /* Declare these before the field-alias macros below. */
 #if defined(__arm__) || defined(__thumb__)
@@ -180,6 +191,14 @@ _Static_assert(__builtin_offsetof(cpu_state_t, f16.result) == 96 &&
                __builtin_offsetof(cpu_state_t, f16.mask) == 192 &&
                __builtin_offsetof(cpu_state_t, selector) == 196,
                "fast16_m33.S uses these offsets");
+#if FAST16_JIT
+_Static_assert(__builtin_offsetof(cpu_state_t, t16.es_host) == 208 &&
+               __builtin_offsetof(cpu_state_t, t16.cpu) == 216 &&
+               __builtin_offsetof(cpu_state_t, t16.known) == 224 &&
+               __builtin_offsetof(cpu_state_t, t16.ss_clean) == 232 &&
+               __builtin_offsetof(cpu_state_t, t16.edge) == 236,
+               "fast16_m33.S uses these offsets");
+#endif
 #endif
 #endif
 extern cpu_state_t cpu_state;

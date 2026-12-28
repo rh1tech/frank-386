@@ -904,6 +904,9 @@ static void hle_mark(const hle_binding_t *binding)
          b <= (at + binding->len - 1u) >> XLAT_CODE_BLOCK_SHIFT && b < XLAT_CODE_MAP_BYTES * 8u;
          ++b)
         xlat_code_map[b >> 3] |= (uint8_t)(1u << (b & 7u));
+#if FAST16_JIT
+    jit16_marked(from, at + binding->len);
+#endif
 }
 
 static unsigned hle_set(uint32_t key)
@@ -2255,6 +2258,9 @@ static void rebuild_maps(void)
                  b <= (linear + len - 1u) >> XLAT_CODE_BLOCK_SHIFT && b < XLAT_CODE_MAP_BYTES * 8u;
                  ++b)
                 xlat_code_map[b >> 3] |= (uint8_t)(1u << (b & 7u));
+#if FAST16_JIT
+            jit16_marked(from, linear + len);
+#endif
             d += 8 + ((len + 3u) & ~3u);
         }
     }
@@ -2655,6 +2661,9 @@ static int publish_region(const xlat_rt_t *rt, uint16_t ip, int trace_min,
         for (uint32_t b = from >> XLAT_CODE_BLOCK_SHIFT;
              b <= (linear + len - 1u) >> XLAT_CODE_BLOCK_SHIFT && b < XLAT_CODE_MAP_BYTES * 8u; ++b)
             xlat_code_map[b >> 3] |= (uint8_t)(1u << (b & 7u));
+#if FAST16_JIT
+        jit16_marked(from, linear + len);
+#endif
         d += 8 + ((len + 3u) & ~3u);
     }
     r->live = 1;

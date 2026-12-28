@@ -15,7 +15,16 @@
  *   STATS            jit16_stats_t
  *   UNLINKED(at, x)  the code of an exit at address at whose trace x goes
  *   SKIP(hw2, to)    halfwords of data after a branch
+ *   LINEAR(base), KIND_HASH(base)  if a trace's base has more in it than an address
  */
+#ifndef BIG_TRACES              /* with much room: so many traces and slots */
+#define BIG_TRACES JIT32_TRACES
+#define BIG_SLOTS JIT32_SLOTS
+#endif
+#ifndef LINEAR
+#define LINEAR(base) (base)
+#define KIND_HASH(base) 0u
+#endif
 /* So many jumps to an address within PERIOD * 1024 instructions make a
  * trace; the heat halves then. */
 #ifndef JIT16_HOT
@@ -56,7 +65,7 @@ struct jit_place PLACE = { jit16_tables.heat, jit16_tables.slot, (1u << JIT16_BI
 #define GOES 0x8000u            /* compact() */
 static jit16_slot_t *slot_of(uint32_t base, uint32_t ip)
 {
-    jit16_slot_t *s = &SLOTS[(base + ip) & (N_SLOTS - 1u)];
+    jit16_slot_t *s = &SLOTS[(LINEAR(base) + ip + KIND_HASH(base)) & (N_SLOTS - 1u)];
     const uint32_t tag = tag_of(base, ip);
     for (unsigned k = 0; k < JIT16_PROBES && s->tag != EMPTY; ++k, ++s)
         if (s->tag == tag) return s;
@@ -64,7 +73,7 @@ static jit16_slot_t *slot_of(uint32_t base, uint32_t ip)
 }
 static void enter(uint32_t base, uint32_t ip, uint32_t code)
 {
-    jit16_slot_t *s = &SLOTS[(base + ip) & (N_SLOTS - 1u)];
+    jit16_slot_t *s = &SLOTS[(LINEAR(base) + ip + KIND_HASH(base)) & (N_SLOTS - 1u)];
     for (unsigned k = 1; k < JIT16_PROBES && s->tag < GONE; ++k) ++s;
     /* (one that loses its slot is still reached by its links) */
     s->code = code;
@@ -239,7 +248,7 @@ static bool wins_room(uint32_t words)
         uint32_t need = of_density(d - 1u + JIT16_MARGIN, words);
         if (need < JIT16_PAYS) need = JIT16_PAYS;
         need = need * 128u / (rec.n * JIT16_WORTH) + 1u;
-        J->need[(rec.head_cs + rec.head) & (N_COUNTS - 1u)] = (uint16_t)(need < 0xFFFFu ? need : 0xFFFFu);
+        J->need[(LINEAR(rec.head_cs) + rec.head) & (N_COUNTS - 1u)] = (uint16_t)(need < 0xFFFFu ? need : 0xFFFFu);
         STATS.cold++;
         return false;
     }
@@ -257,7 +266,7 @@ static bool wins_room(uint32_t words)
 /* ---- recording ---- */
 static bool record_begin(uint32_t base, uint32_t ip)
 {
-    const uint32_t hash = (base + ip) & (N_COUNTS - 1u);
+    const uint32_t hash = (LINEAR(base) + ip) & (N_COUNTS - 1u);
     const uint8_t tries = J->tries[hash];
     rec.jumps = HOT + tries * 256u;
     COUNTS[hash] = 0;
@@ -279,6 +288,7 @@ static void forget_all(void)
     memset(COUNTS, 256u - HOT, N_COUNTS);
     memset(HEATS, 0xFF, MAX_TRACES * sizeof(*HEATS));
     memset(xlat_code_map, 0, sizeof(xlat_code_map));
+    jit16_unmarked();
     n_traces = 0;
     start[0] = 0;
     STATS.live = 0;
@@ -302,12 +312,12 @@ static void use_room(uint8_t *where, uint32_t size)
     if (where != home && size >= JIT32_BIG) {
         uint8_t *at = home;
         uint32_t left = home_size;
-        max_traces = JIT32_TRACES;
+        max_traces = BIG_TRACES;
         jit16_slot_t *const slot = (jit16_slot_t *)(void *)((uint8_t *)part(&at, &left, N_COUNTS +
-                                    (JIT32_SLOTS + JIT16_PROBES - 1u) * sizeof(jit16_slot_t)) + N_COUNTS);
-        PLACE = (struct jit_place){ part(&at, &left, JIT32_TRACES * 2u), slot, JIT32_SLOTS - 1u };
-        start = part(&at, &left, (JIT32_TRACES + 1u) * 2u);
-        number = part(&at, &left, JIT32_TRACES * 2u);
+                                    (BIG_SLOTS + JIT16_PROBES - 1u) * sizeof(jit16_slot_t)) + N_COUNTS);
+        PLACE = (struct jit_place){ part(&at, &left, BIG_TRACES * 2u), slot, BIG_SLOTS - 1u };
+        start = part(&at, &left, (BIG_TRACES + 1u) * 2u);
+        number = part(&at, &left, BIG_TRACES * 2u);
     } else {
         max_traces = JIT16_TRACES;
         PLACE = (struct jit_place){ jit16_tables.heat, jit16_tables.slot, (1u << JIT16_BITS) - 1u };

@@ -405,6 +405,9 @@ static void mark(uint32_t lo, uint32_t hi)              /* EIPs */
     if (paged) { lo = physical_of(lo); hi = physical_of(hi); }
     for (uint32_t b = lo >> XLAT_CODE_BLOCK_SHIFT; b <= (hi - 1u) >> XLAT_CODE_BLOCK_SHIFT; ++b)
         xlat_code_map[(b & 0x3FFFu) >> 3] |= (uint8_t)(1u << (b & 7u));
+    lo &= 0xFFFFFu;             /* (across 1 MB: fast16's traces begin with none) */
+    hi &= 0xFFFFFu;
+    if (lo < hi) jit16_marked(lo, hi);
 }
 #define BIT(map, k) ((map)[(k) >> 5] >> ((k) & 31u) & 1u)
 #define SET(map, k) ((map)[(k) >> 5] |= 1u << ((k) & 31u))

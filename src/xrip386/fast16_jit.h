@@ -14,7 +14,10 @@
 #ifndef JIT16_TRACES
 #define JIT16_TRACES 256
 #endif
+#define JIT16_SLICE 512                 /* f16j_refill: the traces look for interrupts after so many instructions */
+#ifndef JIT16_MAX
 #define JIT16_MAX 48u                   /* instructions of a trace, below a batch (f16j_refill) */
+#endif
 #define JIT32_RUN 256                   /* instructions between two starts at the head of a loop, at most (f32j_refill); */
 #define JIT32P_RUN 1024                 /* with paging */
 /* fast32p's table of pages: a word is the host's address of offset 0 as that
@@ -77,6 +80,8 @@ void *jit16_memory(uint32_t size);      /* PSRAM */
 extern const uint32_t jit16_memory_size;
 void jit16_tick(uint32_t count);        /* so many instructions are to run: the counters start again, now and then */
 void jit16_code_written(void);          /* xlat_write_lo .. xlat_write_hi */
+void jit16_marked(uint32_t lo, uint32_t hi);            /* xlat_code_map has marks there now, */
+void jit16_unmarked(void);              /* or has none */
 void jit16_move(uint8_t *arena, uint32_t size);         /* forgets all; from here on the traces have their place there */
 bool jit16_full(void);                  /* they could use more */
 
