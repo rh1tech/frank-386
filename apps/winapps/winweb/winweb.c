@@ -99,6 +99,7 @@ static int bare;                        /* the page on display has too little me
                                            and frames, 2: style sheets, too */
 static bool memory_told;                /* that some was missing */
 static bool no_page;                    /* the page on display says why there is none */
+static bool partly;                     /* the rest of the page on display has not come */
 #define NO_MEMORY   "There is not enough memory for this page."
 static bool keeps_files = true;         /* on the disk, for the next time */
 static bool clear_files;                /* the user wants them to go */
@@ -296,8 +297,8 @@ static struct {
     char *head;                         /* of the answer: "Name: value\n" ... */
     uint32_t head_len, head_room;
     bool heads;                         /* they are wanted */
-    int asked;                          /* a script's request, its number */
-    const page *asked_by;
+    int asked;                          /* a script's request that is under way, its number */
+    const page *asked_by;               /* NULL: what comes is not for a script */
 } line;
 
 /* The last line of what the driver has said */
@@ -906,6 +907,7 @@ typedef struct copy {
     uint32_t len, id, used;
     int charset;
     uint8_t kind;
+    bool partly;
 } copy;
 
 static copy *copies;
@@ -1009,6 +1011,7 @@ static void copy_add(uint8_t *data, uint32_t len, int charset, uint8_t kind)
     c->len = len;
     c->charset = charset;
     c->kind = kind;
+    c->partly = partly;
     c->id = now_id;
     c->used = work_count;
     c->next = copies;
@@ -1938,7 +1941,7 @@ static void focus_text(bool first)
 
 static struct {
     dos_net_inflate *z;
-    bool packed;
+    bool packed, unpacked;              /* unpacked: to its end */
     bool (*put)(const uint8_t *data, uint32_t len);
     uint8_t *data;                      /* collected */
     uint32_t len, room, limit;
@@ -2013,6 +2016,7 @@ static bool packed_begin(void)
     }
     net->inflate_start(in.z, DOS_NET_GZIP, unpacked, NULL);
     in.packed = true;
+    in.unpacked = false;
     return true;
 }
 
@@ -2022,7 +2026,9 @@ static int net_data(void *context, const uint8_t *data, uint32_t len)
     cache_data(data, len);
     if (!in.packed)
         return in.put(data, len);
-    if (net->inflate_feed(in.z, data, len) >= 0)
+    const int state = net->inflate_feed(in.z, data, len);
+    in.unpacked = state > 0;
+    if (state >= 0)
         return 1;
     if (!line.cut && !stop && !closing)
         cut("The packed file is damaged.");
@@ -2212,7 +2218,7 @@ static bool page_begin(const char *url, uint8_t kind, int charset)
     }
     absent = 0;
     bare = in.of->bare;
-    no_page = false;
+    no_page = partly = false;
     if (in.reload)
         forget_silent();
     /* It goes before there is a new one: with its scripts it can have nearly all
@@ -2454,6 +2460,8 @@ static void say_done(void)
                  (LPSTR)(bare > 1 ? " and style sheets" : ""));
     else if (small)
         put(t, sizeof(t), "Done, but there was not enough memory for all of this page: View, Page Messages.");
+    else if (partly)
+        put(t, sizeof(t), "Not all of this page has come: F5 loads it again.");
     else if (absent)
         wsprintf(t, "Done, but %d file%s missing: View, Page Messages.", absent,
                  (LPSTR)(absent > 1 ? "s are" : " is"));
@@ -3266,6 +3274,7 @@ static void copy_show(const copy *c, const char *url, uint8_t kind)
         held = NULL;
         return;
     }
+    partly = c->partly;
     if (kind == KIND_PICTURE) {
         collect(c->data, c->len);
     } else {
@@ -3899,6 +3908,7 @@ static void load(void)                  /* what is wanted */
                     show_error(t);
                 }
                 if (in.began) {
+                    partly = partly || (!no_page && (result != DOS_NET_DONE || (in.packed && !in.unpacked)));
                     page_finish();
                     page_place(w.how);
                     if (w.automatic)
@@ -4645,6 +4655,8 @@ static int ask_now(const page *p, const request *r, reply *to)
     }
     in_clear();
     free(lines);
+    /* This page may go while the next one is on its way, which is not to be dropped then */
+    line.asked_by = NULL;
     return result;
 }
 

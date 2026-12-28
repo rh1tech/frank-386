@@ -1304,7 +1304,8 @@ does not fit, it is shown without its scripts and frames, then without its style
 sheets, too, and the status line says so ("Done, without scripts: there is not
 enough memory for them."); Page Messages has the size of the page and of the
 largest free piece. A page of the network on which nothing can be seen gets
-"Done, but there is nothing to see on this page".
+"Done, but there is nothing to see on this page"; one that has ended too early
+"Not all of this page has come: F5 loads it again".
 
 `WINWEB.INI` in the Windows directory has `[Settings]` (`Home`, `Search`: the
 address that the words are appended to, `TextSize` 0..2, `Pictures`, `Styles`,
