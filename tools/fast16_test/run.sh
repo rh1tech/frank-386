@@ -4,6 +4,7 @@
 #   tools/fast16_test/run.sh [programs per CPU] [seed]
 #   tools/fast16_test/run.sh --jit [programs per CPU] [seed]     with its traces (fast16_jit.c)
 #   tools/fast16_test/run.sh --frames [programs per CPU] [seed]  the same with the traces' fast ways for the stack
+#   tools/fast16_test/run.sh --display [programs per CPU] [seed] --jit with src/vga.c, and more programs that write to it
 #   tools/fast16_test/run.sh --32 [programs per CPU] [seed]      fast32 (fast32_m33.S), flat protected mode; and with paging (fast32p_m33.S)
 #   tools/fast16_test/run.sh --jit32 [programs per CPU] [seed]   and its traces (fast32_jit.c)
 #   tools/fast16_test/run.sh --protected [programs per CPU] [seed]      fast16 in 16-bit protected mode
@@ -43,8 +44,13 @@ if [[ "${1:-}" == --32 || "${1:-}" == --protected ]]; then
     for p in "${pids[@]}"; do wait "$p"; done
     exit
 fi
-if [[ "${1:-}" == --jit || "${1:-}" == --frames || "${1:-}" == --jit32 ]]; then
+if [[ "${1:-}" == --jit || "${1:-}" == --frames || "${1:-}" == --jit32 || "${1:-}" == --display ]]; then
     exact=(-DJIT16_EXACT=1)
+    [[ "$1" != --display ]] || {
+        out="$out-display"
+        flags+=(-DVGA_C -I../../drivers/psram)
+        sources+=(vga_c.c ../../src/video_profile.c)
+    }
     [[ "$1" != --frames ]] || { exact=(-DJIT16_FRAMES=1); out="$out-frames"; }
     [[ "$1" != --jit32 ]] || {
         sources[0]=fast32_test.c; out="$out-jit32"
@@ -76,7 +82,7 @@ if [[ "${1:-}" == --bench ]]; then
     python3 -I count.py "$out" f
     exit
 fi
-[[ "$out" == *-jit32 || "$out" == *-frames ]] || qemu-arm "$out" --irq
+[[ "$out" == *-jit32 || "$out" == *-frames || "$out" == *-display ]] || qemu-arm "$out" --irq
 pids=()
 for k in $(seq "$(nproc)"); do
     qemu-arm "$out" "${1:-25000}" $((${2:-1} + k * 10000000)) | grep -v '^\[op_' & pids+=($!)

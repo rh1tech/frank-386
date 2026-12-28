@@ -308,9 +308,26 @@ uint32_t get_uticks();
 #if FAST32
 /* A byte written to A0000-AFFFF is one store, at base + (offset << shift),
  * when there is a base (fast32_m33.S). The same less A0000 << shift for the
- * traces, each made for one shift: linear for 0, planar for 2, or 0. */
-typedef struct { uint8_t *base; uint32_t shift; uintptr_t linear, planar; } vga_direct_t;
+ * traces, each made for one shift: linear for 0, planar for 2, or 0.
+ * planes: 0, or a byte written goes to these planes, one byte each (FF where),
+ * as it is or, latched, from the latch. plane_read: a byte read is that of the
+ * plane read_shift / 8, and sets the latch. For what is below VGA_LENT_FROM. */
+typedef struct {
+    uint8_t *base; uint32_t shift; uintptr_t linear, planar;
+    uint32_t planes; uint8_t latched, plane_read, read_shift;
+    uint8_t near, plain;        /* for vga.c: planes that are not lent; write mode 0 without logic */
+} vga_direct_t;
 extern vga_direct_t vga_direct;
+#if VGA_LENDS
+/* The display of the guest, for who has an address of A0000-AFFFF or one of
+ * its ports and need not look any further. */
+extern VGAState *vga_lender;
+/* REP STOS (from is NULL: the bytes of value again and again) or MOVS from RAM
+ * to A0000 + at in planes: so many of n bytes were written; 0: one by one. */
+uint32_t vga_planes_run(uint32_t at, const uint8_t *from, uint32_t value, uint32_t n);
+/* REP MOVSB from there to there */
+uint32_t vga_planes_move(uint32_t to, uint32_t from, uint32_t n);
+#endif
 #endif
 
 #endif /* VGA_H */

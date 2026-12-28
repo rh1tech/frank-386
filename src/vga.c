@@ -510,7 +510,7 @@ static inline bool host_text_access(const VGAState *s)
 #if VGA_LENDS
 static uint32_t vga_near = 0x40000u;    /* what is below is in SRAM */
 static uint8_t *vga_far;                /* + offset: the rest, in PSRAM */
-static VGAState *vga_lender;
+VGAState *vga_lender;
 uint32_t vga_lent_accesses;
 volatile bool vga_lent_look;
 static uint8_t *__attribute__((noinline)) __not_in_flash_func(vga_far_at)(uint32_t off)
@@ -562,40 +562,94 @@ static uint8_t *vbe101_psram;
  * register that takes part. No such place in VBE 101h: its banks are not
  * contiguous. */
 vga_direct_t vga_direct;
+static const uint32_t mask16[16];
+static inline bool vga_plain(const VGAState *s)
+{
+    return !(s->gr[VGA_GFX_MODE] & 3) && s->gr[VGA_GFX_BIT_MASK] == 0xff &&
+           !(s->gr[VGA_GFX_DATA_ROTATE] | s->gr[VGA_GFX_SR_ENABLE]);
+}
+/* The planes to write to have changed, and nothing else (vga_direct.near) */
+static __attribute__((noinline)) void __not_in_flash_func(vga_direct_planes)(const VGAState *s)
+{
+    const unsigned planes = s->sr[VGA_SEQ_PLANE_WRITE] & 15;
+    uint8_t *const base = vga_direct.plain && planes && !(planes & (planes - 1)) ? s->vga_ram + __builtin_ctz(planes) : NULL;
+    vga_direct.planes = vga_direct.plain | vga_direct.latched ? mask16[planes] : 0;
+    vga_direct.base = base;
+    vga_direct.planar = base ? (uintptr_t)base - (0xA0000u << 2) : 0;
+}
 static void __not_in_flash_func(vga_direct_update)(const VGAState *s)
 {
-    uint8_t *base = NULL;
-    uint32_t shift = 0;
+    vga_direct_t now = { 0 };
 #if !defined(MURM_EXT_SLAVE) && !defined(MURM_EXT_HOST)
     const uint32_t mask = vga_phys_addr_mask(s);
+    const uint8_t mode = s->gr[VGA_GFX_MODE];
 #ifdef VGA_VBE101_BANDED
     const bool banded = vbe101_psram != NULL;
 #else
     const bool banded = false;
 #endif
     if (!banded && mask == 0x3ffffu && ((s->gr[VGA_GFX_MISC] >> 2) & 3) == 1) {
-        const unsigned planes = s->sr[VGA_SEQ_PLANE_WRITE] & 15;
-        shift = s->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M ? 0 : 2;
-        if (!shift) {
+        if (s->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M) {
             const uint32_t bank = s->bank_offset & mask & ~0xffffu;
+            if ((s->sr[VGA_SEQ_PLANE_WRITE] & 15) == 15
 #if VGA_LENDS
-            if (planes == 15 && bank < vga_near - 0xffffu) base = s->vga_ram + bank;
-#else
-            if (planes == 15) base = s->vga_ram + bank;
+                && bank < vga_near - 0xffffu
 #endif
-        } else if (!(s->gr[VGA_GFX_MODE] & 0x13) && s->gr[VGA_GFX_BIT_MASK] == 0xff &&
-                   !(s->gr[VGA_GFX_DATA_ROTATE] | s->gr[VGA_GFX_SR_ENABLE]) &&
+                ) {
+                now.base = s->vga_ram + bank;
+                now.linear = (uintptr_t)now.base - 0xA0000u;
+            }
+        } else {
+            now.shift = 2;
+            now.near = !(mode & 0x10) && !s->bank_offset;
 #if VGA_LENDS                       /* (who writes there looks for VGA_LENT_FROM only) */
-                   vga_near >= VGA_LENT_FROM &&
+            now.near &= vga_near >= VGA_LENT_FROM;
 #endif
-                   planes && !(planes & (planes - 1)) && !s->bank_offset) {
-            base = s->vga_ram + __builtin_ctz(planes);
         }
     }
+    if (now.near) {
+        now.plain = vga_plain(s);
+        now.latched = (mode & 3) == 1;
+        now.plane_read = !(mode & 8);
+        now.read_shift = (s->gr[VGA_GFX_PLANE_READ] & 3) * 8;
+    }
 #endif
-    const uintptr_t from = base ? (uintptr_t)base - (0xA0000u << shift) : 0;
-    vga_direct = (vga_direct_t){ base, shift, shift ? 0 : from, shift ? from : 0 };
+    vga_direct = now;
+    if (now.near) vga_direct_planes(s);
 }
+#if VGA_LENDS
+/* The word of all planes for a byte at A0000 + at */
+#define PLANES_AT(at) ((uint32_t *)(void *)vga_lender->vga_ram + (at))
+#define PLANES_END (VGA_LENT_FROM >> 2)
+uint32_t vga_planes_run(uint32_t at, const uint8_t *from, uint32_t value, uint32_t n)
+{
+    const uint32_t to = vga_direct.planes, latch = vga_lender->latch;
+    if (!to || at >= PLANES_END) return 0;
+    if (n > PLANES_END - at) n = PLANES_END - at;
+    uint32_t *w = PLANES_AT(at);
+    for (uint32_t k = 0; k < n; ++k, ++w) {
+        const uint32_t all = vga_direct.latched ? latch : (from ? from[k] : (uint8_t)(value >> (k & 3u) * 8u)) * 0x01010101u;
+        *w = (*w & ~to) | (all & to);
+    }
+    return n;
+}
+uint32_t vga_planes_move(uint32_t to, uint32_t from, uint32_t n)
+{
+    const uint32_t planes = vga_direct.planes;
+    if (!planes || !vga_direct.plane_read || to >= PLANES_END || from >= PLANES_END) return 0;
+    if (n > PLANES_END - to) n = PLANES_END - to;
+    if (n > PLANES_END - from) n = PLANES_END - from;
+    uint32_t *w = PLANES_AT(to), latch = 0;
+    const uint32_t *r = PLANES_AT(from);
+    for (uint32_t k = 0; k < n; ++k, ++w) {
+        latch = *r++;
+        const uint32_t all = vga_direct.latched ? latch : (uint8_t)(latch >> vga_direct.read_shift) * 0x01010101u;
+        *w = (*w & ~planes) | (all & planes);
+    }
+    if (n) vga_lender->latch = latch;
+    return n;
+}
+#endif
 #else
 #define vga_direct_update(s) ((void)0)
 #endif
@@ -2016,6 +2070,12 @@ void __not_in_flash_func(vga_ioport_write)(VGAState *s, uint32_t addr, uint32_t 
         printf("vga: write SR%x = 0x%02x\n", s->sr_index, val);
 #endif
         s->sr[s->sr_index] = val & sr_mask[s->sr_index];
+#if FAST32
+        if (s->sr_index == VGA_SEQ_PLANE_WRITE && vga_direct.near) {
+            vga_direct_planes(s);
+            break;
+        }
+#endif
         vga_direct_update(s);
 #if VGA_LENDS
         if (s->sr_index == VGA_SEQ_MEMORY_MODE) vga_lent_look = true;
@@ -2052,6 +2112,12 @@ void __not_in_flash_func(vga_ioport_write)(VGAState *s, uint32_t addr, uint32_t 
         printf("vga: write GR%x = 0x%02x\n", s->gr_index, val);
 #endif
         s->gr[s->gr_index] = val & gr_mask[s->gr_index];
+#if FAST32
+        if (vga_direct.near) {          /* what changes nothing there, or little */
+            if (s->gr_index == VGA_GFX_PLANE_READ) vga_direct.read_shift = (val & 3) * 8;
+            if (s->gr_index != VGA_GFX_MODE && s->gr_index != VGA_GFX_MISC && vga_direct.plain == vga_plain(s)) break;
+        }
+#endif
         vga_direct_update(s);
         break;
     case 0x3b4:
@@ -2370,28 +2436,23 @@ static const uint32_t mask16[16] __not_in_flash("mask16") = {
 
 //#define DEBUG_VGA_MEM
 //#define TARGET_FMT_plx "%x"
-void IRAM_ATTR vga_mem_write16(VGAState *s, uint32_t addr, uint16_t val16)
+/* A word or dword: at once in chain 4 with all planes */
+static void __attribute__((noinline)) __not_in_flash_func(vga_mem_write_wide)(VGAState *s, uint32_t addr, uint32_t val, unsigned size)
 {
 #ifdef MURM_EXT_HOST
     if (!host_text_access(s)) return;
 #endif
-	cp_vga_write();
-    if (!(s->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M)) {
-        vga_mem_write(s, addr, val16);
-        vga_mem_write(s, addr + 1, val16 >> 8);
+    if (!(s->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M) || (s->sr[VGA_SEQ_PLANE_WRITE] & 15) != 15) {
+        for (; size; --size, val >>= 8) vga_mem_write(s, addr++, (uint8_t)val);
         return;
     }
-    uint32_t val = val16;
-
-    int memory_map_mode, plane, mask;
-
+	cp_vga_write();
 #ifdef DEBUG_VGA_MEM
     printf("vga: [0x" TARGET_FMT_plx "] = 0x%02x\n", addr, val);
 #endif
     /* convert to VGA memory offset */
-    memory_map_mode = (s->gr[VGA_GFX_MISC] >> 2) & 3;
     addr &= 0x1ffff;
-    switch(memory_map_mode) {
+    switch((s->gr[VGA_GFX_MISC] >> 2) & 3) {
     case 0:
         break;
     case 1:
@@ -2413,63 +2474,11 @@ void IRAM_ATTR vga_mem_write16(VGAState *s, uint32_t addr, uint16_t val16)
     }
 
     /* chain 4 mode : simplest access */
-    plane = addr & 3;
-    mask = (1 << plane);
-    if (s->sr[VGA_SEQ_PLANE_WRITE] & mask) {
-        vga_phys_write16(s, addr, (uint16_t)val);
-    }
+    if (size == 2u) vga_phys_write16(s, addr, (uint16_t)val);
+    else vga_phys_write32(s, addr, val);
 }
-
-void IRAM_ATTR vga_mem_write32(VGAState *s, uint32_t addr, uint32_t val)
-{
-#ifdef MURM_EXT_HOST
-    if (!host_text_access(s)) return;
-#endif
-	cp_vga_write();
-    if (!(s->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M)) {
-        vga_mem_write(s, addr, val);
-        vga_mem_write(s, addr + 1, val >> 8);
-        vga_mem_write(s, addr + 2, val >> 16);
-        vga_mem_write(s, addr + 3, val >> 24);
-        return;
-    }
-
-    int memory_map_mode, plane, mask;
-
-#ifdef DEBUG_VGA_MEM
-    printf("vga: [0x" TARGET_FMT_plx "] = 0x%02x\n", addr, val);
-#endif
-    /* convert to VGA memory offset */
-    memory_map_mode = (s->gr[VGA_GFX_MISC] >> 2) & 3;
-    addr &= 0x1ffff;
-    switch(memory_map_mode) {
-    case 0:
-        break;
-    case 1:
-        if (addr >= 0x10000)
-            return;
-        addr += s->bank_offset;
-        break;
-    case 2:
-        addr -= 0x10000;
-        if (addr >= 0x8000)
-            return;
-        break;
-    default:
-    case 3:
-        addr -= 0x18000;
-        if (addr >= 0x8000)
-            return;
-        break;
-    }
-
-    /* chain 4 mode : simplest access */
-    plane = addr & 3;
-    mask = (1 << plane);
-    if (s->sr[VGA_SEQ_PLANE_WRITE] & mask) {
-        vga_phys_write32(s, addr, val);
-    }
-}
+void IRAM_ATTR vga_mem_write16(VGAState *s, uint32_t addr, uint16_t val) { vga_mem_write_wide(s, addr, val, 2u); }
+void IRAM_ATTR vga_mem_write32(VGAState *s, uint32_t addr, uint32_t val) { vga_mem_write_wide(s, addr, val, 4u); }
 
 #ifdef MURM_EXT_HOST
 bool vga_host_chain4_span(const VGAState *s, uint32_t addr, uint32_t len)
@@ -2548,7 +2557,7 @@ const uint8_t *vga_chain4_read_span(VGAState *s, uint32_t addr, uint32_t len)
 #endif
 }
 
-bool IRAM_ATTR vga_mem_write_string(VGAState *s, uint32_t addr, uint8_t *buf, int len)
+bool vga_mem_write_string(VGAState *s, uint32_t addr, uint8_t *buf, int len)
 {
 #ifdef MURM_EXT_HOST
     (void)s; (void)addr; (void)buf; (void)len;
@@ -2618,6 +2627,18 @@ void __not_in_flash("vga_mem_write") vga_mem_write(VGAState *s, uint32_t addr, u
     if (!host_text_access(s)) return;
 #endif
 	cp_vga_write();
+#if VGA_LENDS
+    if (vga_direct.linear && addr < 0x10000u) {
+        vga_direct.base[addr] = val8;
+        return;
+    }
+    if (vga_direct.planes && addr < PLANES_END) {
+        const uint32_t to = vga_direct.planes, all = vga_direct.latched ? s->latch : val8 * 0x01010101u;
+        uint32_t *const w = PLANES_AT(addr);
+        *w = (*w & ~to) | (all & to);
+        return;
+    }
+#endif
     uint32_t val = val8;
 
     int memory_map_mode, plane, write_mode, b, func_select, mask;
@@ -2787,6 +2808,13 @@ uint8_t __not_in_flash_func(vga_mem_read)(VGAState *s, uint32_t addr)
     if (!host_text_access(s)) return 0xff;
 #endif
 	cp_vga_read();
+#if VGA_LENDS
+    if (vga_direct.linear && addr < 0x10000u) return vga_direct.base[addr];
+    if (vga_direct.plane_read && addr < PLANES_END) {
+        s->latch = *PLANES_AT(addr);
+        return (uint8_t)(s->latch >> vga_direct.read_shift);
+    }
+#endif
     int memory_map_mode, plane;
     uint32_t ret;
 

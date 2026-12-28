@@ -1,6 +1,6 @@
-/* Host test: src/vga.c with a part of its memory lent (vga_lend()) and not:
- * the same random accesses read the same and leave the same. What is lent is
- * overwritten meanwhile.
+/* Host test: src/vga.c with a part of its memory lent (vga_lend()) and with
+ * the short ways of vga_direct, and without both: the same random accesses
+ * read the same and leave the same. What is lent is overwritten meanwhile.
  *   cc -O1 -w -DFAST32=1 -DFAST16_JIT=1 -DNO_PAGING -Itools/fast16_test/stub -Isrc -Idrivers/psram \
  *      tools/vga_lend_test.c src/video_profile.c -o vga-lend-test && ./vga-lend-test [programs] */
 #define __scratch_x(x)
@@ -30,6 +30,7 @@ static void run(unsigned lending, uint32_t from)
     uint32_t lent = 0;                  /* so many bytes */
     seed = from * 2654435761u + 1u;
     for (unsigned n = 0; n < 60000; ++n) {
+        if (!lending) vga_direct = (vga_direct_t){ 0 };     /* (each time: the registers make it anew) */
         if (lending) {
             other = other * 1103515245u + 12345u;
             if (!(other >> 16 & 63u)) {
@@ -50,7 +51,23 @@ static void run(unsigned lending, uint32_t from)
         const uint32_t r = rnd(), v = rnd();
         uint32_t a = r & 1 ? edge[(r >> 4) & 7u] + (r >> 8 & 15u) - 8u : r >> 8;
         a &= 0x1ffff;
-        switch (rnd() % 16u) {
+        switch (rnd() % 18u) {
+        case 16: {                  /* as f16_string(): STOS, MOVS from RAM */
+            uint8_t b[300];
+            const uint32_t length = v % sizeof(b) + 1u, pattern = rnd();
+            const bool fill = r >> 7 & 1u;
+            a &= 0xffff;
+            if (length > 0x10000u - a) break;
+            for (unsigned k = 0; k < sizeof(b); ++k) b[k] = fill ? (uint8_t)(pattern >> 8 * (k & 3u)) : (uint8_t)(v + k * 7u);
+            for (uint32_t k = lending ? vga_planes_run(a, fill ? NULL : b, pattern, length) : 0; k < length; ++k) vga_mem_write(s, a + k, b[k]);
+            break;
+        }
+        case 17: {                  /* and MOVSB */
+            const uint32_t length = v % 300u + 1u, to = r & 0x20u ? a + (rnd() & 7u) : rnd() & 0xffffu;
+            if (a + length > 0x10000u || to + length > 0x10000u) break;
+            for (uint32_t k = lending ? vga_planes_move(to, a, length) : 0; k < length; ++k) vga_mem_write(s, to + k, vga_mem_read(s, a + k));
+            break;
+        }
         case 0: case 1: vga_mem_write(s, a, (uint8_t)v); break;
         case 2: vga_mem_write16(s, a, (uint16_t)v); break;
         case 3: case 4: vga_mem_write32(s, a, v); break;
@@ -70,7 +87,7 @@ static void run(unsigned lending, uint32_t from)
             else if (k == 3) { vga_ioport_write(s, 0x3c4, 4); vga_ioport_write(s, 0x3c5, mode[v & 3u]); }
             else if (k == 5) { vbe_write(s, 0, VBE_DISPI_INDEX_BANK); vbe_write(s, 1, v & 1 ? 3 : v >> 1 & 3u); }
             else if (k == 4) { vga_ioport_write(s, 0x3ce, 6); vga_ioport_write(s, 0x3cf, v & 7u ? 5 : v >> 4 & 15u); }
-            else { vga_ioport_write(s, 0x3ce, v % 9u); vga_ioport_write(s, 0x3cf, v % 9u == 6u ? 5 : v % 9u == 8u ? 0xFF : v & 16u ? 0 : v >> 8 & 0xffu); }
+            else { vga_ioport_write(s, 0x3ce, v % 9u); vga_ioport_write(s, 0x3cf, v % 9u == 6u ? 5 : v % 9u == 8u && v & 0x60u ? 0xFF : v & 16u ? 0 : v >> 8 & 0xffu); }
             break;
         }
         case 14:                    /* no lending while such a mode is on; a clear may come before it is noticed */
@@ -88,7 +105,7 @@ static void run(unsigned lending, uint32_t from)
         }
     }
     if (lent) vga_take_back();
-    reads[lending] = hash;
+    reads[lending] = hash * 31u + s->latch;
     free(s);
 }
 

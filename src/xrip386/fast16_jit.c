@@ -40,7 +40,7 @@ enum { AX, CX, DX, BX, SP, BP, SI, DI };
 
 /* fast16_m33.S. _b: in traces that look for marks before they store */
 extern void f16j_refill(void), f16j_link(void), f16j_link_b(void), f16j_goto(void), f16j_goto_b(void), f16j_far(void), f16j_far_b(void),
-    f16j_interp(void), f16j_step(void), f16j_setsp(void), f16j_spcheck(void), f16j_string(void),
+    f16j_interp(void), f16j_step(void), f16j_setsp(void), f16j_spcheck(void), f16j_string(void), f16j_out8(void), f16j_out16(void),
     f16j_setds(void), f16j_setds_b(void), f16j_setds_ba(void),
     f16j_eread8(void), f16j_eread16(void), f16j_eread32(void), f16j_ewrite8(void), f16j_ewrite16(void), f16j_dwrite8(void), f16j_dwrite16(void),
     f16j_adc8(void), f16j_adc16(void), f16j_sbb8(void), f16j_sbb16(void),
@@ -2112,6 +2112,14 @@ static void translate_insn(void)
             break;
         default: step(); break;
         }
+        break;
+    case XO_IO:
+        if (in->sub != IO_OUT || !in->local) { step(); break; }
+        sync_cs(CS_OF(T.i));                    /* perhaps the interpreter does it: f16j_out8 */
+        arm_movw(E, A_R0, in->ip);
+        call_out(in->size == 8 ? f16j_out8 : f16j_out16, true);
+        site_behind(T.i);
+        T.host = HOST_NONE;
         break;
     case XO_FLAG: {
         if (in->sub > FL_CMC) { step(); break; }

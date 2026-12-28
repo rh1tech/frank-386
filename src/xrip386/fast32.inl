@@ -316,6 +316,9 @@ uint32_t F32_HOT(f32_out)(uint16_t port, uint32_t size, uint32_t ip)
 uint32_t F32_HOT(jit32_in8)(uint32_t port) { return port_read_sized((uint16_t)port, 1); }
 void F32_HOT(jit32_out)(uint32_t port, uint32_t value, uint32_t size)
 {
+#if FAST16_JIT
+    if (jit16_out(port, value, size)) return;       /* (a call: this SRAM is full) */
+#endif
     port_write_sized((uint16_t)port, size == 1 ? (uint8_t)value : (uint16_t)value, (uint8_t)size);
 }
 

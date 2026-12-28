@@ -66,7 +66,18 @@ void *xlat_test_near(size_t size)
 }
 #endif
 
-#ifdef NO_PAGING
+#ifdef VGA_C                    /* the display is src/vga.c: vga_c.c */
+#include "vga.h"
+static VGAState *display;
+extern const uint32_t display_state;
+void display_get(void *state, uint8_t *memory);
+void display_put(const void *state, const uint8_t *memory);
+void display_random(uint32_t (*rnd)(void));
+bool display_lent(void);
+static unsigned lent_programs;
+struct picture { uint8_t memory[0x40000], state[20480]; };
+static struct picture first_picture, last_picture, a_picture;
+#elif defined(NO_PAGING)
 #include "vga_lend.h"
 vga_direct_t vga_direct;      /* (vga.c: no direct writes) */
 #endif
@@ -79,7 +90,10 @@ static void bus_note(uint32_t v) { if (bus_trace) printf("  bus %08x\n", v); bus
  * it again). */
 static uint32_t last_read;
 static void bus_read_note(uint32_t v) { last_read = v; }
-#ifndef NO_PAGING
+#ifdef VGA_C                    /* (as pc.c) */
+#define VIDEO_READ(a, type) if (VGA_WINDOW(a)) { type v = 0; for (unsigned k = 0; k < sizeof(v); ++k) v |= (type)vga_mem_read(display, (a) - 0xA0000u + k) << 8 * k; return v; }
+#define VIDEO_WRITE(a, v) if (VGA_WINDOW(a)) { if (sizeof(v) == 1) vga_mem_write(display, (a) - 0xA0000u, v); else if (sizeof(v) == 2) vga_mem_write16(display, (a) - 0xA0000u, v); else vga_mem_write32(display, (a) - 0xA0000u, v); return; }
+#elif !defined(NO_PAGING)
 #define VIDEO_READ(a, type) if (video_linear && (a) - 0xA0000u <= 0x10000u - sizeof(type)) { type v; memcpy(&v, a000 + ((a) - 0xA0000u), sizeof(v)); return v; }
 #define VIDEO_WRITE(a, v) if (video_linear && (a) - 0xA0000u <= 0x10000u - sizeof(v)) { memcpy(a000 + ((a) - 0xA0000u), &(v), sizeof(v)); return; }
 #else
@@ -121,11 +135,23 @@ static void answer(void)
     dwordregs[regax] = dwordregs[regax] * 5u + 1u;
     active_cpu->native_done = false;
 }
-static u8 io_r8(void *o, int p) { (void)o; port_waits(p); port_flush(p); bus_note(p); return (u8)(p * 37 + 5); }
-static u16 io_r16(void *o, int p) { (void)o; port_waits(p); port_flush(p); bus_note(p + 1); return (u16)(p * 1237 + 5); }
+#ifdef VGA_C
+#define VGA_PORT(p) (((p) & ~0x1F) == 0x3C0)
+#define VGA_IN(p) if (VGA_PORT(p)) return vga_ioport_read(display, p);
+#define VGA_IN16(p) if (VGA_PORT(p)) { const u16 v = vga_ioport_read(display, p); return v | vga_ioport_read(display, (p) + 1) << 8; }
+#define VGA_OUT(p, v) if (VGA_PORT(p)) { vga_ioport_write(display, p, v); return; }
+#define VGA_OUT16(p, v) if (VGA_PORT(p) && (p) != 0x3DF) { vga_ioport_write(display, p, (v) & 255); vga_ioport_write(display, (p) + 1, (v) >> 8); return; }
+#else
+#define VGA_IN(p)
+#define VGA_IN16(p)
+#define VGA_OUT(p, v)
+#define VGA_OUT16(p, v)
+#endif
+static u8 io_r8(void *o, int p) { (void)o; VGA_IN(p) port_waits(p); port_flush(p); bus_note(p); return (u8)(p * 37 + 5); }
+static u16 io_r16(void *o, int p) { (void)o; VGA_IN16(p) port_waits(p); port_flush(p); bus_note(p + 1); return (u16)(p * 1237 + 5); }
 static u32 io_r32(void *o, int p) { (void)o; bus_note(p + 2); return (u32)p * 0x9e3779b1u; }
-static void io_w8(void *o, int p, u8 v) { (void)o; port_waits(p); port_flush(p); bus_note(p); bus_note(v); }
-static void io_w16(void *o, int p, u16 v) { (void)o; port_waits(p); port_flush(p); bus_note(p); bus_note(v); }
+static void io_w8(void *o, int p, u8 v) { (void)o; VGA_OUT(p, v) port_waits(p); port_flush(p); bus_note(p); bus_note(v); }
+static void io_w16(void *o, int p, u16 v) { (void)o; VGA_OUT16(p, v) port_waits(p); port_flush(p); bus_note(p); bus_note(v); }
 static void io_w32(void *o, int p, u32 v) { (void)o; bus_note(p); bus_note(v); }
 static int read_irq(void *o) { (void)o; return 0x60; }
 
@@ -426,8 +452,48 @@ static void rep_instruction(void)
 }
 #endif
 
+#ifdef VGA_C
+/* A register of the display, then */
+static void display_instruction(void)
+{
+    static const uint8_t index[] = { 2, 2, 2, 2, 4, 0, 1, 3, 4, 5, 8, 8, 7, 6 };
+    const unsigned k = below(sizeof(index)), port = k < 5u ? 0x3C4 : 0x3CE, r = rnd();
+    const uint8_t value = k < 4u ? (r & 1u ? 1u << (r >> 1 & 3u) : r >> 3 & 15u) : k == 4u ? (r & 1u ? 6 : 0x0E) :
+                          index[k] == 5u ? (r & 3u ? r >> 2 & 3u : r >> 2 & 0x1Bu) : index[k] == 6u ? (r & 7u ? 5 : r >> 3 & 15u) : r & 1u ? (index[k] == 8u ? 255 : 0) : r >> 1;
+    put(0xBA); put16(port);
+    put(0xB8); put(index[k]); put(value);
+    if (below(3)) { put(0xEF); return; }
+    put(0xEE); put(0x42); put(0x88); put(0xE0); put(0xEE);      /* OUT DX, AL; INC DX; MOV AL, AH; OUT DX, AL */
+}
+/* What games draw with: a byte or word by ES, at DI, SI or BX */
+static void drawing_instruction(void)
+{
+    if (!below(5)) {            /* a block: MOV CX, n; REP MOVSB, MOVSW, STOSB, STOSW */
+        put(0xB9); put16(below(4) ? below(24) : below(1500));
+        put(below(16) ? 0xF3 : 0xF2); put((uint8_t[]){ 0xA4, 0xA4, 0xA5, 0xAA, 0xAB }[below(5)]);
+        return;
+    }
+    static const uint8_t op[] = { 0x88, 0x88, 0x89, 0x89, 0x8A, 0x8B, 0x00, 0x01, 0x20, 0x09, 0x30, 0x31, 0x02, 0x03, 0x86, 0x87, 0xC6, 0xC7, 0xFE, 0xFF, 0x80, 0x81, 0x38, 0x3B };
+    static const uint8_t at[] = { 5, 5, 5, 4, 4, 7 };
+    const uint8_t o = op[below(sizeof(op))], near_by = below(3) ? 0 : 0x40;
+    unsigned which = below(8);
+    /* (not to SP) */
+    if (which == 4u && (o == 0x8B || o == 0x03 || o == 0x87)) which = 0;
+    if (o == 0xC6 || o == 0xC7) which = 0;
+    if (o == 0xFE || o == 0xFF) which &= 1u;
+    put(0x26); put(o); put((uint8_t)(near_by | which << 3 | at[below(sizeof(at))]));
+    if (near_by) put((uint8_t)rnd());
+    if (o == 0xC6 || o == 0x80) put((uint8_t)rnd());
+    if (o == 0xC7 || o == 0x81) put16(rnd());
+}
+#endif
+
 static void instruction(uint16_t cs)
 {
+#ifdef VGA_C
+    if (!below(8)) { display_instruction(); return; }
+    if (!below(4)) { drawing_instruction(); return; }
+#endif
 #ifndef NO_PAGING
     if (!below(8)) { rep_instruction(); return; }
 #endif
@@ -665,8 +731,21 @@ static int program(uint32_t seed)
     for (int k = 0; k < 8; ++k) t0.gpr[k] = rnd() << 16 | value16();
     t0.flags = (rnd() & 0x0CD5u) | 0x0202u;
     for (int k = 0; k < 6; ++k) t0.seg[k] = (uint16_t)((below(3) << 12) | (rnd() & 0xFFFu));
+#ifdef VGA_C
+    if (!below(2)) t0.seg[reges] = 0xA000 + (below(4) ? 0 : below(0x1000));
+    if (!below(6)) t0.seg[regds] = 0xA000 + (below(4) ? 0 : below(0x1000));
+    if (!below(8)) t0.seg[regds] = t0.seg[reges] = 0xA000;
+    /* DI and SI: often around the borders, where planes may be lent and where the window ends */
+    if (below(2)) t0.gpr[regdi] = (below(2) ? 0xC400u : 0x10000u) + below(12) - 6u - (uint32_t)(t0.seg[reges] >= 0xA000 && t0.seg[reges] < 0xB000 ? (t0.seg[reges] - 0xA000) << 4 : 0);
+    if (!below(3)) t0.gpr[regsi] = (below(2) ? 0xC400u : 0x10000u) + below(12) - 6u - (uint32_t)(t0.seg[regds] >= 0xA000 && t0.seg[regds] < 0xB000 ? (t0.seg[regds] - 0xA000) << 4 : 0);
+    display_random(rnd);
+    for (unsigned k = 0; k < 40u; ++k) vga_mem_write(display, rnd() & 0xFFFFu, (uint8_t)rnd());
+    memset(&first_picture, 0, sizeof(first_picture));
+    display_get(first_picture.state, first_picture.memory);
+#else
     if (!below(12)) t0.seg[reges] = 0xA000;
     if (!below(30)) t0.seg[regds] = 0xA000;
+#endif
     if (!below(40)) t0.seg[regcs] = (uint16_t)(0x9000 | below(0x1000));     /* the end of the window */
 #ifndef PROTECTED
     const bool upper = !below(8);
@@ -707,6 +786,12 @@ static int program(uint32_t seed)
     t0.ip = below(40) ? 0x100 + below(0xE000) : 0xFC00 + below(0x100);
 #ifdef PROTECTED
     pointers = !video;
+#endif
+#ifndef PROTECTED
+    if (t0.base[regcs] < 0xA0000u && t0.base[regcs] > 0x9FC00u) {   /* (IP would wrap, into the display) */
+        t0.seg[regcs] = (uint16_t)(0x9FC0u - below(0x100u));
+        t0.base[regcs] = (uint32_t)t0.seg[regcs] << 4;
+    }
 #endif
     if (t0.base[regcs] < 0xA0000u && t0.base[regcs] + t0.ip > 0x9FC00u) t0.ip = (0x9FC00u - t0.base[regcs]) & 0xFFFF;
 
@@ -791,7 +876,9 @@ static int program(uint32_t seed)
     int bad = 0;
 #if FAST16_JIT
     if (!below(64)) jit16_reset();      /* (else the traces of other programs stay in the arena) */
-#if VGA_LENDS
+#ifdef VGA_C
+    stub_timer.timerawl += 5000u;
+#elif VGA_LENDS
     if (!below(16)) {                   /* the display memory: lent, more of it, or back */
         static const uint32_t rooms[4] = { 0, 0xF000u, 0x30000u, JIT32_BIG };
         vga_lend_room = rooms[below(4)];
@@ -823,6 +910,9 @@ static int program(uint32_t seed)
         memset(a000, 0, sizeof(a000));
         const unsigned long retired0 = retired;
 #endif
+#ifdef VGA_C
+        display_put(first_picture.state, first_picture.memory);
+#endif
         set(&t);
         run_program(false, 20000);
         /* A program that changed its own code is not compared: XRIP fetches a
@@ -840,6 +930,10 @@ static int program(uint32_t seed)
 #endif
         memcpy(after, ram, used);
         memcpy(ram, before, used);
+#ifdef VGA_C
+        display_get(last_picture.state, last_picture.memory);
+        display_put(first_picture.state, first_picture.memory);
+#endif
         if (ended) {
             memcpy(ram + at, code, code_len);
 #if FAST16_JIT
@@ -860,6 +954,15 @@ static int program(uint32_t seed)
             fast_ran += fast16_retired - f0;
             slow_ran += retired - r0 - (fast16_retired - f0);
             get(&f);
+#ifdef VGA_C
+            lent_programs += display_lent();
+            display_get(a_picture.state, a_picture.memory);
+            if (memcmp(&a_picture, &last_picture, sizeof(a_picture))) {
+                f.hash = ~x.hash;
+                for (uint32_t i = 0, n = 0; i < sizeof(a_picture.memory) && n < 8; ++i)
+                    if (a_picture.memory[i] != last_picture.memory[i]) { printf("  display [%05x] xrip %02x fast16 %02x\n", i, last_picture.memory[i], a_picture.memory[i]); ++n; }
+            }
+#endif
 #ifndef NO_PAGING
             f.steps = retired - r0;
             off_memory();
@@ -956,6 +1059,10 @@ int main(int argc, char **argv)
     cpu->cb.pic_read_irq = read_irq;
     active_cpu = cpu;
     xrip_bind_memory();
+#ifdef VGA_C
+    display = vga_init(xlat_test_near(0x40000), 0x40000, NULL, 0, 0);
+    if (display_state > sizeof(first_picture.state)) return 2;
+#endif
 #ifndef NO_PAGING
     if (argc > 1 && !strcmp(argv[1], "--pages")) {
         rng = argc > 3 ? (unsigned)atoi(argv[3]) : 1;
@@ -996,7 +1103,9 @@ int main(int argc, char **argv)
 #endif
 #if FAST16_JIT
     printf("%u flushes by a port\n", n_flushes);
-#if VGA_LENDS
+#ifdef VGA_C
+    printf("display memory: lent in %u runs\n", lent_programs);
+#elif VGA_LENDS
     printf("display memory: lent %u times\n", vga_lends);
 #endif
     printf("traces: %u of %u, %u instructions; %u links, %u killed, %u evicted, %u compactions\n", jit16_stats.traces,

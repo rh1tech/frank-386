@@ -14,7 +14,7 @@
  *               goes from M to N, then stop
  *     -H FILE   with -x: executions of every linear address (uint32_t each),
  *               then the first megabyte of memory at the end
- *     -r FILE   all of memory at the end
+ *     -r FILE   all of memory at the end (with -DVGA_C the display's too)
  *     -S        a Sound Blaster 16 (220h, IRQ 5, DMA 1 and 5) and AdLib, silent
  *     -E -M     no EMS, no XMS (default: a 64 KB EMS frame at E000, XMS)
  *     -K N      the end of conventional memory, KB (640)
@@ -31,6 +31,8 @@
  *     -J N      another JITMODE or JITMEM, by chance, at every N-th BIOS or
  *               DOS call or so, and at every 16 N-th burst
  *     -P N      policy 0 before the program's first N million instructions
+ *   Built with -DVGA_C and vga_c.c: the display is src/vga.c itself, for what
+ *   an access costs, and for its modes other than 13h and Y.
  */
 #include <sys/mman.h>
 #include <string.h>
@@ -98,7 +100,7 @@ void *xlat_test_near(size_t size)
 {
     static uintptr_t at = 0x00900000;
     void *p = mmap((void *)at, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    at += 0x10000u;
+    at += (size + 0xFFFFu) & ~0xFFFFu;
 #if FAST32
     if (!fast32_test_traces) fast32_test_traces = p, fast32_test_traces_size = (uint32_t)size;     /* stub/fast32_arena.h */
 #endif
@@ -113,11 +115,21 @@ bool fpu_exec1(FPU *f, void *c, int o, int g, unsigned i) { (void)f; (void)c; (v
 bool fpu_exec2(FPU *f, void *c, bool z, int o, int g, int s, uint32_t a) { (void)f; (void)c; (void)z; (void)o; (void)g; (void)s; (void)a; return true; }
 #endif
 
-static uint8_t *ram, dac[768];
+static uint8_t *ram;
+#ifdef VGA_C
+#include "vga.h"
+static VGAState *display;
+#define dac (display->palette)
+#define seq (display->sr)
+#define crtc (display->cr)
+#define vga (display->vga_ram)
+#else
+static uint8_t dac[768];
 static uint8_t vga[0x40000];                        /* as in vga.c: byte a of plane k at 4 * a + k; mode 13h: a */
 static uint8_t seq[8] = { 0, 0, 15, 0, 0x0E }, seq_at, gc[16], gc_at, crtc[32], crtc_at, latches[4];
-#define UNCHAINED (!(seq[4] & 8))
 static unsigned dac_at;
+#endif
+#define UNCHAINED (!(seq[4] & 8))
 static CPU *cpu;
 static bool only_xrip, tracing, no_ems, no_xms;
 static double mips = 10;
@@ -125,7 +137,53 @@ static double mips = 10;
 #if XLAT
 #include "vga.h"
 #endif
-#if VGA_LENDS
+#if defined(VGA_C)
+#define VGA_AT(at) vga[at]
+static const bool vbe_on = false;
+static uint8_t vbe[1];
+static uint32_t vbe_bank;
+uint8_t iomem_read8(void *o, uint32_t a) { (void)o; return vga_mem_read(display, a - 0xA0000u); }
+void iomem_write8(void *o, uint32_t a, uint8_t v) { (void)o; vga_mem_write(display, a - 0xA0000u, v); }
+uint16_t iomem_read16(void *o, uint32_t a) { return iomem_read8(o, a) | iomem_read8(o, a + 1) << 8; }
+void iomem_write16(void *o, uint32_t a, uint16_t v) { (void)o; vga_mem_write16(display, a - 0xA0000u, v); }
+uint32_t iomem_read32(void *o, uint32_t a) { return iomem_read16(o, a) | (uint32_t)iomem_read16(o, a + 2) << 16; }
+void iomem_write32(void *o, uint32_t a, uint32_t v) { (void)o; vga_mem_write32(display, a - 0xA0000u, v); }
+/* pc_guest_video_copy(): chain 4 */
+uint32_t pc_guest_video_write(uint32_t s, const uint8_t *data, uint32_t d, uint32_t n)
+{
+    if ((s < 0x100000u && s + n > 0xA0000u) || d < 0xA0000u || d + n > 0xB0000u) return 0;
+    uint8_t *const to = vga_chain4_write_span(display, d - 0xA0000u, n);
+    if (!to) return 0;
+    dos_api_memcpy(to, data, n);
+    return n;
+}
+uint32_t pc_guest_video_copy(uint32_t s, uint32_t d, uint32_t n) { return pc_guest_video_write(s, ram + s, d, n); }
+/* What INT 10h AH=0 leaves in the registers, for the modes 3, 13h, Dh and 12h */
+static void display_mode(unsigned number)
+{
+    static const struct { uint8_t number, msr, sr[5], cr[25], gr[9]; } modes[] = {
+        { 0x03, 0x67, { 3, 0, 3, 0, 2 }, { 0x5F, 0x4F, 0x50, 0x82, 0x55, 0x81, 0xBF, 0x1F, 0, 0x4F, 0x0D, 0x0E, 0, 0, 0, 0, 0x9C, 0x8E, 0x8F, 0x28, 0x1F, 0x96, 0xB9, 0xA3, 0xFF },
+          { 0, 0, 0, 0, 0, 0x10, 0x0E, 0, 0xFF } },
+        { 0x13, 0x63, { 3, 1, 15, 0, 0x0E }, { 0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0, 0x41, 0, 0, 0, 0, 0, 0, 0x9C, 0x8E, 0x8F, 0x28, 0x40, 0x96, 0xB9, 0xA3, 0xFF },
+          { 0, 0, 0, 0, 0, 0x40, 5, 15, 0xFF } },
+        { 0x0D, 0x63, { 3, 9, 15, 0, 6 }, { 0x2D, 0x27, 0x28, 0x90, 0x2B, 0x80, 0xBF, 0x1F, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x9C, 0x8E, 0x8F, 0x14, 0, 0x96, 0xB9, 0xE3, 0xFF },
+          { 0, 0, 0, 0, 0, 0, 5, 15, 0xFF } },
+        { 0x12, 0xE3, { 3, 1, 15, 0, 6 }, { 0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0x0B, 0x3E, 0, 0x40, 0, 0, 0, 0, 0, 0, 0xEA, 0x8C, 0xDF, 0x28, 0, 0xE7, 0x04, 0xE3, 0xFF },
+          { 0, 0, 0, 0, 0, 0, 5, 15, 0xFF } },
+    };
+    for (unsigned k = 0; k < sizeof(modes) / sizeof(modes[0]); ++k) {
+        if (modes[k].number != number) continue;
+        vga_ioport_write(display, 0x3C2, modes[k].msr);
+        for (unsigned i = 0; i < 5; ++i) { vga_ioport_write(display, 0x3C4, i); vga_ioport_write(display, 0x3C5, modes[k].sr[i]); }
+        vga_ioport_write(display, 0x3D4, 0x11); vga_ioport_write(display, 0x3D5, 0);
+        for (unsigned i = 0; i < 25; ++i) { vga_ioport_write(display, 0x3D4, i); vga_ioport_write(display, 0x3D5, modes[k].cr[i]); }
+        for (unsigned i = 0; i < 9; ++i) { vga_ioport_write(display, 0x3CE, i); vga_ioport_write(display, 0x3CF, modes[k].gr[i]); }
+        for (uint32_t a = 0; a < 0x10000u && number != 3; a += 4u) vga_mem_write32(display, a, 0);
+        return;
+    }
+    fprintf(stderr, "no mode %02X\n", number);
+}
+#elif VGA_LENDS
 /* LEND=1: the last part of vga[] is lent to the traces, as in vga.c: they get
  * another place, in reach of a BL here; what the guest has there is in
  * vga_copy[] then, and vga[] keeps a pattern that nobody may touch. LEND=2: it is
@@ -173,6 +231,7 @@ void vga_take_back(void)
 #define VGA_LENT_FROM 0u
 #define VGA_AT(at) vga[at]
 #endif
+#ifndef VGA_C
 
 /* Mode 13h, and its unchained form (mode Y) with write modes 0 (no logic) and 1. */
 static uint8_t vbe[0x80000];                       /* VBE 101h: no place for a direct write, as in vga.c */
@@ -223,6 +282,7 @@ uint16_t iomem_read16(void *o, uint32_t a) { return iomem_read8(o, a) | iomem_re
 void iomem_write16(void *o, uint32_t a, uint16_t v) { iomem_write8(o, a, (uint8_t)v); iomem_write8(o, a + 1, v >> 8); }
 uint32_t iomem_read32(void *o, uint32_t a) { return iomem_read16(o, a) | (uint32_t)iomem_read16(o, a + 2) << 16; }
 void iomem_write32(void *o, uint32_t a, uint32_t v) { iomem_write16(o, a, (uint16_t)v); iomem_write16(o, a + 2, v >> 16); }
+#endif
 
 /* ---- PIT channel 0, PIC with IRQ 0, DAC ---- */
 static bool async_clock, model_clock;
@@ -396,6 +456,9 @@ static u8 in8(void *o, int p)
     (void)o;
     u8 value;
     if (sound && sound_in(p, &value)) return value;
+#ifdef VGA_C
+    if (p >= 0x3C0 && p < 0x3E0 && p != 0x3DA) return vga_ioport_read(display, p);
+#endif
     switch (p) {
         case 0x20: return pic_read_isr ? pic_isr : pic_irr;
         case 0x21: return pic_imr;
@@ -404,11 +467,13 @@ static u8 in8(void *o, int p)
         case 0x92: return 2;
         case 0x40: return (u8)((uint32_t)((pit_next - guest_us()) * 1.193182) >> (pit_latch++ & 1 ? 8 : 0));
         case 0x61: return port61 ^= 0x10;
+#ifndef VGA_C
         case 0x3C5: return seq[seq_at];
         case 0x3CF: return gc[gc_at];
         case 0x3D5: return crtc[crtc_at];
-        case 0x3DA: return ((unsigned long)guest_us() % 14286) < 1200 ? 0x09 : 0x00;
         case 0x3C9: { const u8 v = dac[dac_at % 768]; dac_at++; return v; }
+#endif
+        case 0x3DA: return ((unsigned long)guest_us() % 14286) < 1200 ? 0x09 : 0x00;
         default: return p >= 0x60 && p <= 0x64 ? 0 : 0xFF;
     }
 }
@@ -447,6 +512,9 @@ static void out8(void *o, int p, u8 v)
             }
             break;
         case 0x61: port61 = v; break;
+#ifdef VGA_C
+        case 0x3C0 ... 0x3D9: case 0x3DB ... 0x3DF: vga_ioport_write(display, p, v); break;
+#else
         case 0x3C4: seq_at = v & 7; break;
         case 0x3C5: seq[seq_at] = v; vga_direct_update(); break;
         case 0x3CE: gc_at = v & 15; break;
@@ -455,6 +523,7 @@ static void out8(void *o, int p, u8 v)
         case 0x3D5: crtc[crtc_at] = v; break;
         case 0x3C8: dac_at = v * 3u; break;
         case 0x3C9: dac[dac_at++ % 768] = v; break;
+#endif
     }
     quiet(false);
 }
@@ -784,8 +853,12 @@ static bool int10(CPU *c, void *o)
             memcpy(to, info, sizeof(info));
             ram[0xF1220] = 0xCB;
         } else if (what == 0x4F02 && (BX & 0x7FFF) == 0x101) {
+#ifdef VGA_C
+            AX = 0x014F;
+#else
             ram[0x449] = 0x13; vbe_on = true; vbe_bank = 0; vga_direct_update();
             if (!(BX & 0x8000)) memset(vbe, 0, sizeof(vbe));
+#endif
         } else if (what == 0x4F03) BX = vbe_on ? 0x101 : ram[0x449];
         else if (what == 0x4F05 && vbe_on && BX == 0 && DX < 8) vbe_bank = DX << 16;
         else if (what == 0x4F05 && vbe_on && BX == 0x100) DX = (uint16_t)(vbe_bank >> 16);
@@ -793,9 +866,14 @@ static bool int10(CPU *c, void *o)
     }
     else if (AH == 0) {
         if (shot && ram[0x449] == 0x13) { screen(shot); shot_taken = true; }
+        ram[0x449] = AL & 0x7F;
+#ifdef VGA_C
+        display_mode(AL & 0x7F);
+#else
         vbe_on = false;
-        ram[0x449] = AL & 0x7F; for (uint32_t k = 0; k < sizeof(vga); ++k) VGA_AT(k) = 0;
+        for (uint32_t k = 0; k < sizeof(vga); ++k) VGA_AT(k) = 0;
         seq[2] = 15; seq[4] = 0x0E; memset(gc, 0, sizeof(gc)); vga_direct_update(); memset(crtc, 0, sizeof(crtc));
+#endif
     }
     else if (AH == 0x0F) { AX = 80 << 8 | ram[0x449]; BX &= 0xFF; }
     else if (AX == 0x1A00) { AL = 0x1A; BX = 8; }
@@ -930,7 +1008,10 @@ static void report(void)
 #endif
 #if FAST32
     fprintf(stderr, "fast32: loaded %u times, now %s\n", fast32_test_loads, fast32_loaded ? "in" : "out");
-#if VGA_LENDS
+#if defined(VGA_C)
+    fprintf(stderr, "display memory: %s; %u accesses since\n", vga_can_lend() ? "may be lent" : "not to lend", vga_lent_accesses);
+    vga_take_back();
+#elif VGA_LENDS
     fprintf(stderr, "display memory: lent %u times, %s; %u accesses since\n", lends, vga_near != 0x40000u ? "now too" : "not now", vga_lent_accesses);
     vga_take_back();
 #endif
@@ -1093,7 +1174,7 @@ static bool load_program(int argc, char **argv, int a)
 #endif
 int main(int argc, char **argv)
 {
-#if VGA_LENDS
+#if VGA_LENDS && !defined(VGA_C)        /* (there: always) */
     if (getenv("LEND")) lend = (unsigned)atoi(getenv("LEND"));
 #endif
     unsigned long limit = ~0ul, every = 0, next_shot = 0;
@@ -1147,6 +1228,12 @@ int main(int argc, char **argv)
     ram = mmap((void *)0x11000000, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 #ifdef F16_PROFILE
     if (mmap((void *)0x44000000, 0x800000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) return 2;
+#endif
+#ifdef VGA_C
+    display = vga_init(xlat_test_near(0x40000), 0x40000, NULL, 0, 0);   /* (traces may live in it) */
+#if FAST32
+    fast32_test_traces = NULL;
+#endif
 #endif
     CPU_CB *cb;
     cpu = cpu_new(3, &cb);
@@ -1278,6 +1365,9 @@ int main(int argc, char **argv)
     if (image_file) {
         FILE *f = fopen(image_file, "wb");
         fwrite(ram, 1, RAM_SIZE, f);
+#ifdef VGA_C
+        fwrite(vga, 1, 0x40000, f);
+#endif
         fclose(f);
     }
     if (histogram) {

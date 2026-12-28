@@ -45,15 +45,44 @@ static inline __attribute__((always_inline)) bool f16_ready(const CPU *c)
 
 /* Memory outside conventional RAM, the end of it, and blocks with
  * translated code. */
-uint32_t F16_CODE(f16_read8)(uint32_t address) { return mem_read8(address); }
+/* The display of the guest is vga.c, without anything between (not in the
+ * tests, which have none): nothing else is at A0000-AFFFF. */
+#if FAST32 && FAST16_JIT && defined(NO_PAGING) && (!defined(XLAT_HOST_TEST) || defined(VGA_C))
+#include "../vga.h"
+#define F16_DISPLAY VGA_LENDS
+#else
+#define F16_DISPLAY 0
+#endif
+#define F16_VIDEO(address, n) ((address) - 0xA0000u <= 0x10000u - (n))
+uint32_t F16_CODE(f16_read8)(uint32_t address)
+{
+#if F16_DISPLAY
+    if (F16_VIDEO(address, 1u)) return vga_mem_read(vga_lender, address - 0xA0000u);
+#endif
+    return mem_read8(address);
+}
 uint32_t F16_CODE(f16_read16)(uint32_t address) { return mem_read16(address); }
 #if FAST16_JIT
 #define F16_WRITTEN() do { if (unlikely(xlat_write_hi) && jit16_busy && jit16_on) jit16_code_written(); } while (0)
 #else
 #define F16_WRITTEN() ((void)0)
 #endif
-void F16_CODE(f16_write8)(uint32_t address, uint8_t value) { mem_write8(address, value); F16_WRITTEN(); }
-void F16_CODE(f16_write16)(uint32_t address, uint16_t value) { mem_write16(address, value); F16_WRITTEN(); }
+void F16_CODE(f16_write8)(uint32_t address, uint8_t value)
+{
+#if F16_DISPLAY
+    if (F16_VIDEO(address, 1u)) { vga_mem_write(vga_lender, address - 0xA0000u, value); return; }
+#endif
+    mem_write8(address, value);
+    F16_WRITTEN();
+}
+void F16_CODE(f16_write16)(uint32_t address, uint16_t value)
+{
+#if F16_DISPLAY
+    if (F16_VIDEO(address, 2u)) { vga_mem_write16(vga_lender, address - 0xA0000u, value); return; }
+#endif
+    mem_write16(address, value);
+    F16_WRITTEN();
+}
 #if FAST16_JIT
 /* CS:IP on the stack, where a trace cannot do it itself (seldom: in flash). */
 uint32_t __attribute__((noinline, used)) f16_popped32(void)
@@ -66,6 +95,25 @@ void __attribute__((noinline, used)) f16_push32(uint32_t value)
     mem_write16(SS_BASE + (uint16_t)(XRIP_SP + 2u), (uint16_t)(value >> 16));
     mem_write16(SS_BASE + XRIP_SP, (uint16_t)value);
     F16_WRITTEN();
+}
+#endif
+
+#if FAST16_JIT
+/* For the traces: a port of the display, 3C0-3DFh? Then all is done: vga.c
+ * looks at nothing of the CPU. */
+uint32_t F16_CODE(jit16_out)(uint32_t port, uint32_t value, uint32_t size)
+{
+#if F16_DISPLAY
+    if (port - 0x3C0u < 0x21u - size && likely(!(cpl > iopl)) && likely(!v86)) {
+        vga_ioport_write(vga_lender, port, (uint8_t)value);
+        if (size == 2u) vga_ioport_write(vga_lender, port + 1u, (uint8_t)(value >> 8));
+#if FAST16_STATS
+        fast16_stats.ports++;
+#endif
+        return true;
+    }
+#endif
+    return false;
 }
 #endif
 
@@ -89,6 +137,9 @@ uint32_t F16_CODE(f16_in)(uint16_t port, uint32_t word, uint32_t ip)
 }
 uint32_t F16_CODE(f16_out)(uint16_t port, uint32_t word, uint32_t ip)
 {
+#if F16_DISPLAY
+    if (jit16_out(port, XRIP_AX, word + 1u)) return 0;
+#endif
     const bool was = protected_mode;
     const __typeof__(cpu_state.f16) kept = cpu_state.f16;
     const uint32_t base = CS_BASE;
@@ -142,6 +193,50 @@ static inline __attribute__((always_inline)) bool f16_direct(uint32_t address, u
     }
     return address + n <= F16_LIMIT;
 }
+/* Where such a block is, or NULL; in the display's memory only if it is as
+ * RAM there (chain 4) */
+static inline __attribute__((always_inline)) uint8_t *f16_place(uint32_t address, uint32_t n)
+{
+    if (f16_direct(address, n)) return fast_memory + address;
+#if F16_DISPLAY
+    if (F16_VIDEO(address, n) && vga_direct.linear) return (uint8_t *)vga_direct.linear + address;
+#endif
+    return NULL;
+}
+#if F16_DISPLAY
+/* STOS and MOVS to the planes: how many bytes are done, or 0 (in flash: one
+ * call for all of it) */
+static __attribute__((noinline)) uint32_t f16_planes(uint32_t kind, uint32_t size, uint32_t from, bool whole, uint32_t to, uint32_t bytes)
+{
+    uint32_t made = 0;
+    to -= 0xA0000u;
+    if (kind == 0xAA) made = vga_planes_run(to, NULL, size == 1u ? XRIP_AL * 0x01010101u : XRIP_AX * 0x00010001u, bytes);
+    else if (!whole) return 0;
+    else if (f16_direct(from, bytes)) made = vga_planes_run(to, fast_memory + from, 0, bytes);
+    else if (size == 1u && F16_VIDEO(from, bytes)) made = vga_planes_move(to, from - 0xA0000u, bytes);
+    return made & ~(size - 1u);
+}
+#endif
+/* n bytes, upwards; d may be below s in the same block. (The compiler made ten
+ * instructions of each word.) */
+static inline __attribute__((always_inline)) void f16_copy(uint8_t *d, const uint8_t *s, uint32_t n)
+{
+    uint32_t v, w;
+    __asm__ volatile("subs %2, %2, #8\n\tblo 2f\n"
+                     "1:\tldr %3, [%1], #4\n\tldr %4, [%1], #4\n\tstr %3, [%0], #4\n\tstr %4, [%0], #4\n\tsubs %2, %2, #8\n\tbhs 1b\n"
+                     "2:\tadds %2, %2, #8\n\tbeq 4f\n"
+                     "3:\tldrb %3, [%1], #1\n\tstrb %3, [%0], #1\n\tsubs %2, %2, #1\n\tbne 3b\n"
+                     "4:" : "+l"(d), "+l"(s), "+l"(n), "=&l"(v), "=&l"(w) : : "cc", "memory");
+}
+/* The bytes of v again and again */
+static inline __attribute__((always_inline)) void f16_fill(uint8_t *d, uint32_t v, uint32_t n)
+{
+    __asm__ volatile("subs %2, %2, #8\n\tblo 2f\n"
+                     "1:\tstr %1, [%0], #4\n\tstr %1, [%0], #4\n\tsubs %2, %2, #8\n\tbhs 1b\n"
+                     "2:\tadds %2, %2, #8\n\tbeq 4f\n"
+                     "3:\tstrb %1, [%0], #1\n\tror %1, %1, #8\n\tsubs %2, %2, #1\n\tbne 3b\n"
+                     "4:" : "+l"(d), "+l"(v), "+l"(n) : : "cc", "memory");
+}
 static __attribute__((noinline)) void f16_note_high(uint32_t address, uint32_t bytes) { JIT32_NOTE(address, bytes); }
 bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32_t max)
 {
@@ -160,9 +255,9 @@ bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32
 
     /* A forward MOVS/STOS between conventional (in protected mode also
      * extended) blocks, without code in the destination: whole words. */
-    if (!df && (kind == 0xA4 || kind == 0xAA) && n > 1u && di + bytes <= 0x10000u &&
-        f16_direct(es + di, bytes)) {
-        uint8_t *d = fast_memory + es + di;
+    uint8_t *const d = !df && (kind == 0xA4 || kind == 0xAA) && n > 1u && di + bytes <= 0x10000u ?
+                       f16_place(es + di, bytes) : NULL;
+    if (d) {
         bool direct = true;
 #if XLAT
         for (uint32_t b = es + di >= 0x100000u ? UINT32_MAX : (es + di) >> (XLAT_CODE_BLOCK_SHIFT + 3u);
@@ -174,27 +269,15 @@ bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32
 #endif
         if (direct && kind == 0xAA) {
             uint32_t v = size == 1u ? XRIP_AL * 0x01010101u : XRIP_AX * 0x00010001u;
-            uint32_t k = 0;
-            for (; k + 4u <= bytes; k += 4u)
-                __builtin_memcpy(d + k, &v, 4);
-            for (; k < bytes; ++k, v >>= 8)
-                d[k] = (uint8_t)v;
+            f16_fill(d, v, bytes);
         } else if (direct) {
             const uint32_t sa = src_base + si;
             const uint32_t da = es + di;
-            if (si + bytes > 0x10000u || !f16_direct(sa, bytes) ||
-                (da > sa && da < sa + bytes)) {
+            const uint8_t *const s = si + bytes <= 0x10000u && !(da > sa && da < sa + bytes) ? f16_place(sa, bytes) : NULL;
+            if (!s) {
                 direct = false;
             } else {
-                const uint8_t *s = fast_memory + sa;
-                uint32_t k = 0;
-                for (; k + 4u <= bytes; k += 4u) {
-                    uint32_t v;
-                    __builtin_memcpy(&v, s + k, 4);
-                    __builtin_memcpy(d + k, &v, 4);
-                }
-                for (; k < bytes; ++k)
-                    d[k] = s[k];
+                f16_copy(d, s, bytes);
                 XRIP_SI = (uint16_t)(si + bytes);
             }
         }
@@ -220,6 +303,18 @@ bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32
             return moved == count * size;
         }
     }
+#if F16_DISPLAY
+    /* Planes: whole elements too */
+    if (!df && (kind == 0xA4 || kind == 0xAA) && n > 1u && di + bytes <= 0x10000u && F16_VIDEO(es + di, bytes)) {
+        const uint32_t made = f16_planes(kind, size, src_base + si, si + bytes <= 0x10000u, es + di, bytes);
+        if (made) {
+            XRIP_DI = (uint16_t)(di + made);
+            if (kind == 0xA4) XRIP_SI = (uint16_t)(si + made);
+            if (rep) XRIP_CX = (uint16_t)(count - made / size);
+            return made == count * size;
+        }
+    }
+#endif
 
     bool stop = false;
     uint32_t a = 0, b = 0, done = 0;

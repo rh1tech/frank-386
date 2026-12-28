@@ -2939,6 +2939,21 @@ f16_movzx_m:
     pop     {r1-r4}
     b       f16j_interp
 
+/* OUT DX, AL and OUT DX, AX: a port of the display goes there at once, any
+ * other is a step of XRIP. r3 = EDX, the IP is in S_IP. */
+    FN      f16j_out8
+    mov     r12, #1
+    b       1f
+    FN      f16j_out16
+    mov     r12, #2
+1:  push    {r0-r3, r12, lr}
+    uxth    r0, r3
+    mov     r2, r12
+    bl      jit16_out
+    cmp     r0, #0
+    pop     {r0-r3, r12, lr}
+    beq     f16j_step
+    bx      lr
 /* REP MOVS, REP STOS: r12 = the opcode | IP << 16, r0 = the source segment */
     FN      f16j_string
     push    {r1-r3, r12, lr}
@@ -3028,6 +3043,75 @@ f16_movzx_m:
     b       .Lj_quit
     .ltorg
 
+#if FAST32
+#define VIDEO_LINEAR 8          /* vga_direct_t */
+#define VIDEO_PLANAR 12
+/* The byte or word v to the display memory at r0, if this is A0000 to AFFFF
+ * and it goes there as it is (vga_direct); then on at to. r1, lr are lost. */
+.macro VIDEO_WRITE bits, v, to
+    sub     r1, r0, #0xA0000
+    .if \bits == 8
+    cmp     r1, #0x10000
+    .else
+    cmp     r1, #0xFF00         /* (a word may cross the end) */
+    .endif
+    bhs     9f
+    ldr     lr, =vga_direct + VIDEO_LINEAR
+    ldr     lr, [lr]
+    cmp     lr, #0
+    beq     8f
+    .if \bits == 8
+    strb    \v, [lr, r0]
+    .else
+    strh    \v, [lr, r0]
+    .endif
+    b.w     \to
+8:
+    .if \bits == 8              /* planes: below VGA_LENT_FROM */
+    cmp     r1, #0xC400
+    .else
+    cmp     r1, #0xC300
+    .endif
+    bhs     9f
+    ldr     lr, =vga_direct + VIDEO_PLANAR
+    ldr     lr, [lr]
+    cmp     lr, #0
+    beq     9f
+    .if \bits == 8
+    strb    \v, [lr, r0, lsl #2]
+    .else
+    add     lr, lr, r0, lsl #2
+    strb    \v, [lr]
+    lsr     r1, \v, #8
+    strb    r1, [lr, #4]
+    .endif
+    b.w     \to
+9:
+.endm
+/* r12 = the byte or word there, and back; chain 4 only: planes have latches */
+.macro VIDEO_READ bits
+    sub     r12, r0, #0xA0000
+    .if \bits == 8
+    cmp     r12, #0x10000
+    .else
+    cmp     r12, #0xFF00
+    .endif
+    bhs     9f
+    ldr     r12, =vga_direct + VIDEO_LINEAR
+    ldr     r12, [r12]
+    cmp     r12, #0
+    beq     9f
+    .if \bits == 8
+    ldrb    r12, [r12, r0]
+    .elseif \bits == 16
+    ldrh    r12, [r12, r0]
+    .else
+    ldr     r12, [r12, r0]
+    .endif
+    bx      lr
+9:
+.endm
+#endif
 /* Memory by ES, at offset r0, when S_ESH is 0: r12 is read or written; r0 is
  * lost. */
 .macro JREAD bits, ld, limit
@@ -3040,6 +3124,9 @@ f16_movzx_m:
     itt     lo
     \ld\()lo r12, [r12]
     bxlo    lr
+#if FAST32
+    VIDEO_READ \bits
+#endif
     push    {r1-r3, lr}
     .if \bits == 32
     push    {r0, r1}
@@ -3071,7 +3158,11 @@ f16_movzx_m:
     add     r0, r0, #0x11000000
     \st     r12, [r0]
     pop     {r1, pc}
-1:  pop     {r1, lr}
+1:
+#if FAST32
+    VIDEO_WRITE \bits, r12, .Lj_video
+#endif
+    pop     {r1, lr}
     push    {r0-r3, r12, lr}
     b       .Lj_write\bits
 /* There are marks near the host address r0 */
@@ -3083,6 +3174,10 @@ f16_movzx_m:
     bl      f16_write\bits
     b       .Lj_written
 .endm
+#if FAST32
+.Lj_video:
+    pop     {r1, pc}
+#endif
     JREAD   8, ldrb, LIMIT8
     JREAD   16, ldrh, LIMIT16
     JREAD   32, ldr, LIMIT16
