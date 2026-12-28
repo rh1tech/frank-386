@@ -195,6 +195,7 @@ void iomem_write8(void *o, uint32_t a, uint8_t v)
     if (!UNCHAINED) { vga[a] = v; return; }
     for (unsigned k = 0; k < 4; ++k) if (seq[2] >> k & 1) VGA_AT(a << 2 | k) = gc[5] & 1 ? latches[k] : v;
 }
+#if FAST32
 /* (vga.c) */
 vga_direct_t vga_direct;
 static void vga_direct_update(void)
@@ -206,14 +207,18 @@ static void vga_direct_update(void)
     vga_direct.linear = UNCHAINED || !base ? 0 : (uintptr_t)base - 0xA0000u;
     vga_direct.planar = UNCHAINED && base ? (uintptr_t)base - 0x280000u : 0;
 }
-uint32_t pc_guest_video_copy(uint32_t s, uint32_t d, uint32_t n)
+#else
+#define vga_direct_update() ((void)0)
+#endif
+uint32_t pc_guest_video_write(uint32_t s, const uint8_t *data, uint32_t d, uint32_t n)
 {
-    if (s + n > 0xA0000u || d < 0xA0000u || d + n > 0xB0000u || UNCHAINED) return 0;
+    if ((s < 0x100000u && s + n > 0xA0000u) || d < 0xA0000u || d + n > 0xB0000u || UNCHAINED) return 0;
     const uint32_t band = 3200u - (d - 0xA0000u) % 3200u;           /* VBE 101h cuts copies like this */
     if (n > band) n = band;
-    memcpy(vbe_on ? vbe + vbe_bank + d - 0xA0000u : vga + d - 0xA0000u, ram + s, n);
+    memcpy(vbe_on ? vbe + vbe_bank + d - 0xA0000u : vga + d - 0xA0000u, data, n);
     return n;
 }
+uint32_t pc_guest_video_copy(uint32_t s, uint32_t d, uint32_t n) { return pc_guest_video_write(s, ram + s, d, n); }
 uint16_t iomem_read16(void *o, uint32_t a) { return iomem_read8(o, a) | iomem_read8(o, a + 1) << 8; }
 void iomem_write16(void *o, uint32_t a, uint16_t v) { iomem_write8(o, a, (uint8_t)v); iomem_write8(o, a + 1, v >> 8); }
 uint32_t iomem_read32(void *o, uint32_t a) { return iomem_read16(o, a) | (uint32_t)iomem_read16(o, a + 2) << 16; }

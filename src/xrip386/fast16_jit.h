@@ -1,11 +1,11 @@
 #ifndef FAST16_JIT_H
 #define FAST16_JIT_H
 
-/* Traces for fast16 (fast16_jit.c). f16.table points to 1 << JIT16_BITS
- * pairs { IP | CS << 16, code | 1 }, -1 for none, and JIT16_PROBES - 1 more;
- * before them there are
- * 1 << JIT16_COUNT_BITS bytes, jumps to addresses without a trace, up to 0;
- * before those JIT16_TRACES halfwords, the heat of each trace. */
+/* Traces for fast16 (fast16_jit.c). f16.table points to f16.mask + 1 (a
+ * power of 2: 1 << JIT16_BITS, or more) pairs { IP | CS << 16, code | 1 }, -1
+ * for none, and JIT16_PROBES - 1 more; before them there are
+ * 1 << JIT16_COUNT_BITS bytes, jumps to addresses without a trace, up to 0.
+ * f16.heat: halfwords, the heat of each trace. */
 #ifndef JIT16_BITS
 #define JIT16_BITS 9
 #endif
@@ -28,7 +28,6 @@
 #define F32P_ABOVE      0x4FFFE000      /* the last one: from 7FF000h to 7FFFFFFFh */
 #define F32P_TRAP_FROM  0x4FFFE000      /* (up to 50800000h there are devices, of which a wild pointer can have one) */
 #define F32P_TRAP_TO    0xD0000000
-#define JIT16_HEAT (2 * JIT16_TRACES + (1 << JIT16_COUNT_BITS))
 
 #ifndef __ASSEMBLER__
 #include <stdbool.h>
@@ -42,7 +41,7 @@ typedef struct {
 } jit16_stats_t;
 extern jit16_stats_t jit16_stats;
 
-/* In SRAM, for the traces of fast16 or those of fast32 */
+/* In SRAM, for the traces of fast16 or those of fast32, while no display memory is lent to them */
 typedef struct { uint32_t tag, code; } jit16_slot_t;    /* IP | CS << 16, or EIP; host address | 1 */
 typedef struct {
     uint16_t heat[JIT16_TRACES];
@@ -52,6 +51,8 @@ typedef struct {
 extern jit16_tables_t jit16_tables;
 extern uint16_t jit16_start[JIT16_TRACES + 1u];         /* of each, in words, and the end; by address */
 extern uint16_t jit16_number[JIT16_TRACES];
+/* The tables now: those, or larger ones. For the assembler, too */
+extern struct jit_place { uint16_t *heat; jit16_slot_t *slot; uint32_t slots; /* that less 1 */ } jit16_place, jit32_place;
 
 /* Records a path from here on. False: no place for it, or it is there. */
 bool jit16_record_begin(uint32_t cs_base, uint32_t ip);
@@ -76,11 +77,12 @@ void *jit16_memory(uint32_t size);      /* PSRAM */
 extern const uint32_t jit16_memory_size;
 void jit16_tick(uint32_t count);        /* so many instructions are to run: the counters start again, now and then */
 void jit16_code_written(void);          /* xlat_write_lo .. xlat_write_hi */
-void *jit16_table(void);                /* cpu_state.f16.table */
+void jit16_move(uint8_t *arena, uint32_t size);         /* forgets all; from here on the traces have their place there */
+bool jit16_full(void);                  /* they could use more */
 
 /* ---- the traces of fast32 (fast32_jit.c), while it is loaded ---- */
 #ifndef JIT32_MEMORY
-#define JIT32_MEMORY 122880u            /* PSRAM: the same as jit16_memory(); behind it is what the lent display memory had */
+#define JIT32_MEMORY 122880u            /* PSRAM: the same as jit16_memory(), for both; behind it is what the lent display memory had */
 #endif
 /* With so much room in SRAM (jit32_move()) the tables are larger ones. */
 #ifndef JIT32_BIG
@@ -106,9 +108,6 @@ void *jit16_table(void);                /* cpu_state.f16.table */
 #ifndef JIT32_PERIOD
 #define JIT32_PERIOD (arena_size < JIT32_TIGHT ? 3072u : 6144u)
 #endif
-/* The tables of fast32's traces, for its helpers: as jit16_tables, but heat
- * is not always before the counts */
-extern struct jit32_place { uint16_t *heat; jit16_slot_t *slot; uint32_t slots; /* that less 1 */ } jit32_place;
 extern jit16_stats_t jit32_stats;
 /* Its code was put in place: the rest of the arena is for traces, those of
  * fast32p (paged) or of fast32 */
@@ -124,7 +123,7 @@ extern uint32_t jit32_killed;           /* the trace that waits for a helper mus
 uint32_t jit32_read(uint32_t address, uint32_t size);           /* fast32.inl */
 void jit32_write(uint32_t address, uint32_t value, uint32_t size);
 void jit32_tick(uint32_t count);
-void fast32_room(void);                 /* xlat_cache.c: more SRAM for the traces, or less */
+void traces_room(void);                 /* xlat_cache.c: more SRAM for the traces, or less */
 bool jit32_record_begin(uint32_t eip);
 bool jit32_record_insn(uint32_t eip, const uint32_t gpr[8], const void *fpu);    /* (NULL: no x87 instructions now) */
 bool jit32_record_next(uint32_t eip);

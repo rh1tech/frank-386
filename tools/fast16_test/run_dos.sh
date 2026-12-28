@@ -17,8 +17,8 @@ arm=(arm-linux-gnueabihf-gcc -mthumb -march=armv7ve+fp -mtune=cortex-m33 -static
 case "$kind" in
     --xrip) gcc "${common[@]}" "$here/dos_run.c" -o "$out"; exec "$out" -x "$@" ;;
     --fast16) "${arm[@]}" -Wl,-z,noexecstack -o "$out"; exec qemu-arm "$out" "$@" ;;
-    --jit) "${arm[@]}" -DXLAT=1 -DXLAT_HOST_TEST -DXLAT_ARENA_SIZE=524288u -DXLAT_SRAM_ARENA_SIZE=24576u \
-               -DXLAT_SLICE_US=400u -DXLAT_TRACES=1 -DXLAT_HLE=1 -I"$src/fdos/xlat" "$src"/fdos/xlat/*.c \
+    --jit) "${arm[@]}" -DXLAT=1 -DXLAT_HOST_TEST -DXLAT_ARENA_SIZE=524288u -DXLAT_SRAM_ARENA_SIZE=36864u -DFAST16_JIT=1 -DFAST32=1 -DJIT32_TEST_ARENA=18888u \
+               -DXLAT_SLICE_US=400u -DXLAT_TRACES=1 -DXLAT_HLE=1 -I"$src/fdos/xlat" "$src"/fdos/xlat/*.c "$src"/xrip386/fast*_jit.c "$src"/xrip386/fast32*_m33.S \
                "$src/fpu.c" -lm -Wl,-z,noexecstack -o "$out"; exec qemu-arm "$out" "$@" ;;
     *) sed -n '2,9p' "$0"; exit 2 ;;
 esac

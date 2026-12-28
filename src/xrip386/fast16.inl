@@ -777,13 +777,11 @@ static __time_critical_func() void run_guest(uint32_t count)
 #if FAST16_JIT
     const bool may = !jit16_busy && !xlat_busy;
     if (may && xlat_policy == XLAT_POLICY_FASTER && !jit16_lent && jit16_ready()) jit16_tick(count);
-#if FAST32
-    if (may && fast32_loaded) {
 #if VGA_LENDS
-        if (vga_lent_look) fast32_room();
+    if (may && vga_lent_look) traces_room();
 #endif
-        jit32_tick(count);
-    }
+#if FAST32
+    if (may && fast32_loaded) jit32_tick(count);
 #endif
 #endif
     /* Latched by a native caller that waits (request_terminate()): not one
@@ -827,7 +825,9 @@ static __time_critical_func() void run_guest(uint32_t count)
             if (xlat_write_hi) jit16_code_written();
             cpu_state.f16.killed = 0;
             cpu_state.f16.armed = 1;
-            cpu_state.f16.table = jit16_table();
+            cpu_state.f16.table = jit16_place.slot;
+            cpu_state.f16.mask = jit16_place.slots;
+            cpu_state.f16.heat = jit16_place.heat;
             cpu_state.f16.code_map_host = (uint32_t)(uintptr_t)xlat_code_map - (0x11000000u >> 9);
             jit16_busy = true;
         }

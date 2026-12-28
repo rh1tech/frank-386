@@ -19,10 +19,10 @@
 #include "cpu.h"
 #include "fast16_jit.h"
 #include "../fdos/xlat/xlat_internal.h"
+#include "../vga.h"             /* VGA_LENDS */
 #include <string.h>
 
 #define JIT16_CODE  4096u       /* bytes of one trace, at most */
-#define JIT16_SITES 56u         /* calls that may end it */
 #define JIT16_WINDOW 976u       /* MARGIN of fast16_m33.S */
 #define LIMIT8  0xA0000u
 #define LIMIT16 0x9F000u
@@ -34,7 +34,7 @@
 #define S_RES 96
 #define S_NZ 100
 #define S_DST 104
-#define S_SEG 188
+#define S_SEG 196
 enum { AX, CX, DX, BX, SP, BP, SI, DI };
 
 /* fast16_m33.S */
@@ -134,20 +134,33 @@ static unsigned flags_read_at(uint32_t base, uint32_t ip, unsigned depth)
 /* A call out of a trace, by its return address: the next instruction, how
  * many the trace has left, and which guest registers are in r1-r4 only */
 typedef struct { uint16_t off, ip; uint8_t rest, dirty; uint16_t host; } site_t;
+/* In PSRAM, where its code is in the arena, times 35/64. (Some need more: the
+ * trace is as long then as makes them fit) */
+typedef struct { uint32_t lo, hi; } range_t;
 typedef struct {
     uint32_t base;
     uint16_t len, ip;
     uint8_t live, n, n_sites, n_ranges;
-    struct { uint32_t lo, hi; } range[12];
-    site_t site[JIT16_SITES];
+    uint8_t body;               /* so many instructions from a function's start to its RET; or 0 */
+    range_t range[];            /* then its sites */
 } trace_t;
+#define RANGES 12u
+#define FACTS(words) ((words) * 35u / 16u)
+#define FACT_WORDS(bytes) (((bytes) * 16u + 34u) / 35u)
+#ifndef JIT16_ROOM                              /* of the arena, at most */
+#if VGA_LENDS
+#define JIT16_ROOM (VGA_LENT_BYTES > XLAT_SRAM_ARENA_SIZE ? VGA_LENT_BYTES : XLAT_SRAM_ARENA_SIZE)
+#else
+#define JIT16_ROOM XLAT_SRAM_ARENA_SIZE
+#endif
+#endif
+#define MOST(a, b) ((a) > (b) ? (a) : (b))
 
 /* In SRAM. The traces are in a row in the arena, each after a word with its
  * number and its IP; f16j_refill adds to the heat of the trace it is called
  * from, about every 128 instructions. */
 #define STR_(x) #x
 #define STR(x) STR_(x)
-#define slot_t jit16_slot_t
 #define table jit16_tables
 jit16_tables_t jit16_tables;
 #if !defined(XLAT_HOST_TEST)
@@ -162,17 +175,13 @@ __asm__(".global xlat_entry_map\n.set xlat_entry_map, jit16_tables + 2 * " STR(J
 #else
 #define IN_RAM_4_EXT __attribute__((section(".bss.ram_4_ext.fast16_jit")))
 #endif
-#define start jit16_start
-#define number jit16_number
-uint16_t start[JIT16_TRACES + 1u] IN_RAM_4_EXT, number[JIT16_TRACES] IN_RAM_4_EXT;
-static unsigned n_traces;
-static uint8_t *arena;
-static uint32_t arena_size;
+uint16_t jit16_start[JIT16_TRACES + 1u] IN_RAM_4_EXT, jit16_number[JIT16_TRACES] IN_RAM_4_EXT;
+#define PLACE jit16_place
 
 /* In PSRAM */
 struct rec {
     uint32_t head_cs, head;
-    unsigned n;
+    unsigned n, through;        /* through: heads of traces do not end it before that */
     uint32_t jumps;             /* to it, at least */
     bool refused;               /* it ended at an instruction that no trace takes */
     bool on, spoiled;           /* recording; and what is recorded was written */
@@ -209,30 +218,33 @@ struct translation {
 static struct jit16_memory {
     struct rec path;
     struct translation t;
-    trace_t traces[JIT16_TRACES];
+    uint8_t facts[FACTS(JIT16_ROOM / 4u) + 4u] __attribute__((aligned(4)));
     /* by address, in this period: attempts, and how many jumps would do */
     uint8_t tries[1u << JIT16_COUNT_BITS];
     uint16_t need[1u << JIT16_COUNT_BITS];
-    uint16_t to[JIT16_TRACES];          /* compact() */
+    uint16_t to[MOST(JIT16_TRACES, JIT32_TRACES)];      /* compact() */
 } *J;
 const uint32_t jit16_memory_size = sizeof(struct jit16_memory);
+#if VGA_LENDS                   /* behind it is what the lent memory had */
+_Static_assert(sizeof(struct jit16_memory) <= JIT32_MEMORY, "");
+#endif
 bool jit16_busy, jit16_on, jit16_stale;
 #define rec (J->path)
 #define CS_OF(i) rec.cs[i]
 #define T (J->t)
-#define trace (J->traces)
-#define HEATS table.heat
-#define COUNTS table.count
-#define SLOTS table.slot
-#define N_SLOTS (1u << JIT16_BITS)
-#define MAX_TRACES JIT16_TRACES
-#define TRACE_AT(k) (&trace[number[k] & ~GOES])
+#define ROOM JIT16_ROOM
+#define TRACE_AT(k) ((trace_t *)(void *)(J->facts + (FACTS((uint32_t)start[k]) + 3u & ~3u)))
 #define RANGE(t, r) ((t)->range[r])
-#define SITE(t, i) ((t)->site[i])
-#define MOVE_FACTS(k, to) ((void)0)
-#define HOT JIT16_HOT
-#define PERIOD JIT16_PERIOD
-#define BATCH JIT16_BATCH
+#define SITES(t) ((site_t *)(void *)((t)->range + (t)->n_ranges))
+#define SITE(t, i) (SITES(t)[i])
+#define FACTS_SIZE(ranges, sites) (sizeof(trace_t) + (ranges) * sizeof(range_t) + (sites) * sizeof(site_t))
+#define MOVE_FACTS(k, to) memmove(J->facts + (FACTS((uint32_t)(to)) + 3u & ~3u), t, FACTS_SIZE(t->n_ranges, t->n_sites))
+#ifndef JIT16_BIG_HOT           /* the same with much room */
+#define JIT16_BIG_HOT 100u
+#endif
+#define HOT (max_traces > JIT16_TRACES ? JIT16_BIG_HOT : JIT16_HOT)
+#define PERIOD (max_traces > JIT16_TRACES ? JIT32_PERIOD : JIT16_PERIOD)
+#define BATCH (max_traces > JIT16_TRACES ? JIT32_BATCH : JIT16_BATCH)
 
 #define HEAD 4u
 #define STATS jit16_stats
@@ -285,16 +297,16 @@ static uint32_t movw_r0(uint32_t ip)
  * SUBS, IT and BL (nothing returns there but after them) */
 static void kill(unsigned k)
 {
-    trace_t *const t = &trace[number[k]];
+    trace_t *const t = TRACE_AT(k);
     const uint32_t at = (uint32_t)(uintptr_t)arena + 4u * start[k] + 4u;
-    slot_t *const s = slot_of(t->base, t->ip);
+    jit16_slot_t *const s = slot_of(t->base, t->ip);
     if (s && (s->code & ~1u) == at)
         s->tag = GONE;
     put_code(at, movw_r0(t->ip));
     put_code(at + 4u, branch_bits(at + 4u, (uint32_t)(uintptr_t)f16j_link, true));
     xlat_sync_code((void *)(uintptr_t)at, 8);
     t->live = 0;
-    table.heat[number[k]] = 0;
+    HEATS[number[k]] = 0;
     jit16_stats.live--;
     jit16_stats.killed++;
 }
@@ -307,7 +319,7 @@ void jit16_code_written(void)
 }
 
 /* ---- recording ---- */
-bool jit16_record_begin(uint32_t base, uint32_t ip) { return record_begin(base, ip); }
+bool jit16_record_begin(uint32_t base, uint32_t ip) { rec.through = 0; return record_begin(base, ip); }
 
 static void mark(uint32_t lo, uint32_t hi)
 {
@@ -315,11 +327,26 @@ static void mark(uint32_t lo, uint32_t hi)
         xlat_code_map[b >> 3] |= (uint8_t)(1u << (b & 7u));
 }
 
+/* There is a trace. But this is a call of a function that is short enough:
+ * its RET does not need to look for the way back then. */
+#ifndef JIT16_INLINE
+#define JIT16_INLINE 40u
+#endif
+static bool inlines(uint32_t base, uint32_t ip)
+{
+    if (rec.n < rec.through) return true;
+    const unsigned op = rec.in[rec.n - 1u].op;
+    if (max_traces <= JIT16_TRACES || (op != XO_CALL && op != XO_FAR)) return false;
+    const trace_t *const t = TRACE_AT(index_at(behind(slot_of(base, ip)->code)));
+    if (!t->body || rec.n + t->body > JIT16_INLINE) return false;
+    rec.through = rec.n + t->body;
+    return true;
+}
 unsigned jit16_record_insn(uint32_t base, uint32_t ip)
 {
     x86_insn_t *const in = &rec.in[rec.n];
     rec.cs[rec.n] = base;
-    if (rec.n >= JIT16_MAX || (rec.n && slot_of(base, ip)))
+    if (rec.n >= JIT16_MAX || (rec.n && slot_of(base, ip) && !inlines(base, ip)))
         return 0;
     rec.refused = true;
     unsigned how = 1;
@@ -1585,12 +1612,12 @@ static void live_flags(void)
 bool jit16_ready(void)
 {
     if (!J) {
-        arena = jit16_arena(&arena_size);
-        if (arena) J = jit16_memory(sizeof(*J));
+        home = jit16_arena(&home_size);
+        if (home) J = jit16_memory(sizeof(*J));
         if (J) {
             memset(J, 0, sizeof(*J));
             jit16_on = true;
-            jit16_reset();
+            jit16_move(home, home_size);
         }
     }
     return J != NULL;
@@ -1606,7 +1633,7 @@ void jit16_flush(void)
     }
     /* A port handler, called from a trace or for the interpreter: no trace
      * is entered from here on, and one that waits for it ends after it. */
-    memset(table.slot, 0xFF, sizeof(table.slot));
+    memset(SLOTS, 0xFF, (N_SLOTS + JIT16_PROBES - 1u) * sizeof(jit16_slot_t));
     cpu_state.f16.killed = 1;
     rec.spoiled = jit16_stale = true;
 }
@@ -1624,11 +1651,23 @@ void jit16_reset(void)
         return;
     jit16_stale = false;
     xlat_write_hi = 0;
+    memset(J->tries, 0, sizeof(J->tries));      /* (fast32's traces have the same memory) */
+    memset(J->need, 0, sizeof(J->need));
     forget_all();
 }
+/* None is on the stack. */
+void jit16_move(uint8_t *where, uint32_t size)
+{
+    if (!J) return;
+    if (n_traces) jit16_stats.flushes++;
+    use_room(where, size);
+    jit16_reset();
+}
+#ifndef JIT16_ENOUGH                            /* bytes of traces, to ask for more room */
+#define JIT16_ENOUGH (arena_size / 4u * 3u)
+#endif
+bool jit16_full(void) { return J && (4u * start[n_traces] > JIT16_ENOUGH || n_traces > max_traces / 4u * 3u); }
 void jit16_tick(uint32_t count) { tick(count); }
-
-void *jit16_table(void) { return table.slot; }
 
 bool jit16_record_end(bool stuck)
 {
@@ -1686,40 +1725,51 @@ bool jit16_record_end(bool stuck)
     if (loop_at != UINT32_MAX) arm_patch_branch(E, loop_at, 0, C_AL);
     if (E->pos & 2u) arm_e16(E, 0xBF00);
     const uint32_t len = E->pos;
-    if (T.failed || E->full || T.n_sites > JIT16_SITES)
+    if (T.failed || E->full)
         return false;
-    if (!wins_room(len / 4u + 1u))
-        return false;
-    unsigned id = 0;
-    while (table.heat[id] != FREE) ++id;
-    trace_t *const t = &trace[id];
-    t->n_ranges = 0;
+    range_t range[RANGES];
+    unsigned n_ranges = 0;
     for (unsigned i = 0; i < T.n; ++i) {
         const uint32_t lo = CS_OF(i) + rec.in[i].ip, hi = lo + rec.in[i].len;
-        if (t->n_ranges && t->range[t->n_ranges - 1u].hi == lo) t->range[t->n_ranges - 1u].hi = hi;
-        else if (t->n_ranges < 12u) { t->range[t->n_ranges].lo = lo; t->range[t->n_ranges++].hi = hi; }
+        if (n_ranges && range[n_ranges - 1u].hi == lo) range[n_ranges - 1u].hi = hi;
+        else if (n_ranges < RANGES) range[n_ranges++] = (range_t){ lo, hi };
         else return false;
     }
+    const uint32_t fact_words = FACT_WORDS(FACTS_SIZE(n_ranges, T.n_sites) + 3u), words = MOST(len / 4u + 1u, fact_words);
+    if (!wins_room(words))
+        return false;
+    unsigned id = 0;
+    while (HEATS[id] != FREE) ++id;
+    trace_t *const t = TRACE_AT(n_traces);
+    t->n_ranges = (uint8_t)n_ranges;
+    memcpy(t->range, range, n_ranges * sizeof(range_t));
     for (unsigned r = 0; r < t->n_ranges; ++r) mark(t->range[r].lo, t->range[r].hi);
     t->base = rec.head_cs;
     t->ip = (uint16_t)rec.head;
     t->len = (uint16_t)len;
     t->n = (uint8_t)T.n;
+    t->body = 0;
+    for (unsigned i = 0, depth = 0; i < T.n && !t->body; ++i) {
+        const x86_insn_t *const in = &rec.in[i];
+        if (in->op == XO_CALL || (in->op == XO_FAR && in->sub == FAR_CALL) || (in->op == XO_IND && in->sub == IND_CALL)) ++depth;
+        else if ((in->op == XO_RET || (in->op == XO_FAR && in->sub == FAR_RET)) && !depth--) t->body = (uint8_t)(i + 1u);
+    }
     t->live = 1;
     t->n_sites = (uint8_t)T.n_sites;
-    memcpy(t->site, T.site, T.n_sites * sizeof(site_t));
+    memcpy(SITES(t), T.site, T.n_sites * sizeof(site_t));
     const uint32_t at = (uint32_t)(uintptr_t)arena + 4u * start[n_traces] + 4u;
     put_code(at - 4u, id | rec.head << 16);
     memcpy((void *)(uintptr_t)at, T.code, len);
+    memset((void *)(uintptr_t)(at + len), 0, 4u * words - 4u - len);    /* (compact() reads it) */
     for (unsigned k = 0; k < T.n_calls; ++k)
         put_code(at + T.call[k].pos, branch_bits(at + T.call[k].pos, T.call[k].to, T.call[k].link));
     xlat_sync_code((void *)(uintptr_t)(at - 4u), len + 4u);
     number[n_traces] = (uint16_t)id;
-    start[n_traces + 1u] = (uint16_t)(start[n_traces] + len / 4u + 1u);
+    start[n_traces + 1u] = (uint16_t)(start[n_traces] + words);
     n_traces++;
     const uint32_t heat = rec.jumps * T.n * JIT16_WORTH / 128u;
     /* (a period adds up to JIT16_PERIOD * 8: it never becomes FREE) */
-    table.heat[id] = (uint16_t)(heat < 0x9000u ? heat : 0x9000u);
+    HEATS[id] = (uint16_t)(heat < 0x9000u ? heat : 0x9000u);
     enter(rec.head_cs, rec.head, at | 1u);
     jit16_stats.traces++;
     jit16_stats.insns += T.n;
@@ -1734,7 +1784,7 @@ void jit16_dump(const char *name)
 {
     FILE *f = fopen(name, "w");
     for (unsigned k = 0; k < n_traces; ++k) {
-        const trace_t *const t = &trace[number[k]];
+        const trace_t *const t = TRACE_AT(k);
         fprintf(f, "%x %x %05X:%04X %u insns%s", (uint32_t)(uintptr_t)arena + 4u * start[k] + 4u, t->len, t->base, t->ip, t->n, t->live ? "" : " dead");
         for (unsigned r = 0; r < t->n_ranges; ++r) fprintf(f, " %05X-%05X", t->range[r].lo, t->range[r].hi);
         fprintf(f, "\n");

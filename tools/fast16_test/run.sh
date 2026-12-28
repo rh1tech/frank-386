@@ -34,7 +34,7 @@ if [[ "${1:-}" == --jit || "${1:-}" == --jit32 ]]; then
             -DJIT32_TEST_LEAVES=3u)
     }
     shift
-    flags+=(-DFAST16_JIT=1 -DJIT16_EXACT=1 -DJIT16_HOT=1u -DJIT32_HOT=1u -DXLAT=1 -DXLAT_HOST_TEST -DXLAT_ARENA_SIZE=524288u
+    flags+=(-DFAST16_JIT=1 -DJIT16_EXACT=1 -DJIT16_HOT=1u -DJIT16_BIG_HOT=1u -DJIT16_ENOUGH=0u -DJIT32_HOT=1u -DXLAT=1 -DXLAT_HOST_TEST -DXLAT_ARENA_SIZE=524288u
         -DXLAT_SLICE_US=400u -DXLAT_TRACES=1 -DXLAT_HLE=1 -I../../src/fdos/xlat)
     sources+=(../../src/fdos/xlat/*.c ../../src/xrip386/fast16_jit.c ../../src/xrip386/fast32_jit.c)
     [[ "$out" != *-jit32 ]] || {        # with the copy of src/xrip386/lent_code.h, as memmap.ld.in has it

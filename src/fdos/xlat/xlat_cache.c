@@ -521,20 +521,33 @@ uint8_t *xlat_pm32_sram(uint32_t *size)
  * (jit16_lent) and this translator is off (JITMODE 2). They mark their x86
  * code in xlat_code_map: whoever clears that calls jit16_flush(). */
 bool jit16_lent;
-uint8_t *jit16_arena(uint32_t *size)
+#if VGA_LENDS
+static void traces_home(uint8_t *l1, uint32_t size);
+static void room_wait_anew(void);
+#else
+#define traces_home(l1, size) ((void)0)
+#define room_wait_anew() ((void)0)
+#define traces_room_back() ((void)0)
+#endif
+static uint8_t *jit16_home(void)
 {
-    xlat_release_due();                 /* the older translator's block */
 #if defined(XLAT_HOST_TEST)
     static uint8_t *code;               /* in the reach of a BL */
     if (!code) code = xlat_test_near(XLAT_SRAM_ARENA_SIZE);
-    *size = XLAT_SRAM_ARENA_SIZE;
-    return code;
 #elif XLAT_SRAM_ARENA_SIZE
-    *size = XLAT_SRAM_ARENA_SIZE;
-    return sram_arena;
+    uint8_t *const code = sram_arena;
 #else
-    return NULL;
+    uint8_t *const code = NULL;
 #endif
+    traces_home(code, XLAT_SRAM_ARENA_SIZE);
+    room_wait_anew();
+    return code;
+}
+uint8_t *jit16_arena(uint32_t *size)
+{
+    xlat_release_due();                 /* the older translator's block */
+    *size = XLAT_SRAM_ARENA_SIZE;
+    return jit16_home();
 }
 #if FAST32
 #if defined(XLAT_HOST_TEST)
@@ -542,7 +555,7 @@ void fast32_test_arena(int which);      /* tools/fast16_test/stub/fast32_arena.h
 #endif
 bool fast32_loaded;
 #if VGA_LENDS
-/* ---- the last part of the display memory instead of the L1 ----
+/* ---- the last part of the display memory for the traces instead of the L1 ----
  * When the traces fill the L1 and nothing shows that part. It goes back when
  * something does, or the guest is there so often that the copy in PSRAM costs
  * more than the traces gain, then each time for longer. */
@@ -591,13 +604,25 @@ static bool lend_code(uint8_t *place, uint32_t size)
     return true;
 }
 #endif
-static void fast32_room_back(void)
+/* Other traces, from here on, or in another place */
+static void traces_home(uint8_t *l1, uint32_t size)
+{
+    room_l1 = l1;
+    room_l1_size = size;
+}
+static void room_wait_anew(void)
+{
+    room_wait = ROOM_WAIT;
+    room_next = timer_hw->timerawl + (ROOM_WAIT >> 2);
+}
+static void traces_room_back(void)
 {
     if (!room_lent) return;
 #if LENDS_CODE
     if (lent_code) fast32p_lent(0);
 #endif
-    jit32_move(room_l1, room_l1_size);
+    if (fast32_loaded) jit32_move(room_l1, room_l1_size);
+    else jit16_move(room_l1, room_l1_size);
     vga_take_back();
     room_lent = false;
     room_next = timer_hw->timerawl + room_wait;
@@ -617,20 +642,21 @@ static void lend_room(uint32_t now)
 #endif
 #if LENDS_CODE
     const uint32_t code = (uint32_t)(__stop_lent_text - __start_lent_text);
-    if (fast32_paged && size >= LENT_LEAST + code && lend_code(place + size - code, code)) {
+    if (fast32_loaded && fast32_paged && size >= LENT_LEAST + code && lend_code(place + size - code, code)) {
         size -= code;
 #if FAST16_STATS
         fast16_stats.codes++;
 #endif
     }
 #endif
-    jit32_move(place, size);
+    if (fast32_loaded) jit32_move(place, size);
+    else jit16_move(place, size);
 }
 /* run_guest(), when vga_lent_look is set and no trace is on the stack */
-void fast32_room(void)
+void traces_room(void)
 {
     vga_lent_look = false;
-    if (!fast32_loaded) return;
+    if (!fast32_loaded && (!jit16_on || jit16_lent)) return;
     const uint32_t now = timer_hw->timerawl;
     if (room_lent) {
         bool busy = false;
@@ -644,11 +670,11 @@ void fast32_room(void)
             room_from = now;
         }
         const uint32_t begins = vga_can_lend();
-        if (busy || room_never || !begins || begins > room_begins) fast32_room_back();
+        if (busy || room_never || !begins || begins > room_begins) traces_room_back();
         else if (begins == room_begins) room_less = now;
         else if (now - room_less > ROOM_WAIT) {         /* mode 13h since then: there is more */
             const uint32_t wait = room_wait;
-            fast32_room_back();
+            traces_room_back();
             room_wait = wait;
             room_next = now;
             lend_room(now);
@@ -660,23 +686,20 @@ void fast32_room(void)
         if ((int32_t)(room_next - now) < (int32_t)room_wait) room_next = now + room_wait;
         return;
     }
-    if ((int32_t)(now - room_next) >= 0 && jit32_full()) lend_room(now);
+    if ((int32_t)(now - room_next) >= 0 && (fast32_loaded ? jit32_full() : jit16_full())) lend_room(now);
 }
 void vga_whole(bool for_good)
 {
     room_never |= for_good;
     vga_lent_look = true;
     room_next = timer_hw->timerawl + room_wait;
-    if (!jit16_busy) fast32_room_back();        /* (else a trace may be on the stack, and it goes soon) */
+    if (!jit16_busy) traces_room_back();        /* (else a trace may be on the stack, and it goes soon) */
 }
 #endif
 static void fast32_traces(uint8_t *l1, uint32_t size, bool paged)
 {
     jit32_start(l1, xlat_policy == XLAT_POLICY_FASTER ? size : 0u, paged);
-#if VGA_LENDS
-    room_l1 = l1;
-    room_l1_size = size;
-#endif
+    traces_home(l1, size);
 }
 /* The traces have what the interpreter leaves of the L1. */
 static void fast32_flat(void)
@@ -704,9 +727,7 @@ bool fast32_other(bool paged)
     /* Each time costs a copy of the code: not for a few instructions */
     if (jit16_busy || ++fast32_asked < 16u) return false;
     fast32_asked = 0;
-#if VGA_LENDS
-    fast32_room_back();
-#endif
+    traces_room_back();
     fast32_paged = paged;
     if (!paged) {
         fast32_flat();
@@ -747,6 +768,7 @@ bool fast32_load(uint32_t now)
         return false;
     if (gap_rt || jit16_busy)           /* code there is still on the stack */
         return false;
+    traces_room_back();
     jit16_lent = true;
     jit16_flush();
 #if !defined(XLAT_HOST_TEST)
@@ -757,10 +779,7 @@ bool fast32_load(uint32_t now)
 #endif
     fast32_paged = false;
     fast32_flat();
-#if VGA_LENDS
-    room_wait = ROOM_WAIT;
-    room_next = timer_hw->timerawl + (room_wait >> 2);
-#endif
+    room_wait_anew();
     return fast32_loaded = true;
 }
 /* The traces come back. The arena of PM32 (JITMODE 0) keeps them out. */
@@ -768,9 +787,7 @@ void fast32_unload(void)
 {
     if (!fast32_loaded)
         return;
-#if VGA_LENDS
-    fast32_room_back();
-#endif
+    traces_room_back();
     fast32_loaded = false;
     jit32_stop();
 #if defined(XLAT_HOST_TEST)
@@ -780,6 +797,7 @@ void fast32_unload(void)
     if (st && st->rm16_full_size) return;
 #endif
     jit16_lent = false;
+    jit16_home();
     jit16_flush();
 }
 #endif
@@ -791,7 +809,7 @@ static uint8_t *traces_block;
 /* It is where the native programs have their stacks, not in XMS, while none
  * of them runs (xlat_stacks_enter()). */
 static bool traces_in_stacks;
-#if FAST32                      /* the traces of fast32, and the display memory's copy */
+#if FAST32                      /* the traces of either, and the display memory's copy */
 #define TRACES_FAST32 (JIT32_MEMORY + ROOM_COPY)
 #else
 #define TRACES_FAST32 0u
@@ -1539,6 +1557,9 @@ static __attribute__((noinline)) bool ready(bool optional)
 void xlat_release(void)
 {
     fast32_unload();
+#if FAST16_JIT
+    traces_room_back();
+#endif
 #if XLAT_PM32
     pm32_cache_release();
 #endif

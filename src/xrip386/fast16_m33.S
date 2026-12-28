@@ -74,13 +74,15 @@
 #define S_LIMIT   152
 #define S_CUT     156
 #define S_RET     160
-#define S_TABLE   164
+#define S_HEAT    164
 #define S_KILLED  168
 #define S_MAPH    172
 #define S_EXT     176
 #define S_STACK   180
 #define S_UPPER   184
-#define S_SEG     188           /* the selectors */
+#define S_TABLE   188
+#define S_MASK    192
+#define S_SEG     196           /* the selectors */
 
 #include "fast16_jit.h"
 
@@ -99,7 +101,7 @@
     .thumb_func
     .type fast16_run, %function
 
-.macro NEXT
+.macro FETCH
     subs    r8, r8, #1
     bmi.w   .Lbatch
 #ifdef F16_PROFILE              /* tools/fast16_test: runs by address, at 4 * r4 */
@@ -112,6 +114,13 @@
 #endif
     ldrb    r2, [r4], #1
     ldr     pc, [r7, r2, lsl #2]
+.endm
+.macro NEXT
+#ifdef F16_PROFILE              /* (short branches must reach) */
+    b.w     .Lnext
+#else
+    FETCH
+#endif
 .endm
 .macro NEXT_                    /* the same, smaller, for rare instructions */
     b.w     .Lnext
@@ -570,7 +579,7 @@ fast16_run:
     cbnz    r3, .Lseen
     NEXT
 .Lnext:
-    NEXT
+    FETCH
 .Lwrap:
     uxth    r0, r0
 .Lgoto_seen:                    /* to IP r0; translated code may start there */
@@ -2595,8 +2604,8 @@ f16_movzx_m:
     ldr     r1, [r6, #S_CS]
     adds    r2, r0, r1
     add     r3, r0, r1, lsl #12
-    ldr     lr, [r6, #S_TABLE]
-    ubfx    r1, r2, #0, #JIT16_BITS
+    ldrd    lr, r1, [r6, #S_TABLE]
+    ands    r1, r1, r2
     add     r1, lr, r1, lsl #3
     ldrd    r4, r12, [r1]
     cmp     r4, r3
@@ -2676,8 +2685,8 @@ f16_movzx_m:
     ldr     r1, [r6, #S_CS]
     adds    r2, r0, r1
     add     r3, r0, r1, lsl #12
-    ldr     lr, [r6, #S_TABLE]
-    ubfx    r1, r2, #0, #JIT16_BITS
+    ldrd    lr, r1, [r6, #S_TABLE]
+    ands    r1, r1, r2
     add     r1, lr, r1, lsl #3
     ldr     r12, [r1]
     cmp     r12, r3
@@ -2703,8 +2712,7 @@ f16_movzx_m:
  * within the trace: r8 is below 0 then. */
     FN      f16j_refill
     ldrh    r2, [lr, #-15]      /* its number */
-    ldr     r1, [r6, #S_TABLE]
-    sub     r1, r1, #JIT16_HEAT
+    ldr     r1, [r6, #S_HEAT]
     ldrh    r3, [r1, r2, lsl #1]
     adds    r3, r3, #1
     strh    r3, [r1, r2, lsl #1]

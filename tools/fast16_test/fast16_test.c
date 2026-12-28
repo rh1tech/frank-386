@@ -697,6 +697,14 @@ static int program(uint32_t seed)
     int bad = 0;
 #if FAST16_JIT
     if (!below(64)) jit16_reset();      /* (else the traces of other programs stay in the arena) */
+#if VGA_LENDS
+    if (!below(16)) {                   /* the display memory: lent, more of it, or back */
+        static const uint32_t rooms[4] = { 0, 0xF000u, 0x30000u, JIT32_BIG };
+        vga_lend_room = rooms[below(4)];
+    }
+    stub_timer.timerawl += 5000u;
+    vga_lent_look = true;
+#endif
     bool written = true;
     const unsigned runs = 4;
 #else
@@ -852,6 +860,9 @@ int main(int argc, char **argv)
            n, ran, failed, fast_ran, slow_ran);
 #if FAST16_JIT
     printf("%u flushes by a port\n", n_flushes);
+#if VGA_LENDS
+    printf("display memory: lent %u times\n", vga_lends);
+#endif
     printf("traces: %u of %u, %u instructions; %u links, %u killed, %u evicted, %u compactions\n", jit16_stats.traces,
            jit16_stats.attempts, jit16_stats.insns, jit16_stats.links, jit16_stats.killed, jit16_stats.evicted,
            jit16_stats.compactions);

@@ -227,12 +227,7 @@ typedef struct __attribute__((packed)) {
 #define RANGES 12u
 #define FACTS(words) ((words) * 7u / 4u)
 #define FACT_WORDS(bytes) (((bytes) * 4u + 6u) / 7u)
-#define slot_t jit16_slot_t
-static uint16_t *start = jit16_start, *number = jit16_number;
-static unsigned n_traces, max_traces = JIT16_TRACES;
-static uint8_t *arena, *home;                   /* home: what they have when no more is lent */
-static uint32_t arena_size, home_size;
-struct jit32_place jit32_place = { jit16_tables.heat, jit16_tables.slot, (1u << JIT16_BITS) - 1u };
+#define PLACE jit32_place
 #ifndef JIT32_ROOM                              /* of the arena, at most */
 #if VGA_LENDS
 #define JIT32_ROOM VGA_LENT_BYTES
@@ -367,11 +362,7 @@ _Static_assert(sizeof(struct jit32_memory) <= JIT32_MEMORY, "");
 #define rec (J->path)
 #define CS_OF(i) 0u
 #define T (J->t)
-#define HEATS (jit32_place.heat)
-#define COUNTS ((uint8_t *)jit32_place.slot - N_COUNTS)
-#define SLOTS (jit32_place.slot)
-#define N_SLOTS (jit32_place.slots + 1u)
-#define MAX_TRACES max_traces
+#define ROOM JIT32_ROOM
 #define TRACE_AT(k) ((trace_t *)(void *)(J->facts + FACTS((uint32_t)start[k])))
 #define RANGE(t, r) ((t)->range[r])
 #define SITES(t) ((site_t *)(void *)((t)->range + (t)->n_ranges))
@@ -546,7 +537,7 @@ static void kill(unsigned k)
 {
     trace_t *const t = TRACE_AT(k);
     const uint32_t at = (uint32_t)(uintptr_t)arena + 4u * start[k] + HEAD;
-    slot_t *const s = slot_of(t->base, t->ip);
+    jit16_slot_t *const s = slot_of(t->base, t->ip);
     if (s && (s->code & ~1u) == at) s->tag = GONE;
     put_exit(at, t->ip);
     t->live = 0;
@@ -3476,36 +3467,6 @@ static void reset(void)
     jit32_window = EXT;
     jit32_window_size = jit32_extended > MARGIN ? jit32_extended - MARGIN : 0;
 }
-/* A part of what is free for a table */
-static void *part(uint8_t **at, uint32_t *left, uint32_t bytes)
-{
-    bytes = (bytes + 3u) & ~3u;
-    if (*left >= bytes) { *left -= bytes; *at += bytes; return *at - bytes; }
-    arena += bytes;
-    arena_size -= bytes;
-    return arena - bytes;
-}
-static void use_room(uint8_t *where, uint32_t size)
-{
-    arena = where;
-    arena_size = (size < JIT32_ROOM ? size : JIT32_ROOM) & ~3u;
-    if (where != home && size >= JIT32_BIG) {
-        uint8_t *at = home;
-        uint32_t left = home_size;
-        max_traces = JIT32_TRACES;
-        jit16_slot_t *const slot = (jit16_slot_t *)(void *)((uint8_t *)part(&at, &left, N_COUNTS +
-                                    (JIT32_SLOTS + JIT16_PROBES - 1u) * sizeof(jit16_slot_t)) + N_COUNTS);
-        jit32_place = (struct jit32_place){ part(&at, &left, JIT32_TRACES * 2u), slot, JIT32_SLOTS - 1u };
-        start = part(&at, &left, (JIT32_TRACES + 1u) * 2u);
-        number = part(&at, &left, JIT32_TRACES * 2u);
-    } else {
-        max_traces = JIT16_TRACES;
-        jit32_place = (struct jit32_place){ jit16_tables.heat, jit16_tables.slot, (1u << JIT16_BITS) - 1u };
-        start = jit16_start;
-        number = jit16_number;
-    }
-    n_traces = 0;
-}
 void jit32_start(uint8_t *where, uint32_t size, bool with_paging)
 {
     paged = with_paging;
@@ -3541,7 +3502,7 @@ void jit32_flush(void)
     if (!J) return;
     if (!jit32_running) { reset(); return; }
     /* No trace is entered from here on, and one that waits ends after it. */
-    memset(SLOTS, 0xFF, (N_SLOTS + JIT16_PROBES - 1u) * sizeof(slot_t));
+    memset(SLOTS, 0xFF, (N_SLOTS + JIT16_PROBES - 1u) * sizeof(jit16_slot_t));
     jit32_killed = 1;
     rec.spoiled = stale = true;
 }
@@ -3642,7 +3603,7 @@ void jit32_stack(uint32_t base, uint32_t mask)
         key = (k + 1u) << 28;
     }
     const uint32_t change = key ^ stack_key;
-    for (slot_t *s = SLOTS; s != SLOTS + N_SLOTS + JIT16_PROBES - 1u; ++s)
+    for (jit16_slot_t *s = SLOTS; s != SLOTS + N_SLOTS + JIT16_PROBES - 1u; ++s)
         if (s->tag < GONE) s->tag ^= change;
     stack_key = key;
     stack_base = base;
