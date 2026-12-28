@@ -281,11 +281,11 @@ int win_ne_guest_grow(win_ne_guest_image *g, uint16_t sel, uint32_t bytes,
 /* the initial SP (the header's 0) in a stack segment of size bytes: in
  * DGROUP after the data and the stack, the local heap above it */
 uint16_t win_ne_guest_stack_top(const win_ne_guest_image *g, uint32_t size);
-/* A self-loading module's (WIN_NE_SELF_LOADING): its module database built
- * (a global block, g->module_db: the NE header and tables as Windows keeps
- * them, the segment table's entries with their handles, the module
- * references the handles modref gives for the names); its selector, 0 if
- * it cannot be */
+/* The program's module database built, for its loader (WIN_NE_SELF_LOADING)
+ * or once it asks for its module by its instance (a global block,
+ * g->module_db: the NE header and tables as Windows keeps them, the segment
+ * table's entries with their handles, the module references the handles
+ * modref gives for the names); its selector, 0 if it cannot be */
 uint16_t win_ne_guest_module_db(win_ne_guest_image *g,
                                 uint16_t (*modref)(void *opaque, const char *module),
                                 void *opaque);

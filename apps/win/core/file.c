@@ -204,16 +204,16 @@ HFILE WINAPI _lopen(LPCSTR path, int mode)
            track(open(absolute, flags | O_BINARY), name_hash(absolute)) : HFILE_ERROR;
 }
 
+/* The file is open for reading as well, as INT 21h 3Ch has it: programs
+ * write to it and read the same handle back (Broderbund's installer: a file
+ * it could not read meant no rights in the directory). */
 HFILE WINAPI _lcreat(LPCSTR path, int attr)
 {
     char absolute[256];
     (void)attr;
-    if (!win_file_resolve(path, absolute, sizeof(absolute))) return HFILE_ERROR;
-#ifdef FILE_HOST
-    return track(open(absolute, O_RDWR | O_CREAT | O_TRUNC, 0644), name_hash(absolute));
-#else
-    return track(open(absolute, O_WRONLY | O_CREAT | O_TRUNC), name_hash(absolute));
-#endif
+    return win_file_resolve(path, absolute, sizeof(absolute)) ?
+           track(open(absolute, F_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0644),
+                 name_hash(absolute)) : HFILE_ERROR;
 }
 
 HFILE WINAPI _lclose(HFILE f)
@@ -1401,15 +1401,7 @@ HFILE WINAPI OpenFile(LPCSTR given, OFSTRUCT *of, UINT mode)
         f = DeleteFileN(path) ? 1 : HFILE_ERROR;
         err = E_NO_FILE;
     } else if (mode & OF_CREATE) {
-        f = _lcreat(path, 0);
-        /* OF_CREATE alone (1000h) returns a writable handle. Reopening it
-         * as OF_READ made subsequent _lwrite fail; Win16 setup stubs use
-         * exactly that combination when copying files from a floppy.
-         * Reopen only when the caller explicitly requested read/write. */
-        if (f != HFILE_ERROR && (mode & 3) == OF_READWRITE) {
-            _lclose(f);
-            f = _lopen(path, mode & 3);
-        }
+        f = _lcreat(path, 0);           /* for reading and writing, whatever the mode */
         err = E_ACCESS;
     } else {
         f = _lopen(path, mode & 3);

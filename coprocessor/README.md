@@ -968,9 +968,14 @@ was reported in the captured benchmark round.
   (NotifyRegister), no breakpoints (InterruptRegister), no stack
   (TaskSetCSIP, StackTraceFirst ...). Run says "Error creating process", the
   program runs all the same; with the debugging switched off it does not.
-- [ ] Try Myst's installer on a board: "You need rights to create this
-  directory" (INT 21h 39h told "access denied" also where only the directory
-  above was missing). If it still says so, its files are needed.
+- [ ] Try Myst's installer on a board once more: "You need rights to create
+  this directory" came of its trial file, which it reads back through the
+  handle that made it; on a board that handle was for writing only. In the
+  host test it now runs to its end, the group and both icons there.
+- [ ] Myst itself does not start: its memory manager takes only selectors of
+  an LDT (bit 2 set, as all of a program's are in Windows 3.1), WINN's are
+  the GDT's ("Error 154 initializing memory manager"). It wants 4 MB free by
+  GetFreeSpace as well, and QuickTime for Windows (QTIM.DLL) comes after.
 - [ ] A busy program's menu bar, scroll bars and MDI child windows still
   wait until it looks at its messages.
 - [ ] A click on a minimized program's icon does not open its system menu

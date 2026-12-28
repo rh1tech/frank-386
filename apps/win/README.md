@@ -105,7 +105,9 @@ gets its local heap and stack added); then it switches to the program's
 stack and enters it as any other program. Its `ExitProc` is not called.
 `host/mkne_selfload.py` makes `SELFLOAD.EXE` of `OWSEGS.EXE` (201
 segments, the program's scrambled on disk, its loader in the script;
-`scripts/selfload.txt`).
+`scripts/selfload.txt`). Any other program gets such a database, all its
+segments' handles in it, once it asks GetModuleHandle for the module of its
+instance (the name's selector 0, its offset the instance).
 
 DOS MZ and COM executables and native FDOS EZ executables can also be launched
 through WinExec. They run full screen through FDOS EXEC. A launch from a
@@ -183,7 +185,8 @@ free, a real mode segment's, base, limit, access rights, an alias, get and
 set the descriptor, 16- or 32-bit; DOS memory; linear memory; the version, the free memory, the virtual
 interrupt flag, locking; the vectors taken and kept by nobody; real mode
 calls and callbacks fail with DPMI's error), the mouse's INT 33h (no DOS
-driver: the program has its messages). INT 21h 66h gives or sets DOS's
+driver: the program has its messages). One above 33h, which nobody
+answers, returns with the registers as they were. INT 21h 66h gives or sets DOS's
 code page (DOS's own; 866 on the host). A call WINN has not, or refuses, in a
 procedure WINN called (a window's, a dialog's) is named as one in the
 program's own code is, not a fault.

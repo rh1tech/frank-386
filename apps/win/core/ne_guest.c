@@ -2489,9 +2489,10 @@ static uint16_t get16(const uint8_t *p)
     return (uint16_t)(p[0] | p[1] << 8);
 }
 
-/* The module database, as Windows 3.x keeps one (its loader reads the
- * segment table, the module references, the imported names through
- * hModule): the NE header, its offsets near pointers into the database;
+/* The module database, as Windows 3.x keeps one (a self-loading module's
+ * loader reads the segment table, the module references, the imported names
+ * through hModule; Myst's timer finds its code's entry, GetModuleHandle's
+ * answer for its instance): the NE header, its offsets near pointers into the database;
  * the segment table of 10-byte entries (sector, length, flags, minimum
  * size, handle); the resource, resident-name, module-reference (the
  * modules' handles), imported-name and entry tables as on disk; the file's
@@ -2553,9 +2554,10 @@ uint16_t win_ne_guest_module_db(win_ne_guest_image *g,
             goto out;
         uint8_t *d = db + seg_at + i * DB_SEGMENT_BYTES;
         memcpy(d, e, sizeof(e));
-        if (i == 0) {                                   /* the loader's: loaded */
+        /* loaded: a self-loading module's first, the loader's; else all */
+        if (i == 0 || !(g->info.module_flags & WIN_NE_SELF_LOADING)) {
             put16(d + 4, (uint16_t)(get16(e + 4) | 0x0006u));
-            put16(d + 8, g->segments[1].selector);
+            put16(d + 8, g->segments[i + 1].selector);
         }
     }
     if (fseek(f, base + rsrc, SEEK_SET) ||

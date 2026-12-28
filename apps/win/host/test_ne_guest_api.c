@@ -135,6 +135,11 @@ int main(void)
     assert(win_ne_guest_api(&ctx, &cpu, 90));
     assert(ctx.invalid_args && cpu.gprx[regax].r16 == 0);
     ctx.invalid_args = 0;
+    /* NULL: 0, and no fault (installers ask it). */
+    put16(0x84, 0); put16(0x86, 0);
+    cpu.gprx[regax].r16 = 0xffff;
+    assert(win_ne_guest_api(&ctx, &cpu, 90));
+    assert(!ctx.invalid_args && cpu.gprx[regax].r16 == 0);
     /* Unterminated string at the end of the segment is rejected. */
     put16(0x84, 254); put16(0x86, 0x18);
     mem[254] = 'X'; mem[255] = 'Y';
