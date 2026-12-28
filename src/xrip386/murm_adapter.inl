@@ -1644,7 +1644,7 @@ void __time_critical_func(xrip_step_cpu)(CPU *cpu, int count)
 #if FAST16_JIT
             if (check >= 1024u && chunk == check) {
                 const uint32_t us = timer_hw->timerawl - span_t;
-                if (us < 125u && ran >= chunk) { if (span < 8192u) span *= 2u; }
+                if (us < 125u && ran >= chunk) { if (span < 32768u) span *= 2u; }
                 else if (us > 250u) span = span > 2048u ? span / 2u : 1024u;
             }
 #endif

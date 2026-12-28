@@ -260,6 +260,10 @@ uc.hook_add(UC_HOOK_INTR, exception)
 
 # The timer's interrupt between two batches, and there is where the run stops to look:
 # within an IT block Unicorn does not go on as it was
+status, = [int(m[1]) for m in re.finditer(r'ldrb\S*\tr\d+, \[r0, #(\d+)\]', '\n'.join(run(prefix + 'objdump', '-d', '--no-show-raw-insn', '--disassemble=vga_step', elf)))] or [0]
+def retrace():                                          # (the picture is core 1's) vga_state->st01: 60 times a second for 1 ms
+    display, = struct.unpack('<I', uc.mem_read(symbol['vga_state'], 4))
+    if display and status: uc.mem_write(display + status, b'\x09' if now % 16667 < 1000 else b'\0')
 typed, looks, interrupts, stop_at = None, 0, 0, None
 inside, again, last, saved = False, False, 0, []
 CALLER = [R0, R1, R2, R3, UC_ARM_REG_R12, LR, UC_ARM_REG_XPSR, SP, UC_ARM_REG_FPSCR] + [getattr(arm_const, 'UC_ARM_REG_S%d' % k) for k in range(16)]
@@ -268,6 +272,7 @@ uc.mem_write(BACK, b'\x00\xbf\x00\xbf')
 def batch():
     global looks, inside, again, last, saved, stop_at, interrupts
     looks += 1
+    if typed is not None: retrace()
     if stop_at and time.perf_counter() > stop_at:
         stop_at = None
         return uc.emu_stop()

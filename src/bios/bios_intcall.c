@@ -108,7 +108,7 @@ void bios_intcall(CPU* cpu, uint8_t intnum, const char* owner) {
             break;
         /* The initial native entry is dirty. Subsequent iterations execute
          * only guest code and the audited device tail until the waiter fires. */
-        pc_step_guest(pc, 4096, continuation);
+        pc_step_guest(pc, 65536u, continuation);        /* (as much as PC_STEP_OPS allows) */
         continuation = true;
     }
     cpu->native_done = old_native_done;

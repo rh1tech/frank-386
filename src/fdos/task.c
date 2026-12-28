@@ -5382,10 +5382,9 @@ void request_terminate(UBYTE exit_code, UBYTE exit_type)
      same way intcall_waiter()/cpu_far_call_waiter() do. Without this,
      the CPU core IRETs back into the just-terminated program (to the
      byte right after its INT 20h / INT 21h AH=00h/4Ch) and keeps
-     executing whatever garbage follows - for up to the remaining
-     ~4095 instructions of the current pc_step(pc, 4096) batch -
-     because exec_run_child() only checks terminate_flag *between*
-     batches. Programs place the terminate call at the very end of
+     executing whatever garbage follows - for the rest of the
+     current pc_step_guest() batch - because exec_run_child()
+     only checks terminate_flag *between* batches. Programs place the terminate call at the very end of
      their code, so those bytes are data/nothing, and execution
      deterministically walks off into the weeds. Both CPU cores
      (286/cpu.c i286_step() and i386.c) test native_done at the top of
@@ -6579,7 +6578,7 @@ static COUNT exec_run_process(const struct exec_process_start *start)
     {
       bool continuation = false;
       while (!terminate_flag) {
-        pc_step_guest(pc, 4096, continuation);
+        pc_step_guest(pc, 65536u, continuation);        /* (as much as PC_STEP_OPS allows) */
         continuation = true;
 #if XLAT && XLAT_STREAM_TRACE
         /* No guest code and no FatFs call in progress here. */

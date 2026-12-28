@@ -155,7 +155,7 @@ void pc_vga_step(void *o);
 /* Guest instructions in one call at most. With the fast interpreters the
  * time limit of a burst (XLAT_SLICE_US) comes first. */
 #if FAST16_JIT
-#define PC_STEP_OPS 16384u
+#define PC_STEP_OPS 65536u
 #else
 #define PC_STEP_OPS 4096u
 #endif

@@ -587,7 +587,7 @@ void cpu_far_call(CPU* cpu, UWORD seg, UWORD off)
        left armed for the enclosing exec_run_process() to consume. */
     if (terminate_requested())
       break;
-    pc_step_guest(pc, 4096, continuation);
+    pc_step_guest(pc, 65536u, continuation);        /* (as much as PC_STEP_OPS allows) */
     continuation = true;
     /*
     if (CPU_CS == params.expected_cs && CPU_IP == params.expected_ip) {
