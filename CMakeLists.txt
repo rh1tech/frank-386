@@ -700,6 +700,20 @@ if((XLAT AND XLAT_LOG AND NOT OPL_SRAM_LOG) OR NOT OPL_SRAM)
 else()
     set(OPL_SRAM_OBJECTS "*emu8950.c.obj *emu8950.c.o *slot_render.cpp.obj *slot_render.cpp.o")
 endif()
+# fast32 leaves the rare instructions of fast16 and the rare functions of XRIP
+# in flash (COLD in fast16_m33.S, XRIP_RARE_FN). The SRAM they would take is the
+# traces', besides XLAT_SRAM_ARENA_KB: RAM_4_EXT begins so many bytes earlier.
+# Whole pages of 4 KB: malloc() of newlib does not take a part of one at the
+# end of the heap (memmap.ld.in checks it).
+set(WITH_FAST32 OFF)
+set(RAM_4_EXT_MORE 0)
+set(XLAT_SRAM_ARENA_MORE 0)     # with what RAM_4_EXT has free, and the tables of the traces in .bss
+if(XLAT AND FAST16 AND FAST16_JIT AND FAST32 AND NO_PAGING AND NOT HOST
+   AND NOT XLAT_L1_MAIN_RAM AND XLAT_SRAM_ARENA_KB GREATER_EQUAL 32)
+    set(WITH_FAST32 ON)
+    set(RAM_4_EXT_MORE 16384)
+    set(XLAT_SRAM_ARENA_MORE 17408)
+endif()
 configure_file(memmap.ld.in memmap.ld @ONLY)
 pico_set_linker_script(${BUILD_NAME} ${CMAKE_CURRENT_BINARY_DIR}/memmap.ld)
 
@@ -859,7 +873,7 @@ if(FAST16 AND NO_PAGING)
         set(XLAT_LINK_STAMPS_SRAM OFF)
         set(XLAT_LINK_PRIMARY_SRAM OFF)
         set(XLAT_HW_PREEMPT OFF)
-        if(FAST32 AND NOT XLAT_L1_MAIN_RAM AND NOT HOST AND XLAT_SRAM_ARENA_KB GREATER_EQUAL 32)
+        if(WITH_FAST32)
             target_compile_definitions(${BUILD_NAME} PRIVATE FAST32=1)
             if(XLAT_MPU AND FAST32_PAST_PAGES)
                 target_compile_definitions(${BUILD_NAME} PRIVATE F32_PAST_PAGES=1 F32_PAST_CACHE=1)
@@ -912,6 +926,7 @@ if(XLAT)
             elseif(XLAT_SRAM_ARENA_BYTES LESS 0 OR XLAT_SRAM_ARENA_BYTES GREATER 40960)
                 message(FATAL_ERROR "Invalid XLAT_SRAM_ARENA_KB for RAM_4_EXT")
             endif()
+            math(EXPR XLAT_SRAM_ARENA_BYTES "${XLAT_SRAM_ARENA_BYTES} + ${XLAT_SRAM_ARENA_MORE}")
         endif()
     endif()
     target_sources(${BUILD_NAME} PRIVATE

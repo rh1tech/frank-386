@@ -234,7 +234,7 @@ uint32_t F16_CODE(f16_group2)(uint32_t field, uint32_t count, uint32_t value, ui
 }
 
 /* A CALL to XRIP_IP: is there, or should there be, translated code? */
-uint32_t F16_CODE(f16_call_seen)(void)
+uint32_t XRIP_RARE_FN __attribute__((noinline, used)) f16_call_seen(void)
 {
 #if XLAT
     xlat_call_seen();

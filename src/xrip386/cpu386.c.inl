@@ -40,7 +40,7 @@ static __time_critical_func() void writerm32(uint8_t rmval, uint32_t value) {
 }
 
 /* RMW uses ea saved by readrm32; MOV and POP keep writerm32. */
-static __time_critical_func() __attribute__((noinline)) void writerm32_rmw(uint8_t rmval, uint32_t value) {
+static XRIP_RARE_FN __attribute__((noinline)) void writerm32_rmw(uint8_t rmval, uint32_t value) {
     if (mode < 3) mem_write32(ea, value);
     else dwordregs[rmval] = value;
 }
@@ -65,7 +65,7 @@ static __time_critical_func() void flag_szp32(uint32_t value) {
 }
 
 // The ALU group by its 386 number: 0 ADD, 1 OR, 2 ADC, 3 SBB, 4 AND, 5 SUB, 6 XOR, 7 CMP.
-static __time_critical_func() uint32_t alu32(uint8_t operation, uint32_t a, uint32_t b) {
+static XRIP_RARE_FN uint32_t alu32(uint8_t operation, uint32_t a, uint32_t b) {
     uint64_t result;
     switch (operation) {
         case 0: add_flags(32, a, b); return a + b;
@@ -92,7 +92,7 @@ static __time_critical_func() uint32_t alu32(uint8_t operation, uint32_t a, uint
 
 // Shift and rotate group (C1, D1, D3 /reg) on 32 bits. The count is masked to 5 bits.
 // OF comes from the last one-bit step, as on the 386 for every count.
-static __time_critical_func() uint32_t shift32(uint32_t value, uint8_t count) {
+static XRIP_RARE_FN uint32_t shift32(uint32_t value, uint8_t count) {
     count &= 31;
     if (!count) return value;
     uint32_t result = value;
@@ -215,7 +215,7 @@ static __time_critical_func() uint32_t read_sized(uint32_t address, uint8_t size
     return size == 1 ? mem_read8(address) : size == 2 ? mem_read16(address) : mem_read32(address);
 }
 
-static __time_critical_func() void write_sized(uint32_t address, uint32_t value, uint8_t size) {
+static XRIP_RARE_FN void write_sized(uint32_t address, uint32_t value, uint8_t size) {
     if (size == 1) mem_write8(address, (uint8_t) value);
     else if (size == 2) mem_write16(address, (uint16_t) value);
     else mem_write32(address, value);
@@ -232,7 +232,7 @@ static __time_critical_func() void set_accumulator(uint32_t value, uint8_t size)
 }
 
 // CMP flags for 8, 16 or 32 bits.
-static __time_critical_func() void compare_sized(uint32_t a, uint32_t b, uint8_t size) {
+static XRIP_RARE_FN void compare_sized(uint32_t a, uint32_t b, uint8_t size) {
     if (size == 1) sub_flags(8, (uint8_t) a, (uint8_t) b);
     else if (size == 2) sub_flags(16, (uint16_t) a, (uint16_t) b);
     else alu32(7, a, b);
@@ -291,7 +291,7 @@ static __time_critical_func() void port_write_sized(uint16_t port, uint32_t valu
 
 // One step of a string instruction (6C-6F, A4-A7, AA-AF). With REP the instruction runs
 // again from its first prefix until the count ends, as in the 16-bit switch.
-static __time_critical_func() void string_step(uint8_t opcode, uint8_t size) {
+static XRIP_RARE_FN void string_step(uint8_t opcode, uint8_t size) {
     if (reptype && address_register(regcx) == 0) return;
     const int32_t delta = df ? -(int32_t) size : size;
     const uint32_t source = useseg + address_register(regsi);
@@ -339,7 +339,7 @@ static __time_critical_func() void string_step(uint8_t opcode, uint8_t size) {
 }
 
 // Word or dword register and r/m operand, by the operand size.
-static __time_critical_func() uint32_t readrm_sized(uint8_t rmval) { return opsize32 ? readrm32(rmval) : readrm16(rmval); }
+static XRIP_RARE_FN uint32_t readrm_sized(uint8_t rmval) { return opsize32 ? readrm32(rmval) : readrm16(rmval); }
 static __time_critical_func() void writerm_sized(uint8_t rmval, uint32_t value) {
     if (opsize32) writerm32(rmval, value);
     else writerm16(rmval, (uint16_t) value);

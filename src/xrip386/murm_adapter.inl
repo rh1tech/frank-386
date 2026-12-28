@@ -13,7 +13,7 @@ static uint8_t __time_critical_func(physical_read_byte)(uint32_t address)
     return open_bus(address) ? 0xff : pload8(address);
 }
 
-static void __time_critical_func(physical_write_byte)(uint32_t address, uint8_t value)
+static XRIP_RARE_FN void physical_write_byte(uint32_t address, uint8_t value)
 {
     if (!open_bus(address))
         pstore8(address, value);
@@ -70,7 +70,7 @@ static bool dispatch_int_hook(uint8_t vector)
     return handled;
 }
 
-static __time_critical_func() void real_interrupt(uint8_t vector)
+static XRIP_RARE_FN void real_interrupt(uint8_t vector)
 {
 #if XLAT_STREAM_TRACE
     st_int(vector);     /* not while an IRQ is being delivered */

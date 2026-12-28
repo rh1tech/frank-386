@@ -141,7 +141,44 @@
 #define TEXT_SECTION .section .fast16d.text, "ax", %progbits
 #endif
 
+/* Rare instructions are in flash (COLD) where traces have the use of the SRAM:
+ * those that Doom 386's DOS extender and Doom 286 hardly run (section 79.29). */
+.set cold, 0
+.macro HOT
+    .set cold, 0
     TEXT_SECTION
+.endm
+#if defined(NO_PAGING) && FAST32 && FAST16_JIT
+#define HAS_COLD 1
+.macro COLD
+    .set cold, 1
+    .section .text.fast16_cold, "ax", %progbits
+.endm
+    COLD
+    .balign 4
+    .global fast16_cold
+    .thumb_func
+    .type fast16_cold, %function
+fast16_cold:
+#else
+.macro COLD
+.endm
+#endif
+.macro GO to, op=b              /* a branch or call to .L\to, from both */
+    .if cold
+    \op\().w .Lcold_\to
+    .else
+    \op\().w .L\to
+    .endif
+.endm
+.macro COLD_IF bit
+    .if \bit
+    COLD
+    .else
+    HOT
+    .endif
+.endm
+    HOT
     .balign 4
     .global fast16_run
     .thumb_func
@@ -165,11 +202,15 @@
 #ifdef F16_PROFILE              /* (short branches must reach) */
     b.w     .Lnext
 #else
+    .if cold
+    GO      next
+    .else
     FETCH
+    .endif
 #endif
 .endm
 .macro NEXT_                    /* the same, smaller, for rare instructions */
-    b.w     .Lnext
+    GO      next
 .endm
 
 /* ---- memory: the address in r0; t is lost, too ---- */
@@ -280,7 +321,7 @@
     ldrb    \d, [r11, r0]
 92:
     .subsection 1
-91: bl      .Lread8
+91: GO      read8, bl
     mov     \d, r12
     b.w     92b
     .previous
@@ -291,7 +332,7 @@
     ldrh    \d, [r11, r0]
 92:
     .subsection 1
-91: bl      .Lread16
+91: GO      read16, bl
     mov     \d, r12
     b.w     92b
     .previous
@@ -311,7 +352,7 @@
 #endif
 92:
     .subsection 1
-91: bl      .Lwrite8
+91: GO      write8, bl
     b.w     92b
     .previous
 .endm
@@ -328,7 +369,7 @@
 #endif
 92:
     .subsection 1
-91: bl      .Lwrite16
+91: GO      write16, bl
     b.w     92b
     .previous
 .endm
@@ -451,7 +492,8 @@
 .endm
 
 /* Eb,Gb  Ev,Gv  Gb,Eb  Gv,Ev  AL,Ib  AX,Iv */
-.macro ALU n, do, w
+.macro ALU n, do, w, rare       /* rare: which of the parts below are COLD, a bit each */
+    COLD_IF (\rare >> 0 & 1)
 .Lm_alu\n\()_0:
     RD8     r3
     G8      r12, r2
@@ -463,6 +505,7 @@
     WR8
     .endif
     NEXT_
+    COLD_IF (\rare >> 1 & 1)
 .Lr_alu\n\()_0:
     E8      r0, r2
     ldrb    r3, [r5, r0]
@@ -475,6 +518,7 @@
     strb    r2, [r5, r0]
     .endif
     NEXT_
+    COLD_IF (\rare >> 2 & 1)
 .Lm_alu\n\()_1:
     RD16    r3
     GREG    r12
@@ -486,6 +530,7 @@
     WR16
     .endif
     NEXT
+    COLD_IF (\rare >> 3 & 1)
 .Lr_alu\n\()_1:
     EREG    r0
     ldrh    r3, [r5, r0, lsl #2]
@@ -498,6 +543,7 @@
     strh    r2, [r5, r0, lsl #2]
     .endif
     NEXT
+    COLD_IF (\rare >> 4 & 1)
 .Lm_alu\n\()_2:
     RD8     r12, r3
     G8      r0, r2
@@ -514,6 +560,7 @@
     strb    r2, [r5, r0]
     .endif
     NEXT
+    COLD_IF (\rare >> 5 & 1)
 .Lm_alu\n\()_3:
     RD16    r12, r3
     b       93f
@@ -529,6 +576,7 @@
     strh    r2, [r5, r0, lsl #2]
     .endif
     NEXT
+    COLD_IF (\rare >> 6 & 1)
 .Lo_alu\n\()_4:
     ldrb    r12, [r4], #1
     ldrb    r3, [r5, #C_AX]
@@ -539,6 +587,7 @@
     strb    r2, [r5, #C_AX]
     .endif
     NEXT
+    COLD_IF (\rare >> 7 & 1)
 .Lo_alu\n\()_5:
     ldrh    r12, [r4], #2
     ldrh    r3, [r5, #C_AX]
@@ -549,6 +598,7 @@
     strh    r2, [r5, #C_AX]
     .endif
     NEXT
+    HOT
 .endm
 
 /* ---- entry: r0 = instructions, r1 = CPU ---- */
@@ -1105,10 +1155,12 @@ fast16_run:
     add     r0, r0, r3
     EA_END  \base
 .endm
+    COLD
     EA2     bxsi, r9, C_BX, C_SI
     EA2     bxdi, r9, C_BX, C_DI
     EA2     bpsi, r10, C_BP, C_SI
     EA2     bpdi, r10, C_BP, C_DI
+    HOT
     EA1     si, r9, C_SI
     EA1     di, r9, C_DI
     EA1     bx, r9, C_BX
@@ -1119,14 +1171,14 @@ fast16_run:
     add     r0, r0, r9
     ldr     pc, [r3, r2, lsl #2]
 
-    ALU     0, DO_ADD, 1
-    ALU     1, DO_OR, 1
-    ALU     2, DO_ADC, 1
-    ALU     3, DO_SBB, 1
-    ALU     4, DO_AND, 1
-    ALU     5, DO_SUB, 1
-    ALU     6, DO_XOR, 1
-    ALU     7, DO_SUB, 0
+    ALU     0, DO_ADD, 1, 0x53
+    ALU     1, DO_OR, 1, 0xD3
+    ALU     2, DO_ADC, 1, 0x53
+    ALU     3, DO_SBB, 1, 0xD7
+    ALU     4, DO_AND, 1, 0xBF
+    ALU     5, DO_SUB, 1, 0x43
+    ALU     6, DO_XOR, 1, 0xC5
+    ALU     7, DO_SUB, 0, 0x07
 
 /* 80-83: r3 op r12, r0 the place */
 .macro GROUP1 bits, store
@@ -1139,10 +1191,15 @@ fast16_run:
     b       95f
 81: DO_OR   \bits
     b       95f
+#if HAS_COLD
+82: ldr.w   pc, =72f + 1
+83: ldr.w   pc, =73f + 1
+#else
 82: DO_ADC  \bits
     b       95f
 83: DO_SBB  \bits
     b       95f
+#endif
 84: DO_AND  \bits
     b       95f
 85: DO_SUB  \bits
@@ -1153,6 +1210,15 @@ fast16_run:
     NEXT
 87: DO_SUB  \bits
     NEXT
+#if HAS_COLD
+    COLD
+72: DO_ADC  \bits
+    ldr.w   pc, =95b + 1
+73: DO_SBB  \bits
+    ldr.w   pc, =95b + 1
+    .ltorg
+    HOT
+#endif
 .endm
 .macro REG8
     strb    r2, [r5, r0]
@@ -1185,6 +1251,8 @@ fast16_run:
 1:  EREG    r0
     ldrh    r3, [r5, r0, lsl #2]
     GROUP1  16, REG16
+
+    .ltorg
 
 /* TEST */
 .Lm_84:
@@ -1219,6 +1287,7 @@ fast16_run:
     b       2b
 
 /* XCHG */
+    COLD
 .Lm_86:
     RD8     r12, r3
     G8      r3, r2
@@ -1249,6 +1318,7 @@ fast16_run:
     strh    r2, [r5, r0, lsl #2]
     strh    r12, [r5, r3, lsl #2]
     NEXT_
+    HOT
 .Lo_xchg_ax:
     and     r0, r2, #7
     ldrh    r3, [r5, #C_AX]
@@ -1399,26 +1469,30 @@ fast16_run:
     ldrb    r2, [r4], #1
     WR8
     NEXT
+    COLD
 .Lr_c6:
     tst     r1, #0x38
-    bne.w   .Lfallback_m
+    GO      fallback_m, bne
     ldrb    r12, [r4], #1
     E8      r0, r2
     strb    r12, [r5, r0]
     NEXT
+    HOT
 .Lm_c7:
     tst     r1, #0x38
     bne.w   .Lfallback_m
     ldrh    r2, [r4], #2
     WR16
     NEXT
+    COLD
 .Lr_c7:
     tst     r1, #0x38
-    bne.w   .Lfallback_m
+    GO      fallback_m, bne
     ldrh    r2, [r4], #2
     EREG    r0
     strh    r2, [r5, r0, lsl #2]
     NEXT
+    HOT
 .Lo_mov_r8:
     and     r0, r2, #3
     ubfx    r3, r2, #2, #1
@@ -1455,6 +1529,7 @@ fast16_run:
     add     r0, r0, r9
     WR16
     NEXT
+    COLD
 .Lo_xlat:
     ldrh    r0, [r5, #C_BX]
     ldrb    r1, [r5, #C_AX]
@@ -1464,6 +1539,7 @@ fast16_run:
     strb    r3, [r5, #C_AX]
     NEXT_
 
+    HOT
 /* ---- the stack ---- */
 .Lo_push:
     and     r2, r2, #7
@@ -1542,6 +1618,7 @@ fast16_run:
     INCDEC  subs, 16
     strh    r2, [r5, r0, lsl #2]
     NEXT
+    COLD
 .Lm_fe:
     RD8     r3
     mov     r12, #0x1000000
@@ -1553,6 +1630,7 @@ fast16_run:
 1:  INCDEC  subs, 8
 2:  WR8
     NEXT_
+    HOT
 .Lr_fe:
     E8      r0, r2
     ldrb    r3, [r5, r0]
@@ -1600,6 +1678,7 @@ fast16_run:
     cmp     r1, #3
     beq.w   .Lcall_far
     b.w     .Ljump_far
+    COLD
 .Lr_ff:
     EREG    r0
     ldrh    r3, [r5, r0, lsl #2]
@@ -1618,13 +1697,14 @@ fast16_run:
     strh    r2, [r5, r0, lsl #2]
     NEXT
 12: mov     r12, r3
-    b.w     .Lcall_near
+    GO      call_near
 14: mov     r0, r3
-    b.w     .Lgoto_seen
+    GO      goto_seen
 16: mov     r2, r3
-    b.w     .Lpush2
-17: b.w     .Lfallback_m
+    GO      push2
+17: GO      fallback_m
 
+    HOT
 /* ---- transfers ---- */
 .Lo_call:
     ldrh    r12, [r4], #2
@@ -1697,26 +1777,27 @@ fast16_run:
     mov     r0, r12
     b.w     .Lgoto_seen
 
-.macro JCC name, cond, more=0
+.macro JCC name, cond, more=0, rare=0
+    COLD_IF \rare
 .Lo_\name:
     ldr     r3, [RS, #S_NZ]
     ldrsb   r0, [r4], #1
     msr     apsr_nzcvq, r3
-    b\cond\().w .Ltaken
+    GO      taken, b\cond
     .if \more
-    beq.w   .Ltaken
+    GO      taken, beq
     .endif
     NEXT
 .endm
-    JCC     jo, vs
-    JCC     jno, vc
+    JCC     jo, vs, 0, 1
+    JCC     jno, vc, 0, 1
     JCC     jb, cs
     JCC     jnb, cc
     JCC     jz, eq
     JCC     jnz, ne
     JCC     jbe, cs, 1
     JCC     js, mi
-    JCC     jns, pl
+    JCC     jns, pl, 0, 1
     JCC     jl, lt
     JCC     jge, ge
     JCC     jle, le
@@ -1727,6 +1808,7 @@ fast16_run:
     tst     r3, #0x60000000     /* C, Z */
     beq.w   .Ltaken
     NEXT
+    COLD
 .Lo_jp:                         /* and JNP */
     ldrsb   r0, [r4], #1
 .Lparity_jump:                  /* condition bit 0 of r2, displacement r0 */
@@ -1741,8 +1823,9 @@ fast16_run:
     lsrs    r1, r1, r3
     eors    r1, r1, r2
     lsls    r1, r1, #31
-    bne.w   .Ltaken
+    GO      taken, bne
     NEXT
+    HOT
 .Lo_loop:
     ldrh    r1, [r5, #C_CX]
     ldrsb   r0, [r4], #1
@@ -1751,6 +1834,7 @@ fast16_run:
     lsls    r1, r1, #16
     bne.w   .Ltaken
     NEXT
+    COLD
 .Lo_loopz:                      /* E1, and E0 LOOPNZ */
     ldrh    r1, [r5, #C_CX]
     ldrsb   r0, [r4], #1
@@ -1761,8 +1845,9 @@ fast16_run:
     ldr     r3, [RS, #S_NZ]
     eor     r3, r2, r3, lsr #30
     lsls    r3, r3, #31
-    beq.w   .Ltaken
+    GO      taken, beq
 1:  NEXT_
+    HOT
 .Lo_jcxz:
     ldrh    r1, [r5, #C_CX]
     ldrsb   r0, [r4], #1
@@ -1803,7 +1888,11 @@ fast16_run:
 29: bpl     40f
     NEXT_
 40: b.w     .Ltaken
+#if HAS_COLD
+30: ldr.w   pc, =.Lparity_jump + 1
+#else
 30: b.w     .Lparity_jump
+#endif
 32: blt     40b
     NEXT_
 33: bge     40b
@@ -1812,6 +1901,8 @@ fast16_run:
     NEXT_
 35: bgt     40b
     NEXT_
+
+    .ltorg
 
 /* ---- shifts and rotates: value r3, count r12 (0-31), r0 the place ---- */
 .macro KEEP_CV                  /* C and V from bits 1 and 0 of r3, the rest stays */
@@ -1881,13 +1972,13 @@ fast16_run:
 98: movs    r1, #3
 99: str     r0, [sp]            /* by more than one: XRIP's */
     push    {r1, r3, r12, lr}
-    bl      .Lflags_out
+    GO      flags_out, bl
     pop     {r0, r2, r12, lr}
     mov     r1, r12
     movs    r3, #(\bits >> 4)
     bl      f16_group2
     push    {r0, r1}
-    bl      .Lflags_in
+    GO      flags_in, bl
     pop     {r2, r3}
     ldr     r0, [sp]
     add     lr, r7, #T_EA
@@ -1934,6 +2025,7 @@ fast16_run:
 95: \store
     NEXT
 .endm
+    COLD
 .Lm_c0:
     RD8     r3
     ldrb    r12, [r4], #1
@@ -1959,6 +2051,7 @@ fast16_run:
     ldrb    r3, [r5, r0]
     and     r12, r12, #31
     SHIFT   8, REG8
+    HOT
 .Lm_c1:
     RD16    r3
     ldrb    r12, [r4], #1
@@ -2103,11 +2196,12 @@ fast16_run:
     strh    r2, [r5, #C_DX]
     .endif
     NEXT_
-97: b.w     .Lfallback_m
+97: GO      fallback_m
 .endm
 .Lm_f6:
     RD8     r3
     GROUP3  8, WR8
+    COLD
 .Lr_f6:
     E8      r0, r3
     ldrb    r3, [r5, r0]
@@ -2115,6 +2209,7 @@ fast16_run:
 .Lm_f7:
     RD16    r3
     GROUP3  16, WR16
+    HOT
 .Lr_f7:
     EREG    r0
     ldrh    r3, [r5, r0, lsl #2]
@@ -2153,6 +2248,7 @@ fast16_run:
     asrs    r3, r3, #16
     strh    r3, [r5, #C_DX]
     NEXT
+    COLD
 .Lo_clc:
     ldr     r3, [RS, #S_NZ]
     bic     r3, r3, #0x20000000
@@ -2168,6 +2264,7 @@ fast16_run:
     eor     r3, r3, #0x20000000
     str     r3, [RS, #S_NZ]
     NEXT
+    HOT
 .Lo_cli:
     ldr     r3, [r5, #C_FLAGS]
     bic     r3, r3, #0x200
@@ -2183,11 +2280,13 @@ fast16_run:
     bic     r3, r3, #0x400
     str     r3, [r5, #C_FLAGS]
     NEXT_
+    COLD
 .Lo_std:
     ldr     r3, [r5, #C_FLAGS]
     orr     r3, r3, #0x400
     str     r3, [r5, #C_FLAGS]
     NEXT_
+    HOT
 
 .macro STEP d, size             /* +size, or -size with DF */
     ldr     \d, [r5, #C_FLAGS]
@@ -2214,7 +2313,9 @@ fast16_run:
     ADVANCE C_DI, r3, r1
     NEXT_
 .endm
+    COLD
 .Lo_movsb: MOVS_ RD8, WR8, 1
+    HOT
 .Lo_movsw: MOVS_ RD16, WR16, 2
 .macro STOS_ ld, wr, size
     ldrh    r0, [r5, #C_DI]
@@ -2226,7 +2327,9 @@ fast16_run:
     ADVANCE C_DI, r3, r1
     NEXT_
 .endm
+    COLD
 .Lo_stosb: STOS_ ldrb, WR8, 1
+    HOT
 .Lo_stosw: STOS_ ldrh, WR16, 2
 .macro LODS_ rd, st, size
     ldrh    r0, [r5, #C_SI]
@@ -2237,8 +2340,10 @@ fast16_run:
     ADVANCE C_SI, r3, r1
     NEXT_
 .endm
+    COLD
 .Lo_lodsb: LODS_ RD8, strb, 1
 .Lo_lodsw: LODS_ RD16, strh, 2
+    HOT
 
 /* ports: (port, value or size, IP) */
 .Lo_in_ib:
@@ -4417,6 +4522,18 @@ f16p_datas:
     .ltorg
     .subsection 2
     .size fast16_run, . - fast16_run
+#if HAS_COLD
+    COLD
+    .irp    to, next, read8, read16, write8, write16, taken, fallback_m, call_near, goto_seen, push2, new_cs, flags_out, flags_in
+    .balign 4
+.Lcold_\to:
+    ldr.w   pc, 1f
+1:  .word   .L\to + 1
+    .endr
+    .subsection 2
+    .size fast16_cold, . - fast16_cold
+    HOT
+#endif
 
 /* ---- tables ---- */
 #if !defined(__ARM_ARCH_8M_MAIN__)

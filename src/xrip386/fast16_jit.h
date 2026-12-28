@@ -100,18 +100,20 @@ bool jit16_full(void);                  /* they could use more */
 #define JIT32_BIG 0xE000u
 #endif
 #ifndef JIT32_TRACES
-#define JIT32_TRACES 900u
+#define JIT32_TRACES 1200u
+#define JIT32_SLOTS 2048u               /* (a table 0.85 full loses entries: they are looked for in JIT16_PROBES slots) */
 #endif
-#ifndef JIT32_SLOTS
-#define JIT32_SLOTS 1024u
+#ifndef JIT32_FEW_TRACES                /* less than JIT32_TIGHT is lent */
+#define JIT32_FEW_TRACES 900u
+#define JIT32_FEW_SLOTS 1024u
 #endif
-/* As JIT16_HOT, JIT16_BATCH. 60 KB (JIT32_TIGHT and less) are full soon: a
+/* As JIT16_HOT, JIT16_BATCH. Less than JIT32_TIGHT is full soon: a
  * trace must be worth more there. */
+#ifndef JIT32_TIGHT
+#define JIT32_TIGHT 0x12000u
+#endif
 #ifndef JIT32_HOT
 #define JIT32_HOT (arena_size < JIT32_TIGHT ? 120u : 64u)
-#endif
-#ifndef JIT32_TIGHT
-#define JIT32_TIGHT 0x18000u
 #endif
 #ifndef JIT32_BATCH
 #define JIT32_BATCH 2048u
