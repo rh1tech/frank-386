@@ -26,23 +26,25 @@ extern ega128_span_ptr_fn ega128_mem_span_ptr;
 void ega128_select_direct_backend(void);
 
 #define EGA128_VIRTUAL_RAM_SIZE (8u << 20)
-#define EGA128_PAGE_SIZE        2048u
+/* DOS programs touch little in many places: idle, a file manager takes 46 KB
+ * in pages of 2 KB, which push each other out of a cache of 40 KB all the
+ * time, and 28 KB in pages of 1 KB. */
+#define EGA128_PAGE_SIZE        1024u
 
 /* Where the pages are in the cache. Those of the first megabyte and the HMA
- * have an entry each: 0 is not in the cache, else EGA128_IN_SLOT | slot.
+ * have an entry each: 0 is not in the cache, else the number of its slot + 1.
  * The VGA aperture and the EMS page frame are never entered there, so a CPU
  * access that finds its page needs no other check. All other pages share
  * the hints behind them, which may be about another page. */
 #define EGA128_LOW_SIZE         0x110000u
 #define EGA128_LOW_PAGES        (EGA128_LOW_SIZE / EGA128_PAGE_SIZE)
-#define EGA128_PAGE_HINTS       64u
-#define EGA128_CACHE_PAGES_MAX  96u     /* RAM_PAGES_MAX_SIZE (mem.h) */
-#define EGA128_IN_SLOT          0x80u
+#define EGA128_PAGE_HINTS       128u
+#define EGA128_CACHE_PAGES_MAX  192u    /* RAM_PAGES_MAX_SIZE (mem.h) */
 
 typedef struct {
-    uint8_t *cache;         /* ram_pages */
+    uint8_t *cache;         /* ram_pages, less a page: for an entry as it is */
     uint32_t cpu_limit;     /* linear addresses below are looked up by the CPU; 0: guest paging, or direct memory */
-    uint8_t dirty[EGA128_CACHE_PAGES_MAX];
+    uint8_t dirty[1u + EGA128_CACHE_PAGES_MAX];     /* by entry too */
     uint8_t slot[EGA128_LOW_PAGES + EGA128_PAGE_HINTS];
 } ega128_map_t;
 extern ega128_map_t ega128_map;
@@ -51,13 +53,13 @@ extern ega128_map_t ega128_map;
  * the page is not in the cache, or they are not in one page. */
 static inline __attribute__((always_inline)) bool ega128_cached(uint32_t addr, uint32_t size, bool write_access, uint8_t **at)
 {
-    const uint32_t slot = ega128_map.slot[addr / EGA128_PAGE_SIZE];
+    const uint32_t entry = ega128_map.slot[addr / EGA128_PAGE_SIZE];
     const uint32_t off = addr % EGA128_PAGE_SIZE;
-    if (!slot || off > EGA128_PAGE_SIZE - size)
+    if (!entry || off > EGA128_PAGE_SIZE - size)
         return false;
     if (write_access)
-        ega128_map.dirty[slot & (EGA128_IN_SLOT - 1u)] = 1;
-    *at = ega128_map.cache + ((slot & (EGA128_IN_SLOT - 1u)) * EGA128_PAGE_SIZE | off);
+        ega128_map.dirty[entry] = 1;
+    *at = ega128_map.cache + (entry * EGA128_PAGE_SIZE | off);
     return true;
 }
 

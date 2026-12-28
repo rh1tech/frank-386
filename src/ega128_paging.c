@@ -18,7 +18,7 @@
 #define INVALID_PAGE     0xffffu
 
 static uint16_t cache_page[CACHE_PAGE_COUNT_MAX];
-#define cache_dirty ega128_map.dirty
+#define cache_dirty (ega128_map.dirty + 1)
 static bool cache_pinned[CACHE_PAGE_COUNT_MAX];
 static uint8_t backing_valid[PAGE_COUNT / 8u];
 
@@ -26,15 +26,17 @@ static uint8_t backing_valid[PAGE_COUNT / 8u];
  * others: a full reverse map would take PAGE_COUNT bytes of scarce SRAM. */
 ega128_map_t ega128_map;
 _Static_assert(CACHE_PAGE_COUNT_MAX == EGA128_CACHE_PAGES_MAX &&
-               CACHE_PAGE_COUNT_MAX <= EGA128_IN_SLOT, "a slot number has 7 bits");
+               CACHE_PAGE_COUNT_MAX < 256u, "an entry is a byte");
 
 /* These slots at least are never pinned: guest code, stack and data. */
-#define UNPINNED_SLOTS 4u
+#define UNPINNED_SLOTS (8192u / EGA128_PAGE_SIZE)
 
 static uint16_t victim;
 static uint32_t cache_page_count;
 static bool active;
+#ifdef BOARD_M1
 static bool use_spi_psram;
+#endif
 static FIL pagefile;
 static bool pagefile_open;
 
@@ -132,7 +134,7 @@ static inline uint8_t *page_entry(uint32_t page)
 
 static inline void enter_page(uint32_t page, uint32_t slot)
 {
-    *page_entry(page) = (uint8_t)(EGA128_IN_SLOT | slot);
+    *page_entry(page) = (uint8_t)(slot + 1u);
 }
 
 /* The slot no longer holds its page. */
@@ -142,7 +144,7 @@ static inline void __not_in_flash_func(leave_page)(uint32_t slot)
     if (page == INVALID_PAGE)
         return;
     uint8_t *const entry = page_entry(page);
-    if (*entry == (EGA128_IN_SLOT | slot))
+    if (*entry == slot + 1u)
         *entry = 0;
     cache_page[slot] = INVALID_PAGE;
 }
@@ -150,7 +152,7 @@ static inline void __not_in_flash_func(leave_page)(uint32_t slot)
 static uint32_t __not_in_flash_func(map_page)(uint32_t page, bool write_access)
 {
     const uint32_t entry = *page_entry(page);
-    uint32_t slot = entry & (EGA128_IN_SLOT - 1u);
+    uint32_t slot = entry - 1u;
     if (entry && cache_page[slot] == page) {
         if (write_access) cache_dirty[slot] = 1;
         return slot;
@@ -458,7 +460,7 @@ bool ega128_paging_init(void)
         return false;
     nf_memset(cache_page, 0xff, sizeof(cache_page));
     nf_memset(&ega128_map, 0, sizeof(ega128_map));
-    ega128_map.cache = ram_pages;
+    ega128_map.cache = ram_pages - EGA128_PAGE_SIZE;
     nf_memset(cache_pinned, 0, sizeof(cache_pinned));
     nf_memset(backing_valid, 0, sizeof(backing_valid));
     nf_memset(ram_pages, 0, ram_pages_size);

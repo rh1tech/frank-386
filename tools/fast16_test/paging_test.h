@@ -37,7 +37,7 @@ static bool paging_table_right(void)
 #if EMULATE_LTEMS
         low = low && !EMS_WINDOW(at);
 #endif
-        if (low) want[page] = (uint8_t)(EGA128_IN_SLOT | slot);
+        if (low) want[page] = (uint8_t)(slot + 1u);
     }
     return !memcmp(want, ega128_map.slot, sizeof(want));
 }
