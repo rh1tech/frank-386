@@ -10,6 +10,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,14 @@ extern "C" {
  * Call this now and then: it ends the read after a pause. */
 extern volatile bool sdcard_reading;
 void sdcard_idle(void);
+
+/* The clock of the bus, and the time that the card takes for one of many sectors
+ * in a row: now (sdcard_measure()), and as the card started. 0: not known. */
+typedef struct {
+    uint16_t mhz, us, plain_mhz, plain_us;
+} sdcard_speed_t;
+extern sdcard_speed_t sdcard_speed;
+void sdcard_measure(void);
 
 /* Enable or resize the FatFs write-through cache in SRAM that is no longer
  * used by core0 stack/config scratch. The caller owns the region and must

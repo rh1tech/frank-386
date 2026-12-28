@@ -32,6 +32,7 @@
 ---------------------------------------------------------------------------*/
 
 /* MMC/SD command */
+#define CMD6	(6)			/* SWITCH_FUNC (SDC) */
 #define CMD0	(0)			/* GO_IDLE_STATE */
 #define CMD1	(1)			/* SEND_OP_COND (MMC) */
 #define	ACMD41	(0x80+41)	/* SEND_OP_COND (SDC) */
@@ -52,6 +53,7 @@
 #define CMD38	(38)		/* ERASE */
 #define CMD55	(55)		/* APP_CMD */
 #define CMD58	(58)		/* READ_OCR */
+#define CMD59	(59)		/* CRC_ON_OFF */
 
 /* MMC card type flags (MMC_GET_TYPE) */
 #define CT_MMC         0x01            /* MMC ver 3 */
@@ -72,6 +74,27 @@ BYTE CardType;			/* Card type flags */
 volatile bool sdcard_reading;	/* CMD18 goes on, CS# is low: next_sector comes next */
 static LBA_t next_sector = (LBA_t)-1;	/* behind the last one read */
 static uint32_t last_read;	/* [ms] */
+
+static bool bus_error;		/* the last command or block did not come over the bus as it was sent */
+static bool crc_on;		/* both sides check the CRCs */
+#ifdef SDCARD_PIO
+/* A card in High Speed (CMD6) takes a clock of up to 50 MHz, others 25. What
+ * the card, the socket and the wires really take shows only in errors, so the
+ * card checks the CRC of what it gets (CMD59) and the driver of what it reads.
+ * After a few errors the next speed is taken. The last one is for cards without
+ * all this: clk_sys / 16, and that is 31.5 MHz at 504. */
+static const uint8_t speeds[] = { 51, 43, 33, 0 };	/* [MHz], at most: 50.4, 42 and 31.5 at 504 */
+#define SPEED_PLAIN	(sizeof(speeds) - 1u)
+#define ERRORS_MAX	3u		/* at one speed */
+#define HALF_PLAIN	8u
+static uint8_t speed = SPEED_PLAIN;	/* in speeds[] */
+static uint8_t half_bit = HALF_PLAIN;	/* [clk_sys] */
+static uint32_t sys_hz;		/* clk_sys that this is for */
+static uint8_t bus_errors;	/* since this speed was set */
+static bool high_speed;		/* the card is in that mode */
+static bool plain_only;		/* it did not get over the try */
+#endif
+sdcard_speed_t sdcard_speed;
 
 /*
  * Small direct-mapped FatFs disk-I/O cache backed by direct-addressable arenas.
@@ -669,6 +692,36 @@ void init_spi(void)
 #endif
 }
 
+#ifdef SDCARD_PIO
+/* CRC16-CCITT, of a data block */
+static inline
+uint16_t crc16_add (
+	uint16_t crc,
+	BYTE dat
+)
+{
+	uint32_t x = (uint32_t)(crc >> 8) ^ dat;
+	x ^= x >> 4;
+	return (uint16_t)((uint32_t)crc << 8 ^ x << 12 ^ x << 5 ^ x);
+}
+#endif
+
+/* CRC7 of a command packet, and its stop bit */
+static
+BYTE crc7 (
+	const BYTE *buff,
+	UINT n
+)
+{
+	BYTE crc = 0;
+	while (n--) {
+		crc ^= *buff++;
+		for (UINT k = 0; k < 8; k++)
+			crc = (BYTE)(crc & 0x80 ? crc << 1 ^ 0x12 : crc << 1);
+	}
+	return crc | 1;
+}
+
 /* Exchange a byte */
 static
 BYTE xchg_spi (
@@ -685,18 +738,50 @@ BYTE xchg_spi (
 }
 
 
+#ifdef SDCARD_PIO
+/* Send or receive many bytes. (If the answers are not taken, the PIO waits.) */
+static
+uint16_t pio_block (	/* CRC16 of them */
+	const BYTE *out,	/* NULL: receive */
+	BYTE *in,			/* NULL: they are not wanted */
+	UINT n
+)
+{
+	const PIO pio = pio_spi.pio;
+	const uint sm = pio_spi.sm;
+	io_rw_8 *const tx = (io_rw_8 *)&pio->txf[sm], *const rx = (io_rw_8 *)&pio->rxf[sm];
+	uint16_t crc = 0;
+	UINT ask = n;
+	while (n) {
+		if (ask && !pio_sm_is_tx_fifo_full(pio, sm)) {
+			const BYTE d = out ? *out++ : 0xFF;
+			*tx = d;
+			if (out) crc = crc16_add(crc, d);
+			ask--;
+		}
+		if (!pio_sm_is_rx_fifo_empty(pio, sm)) {
+			const BYTE d = *rx;
+			if (!out) crc = crc16_add(crc, d);
+			if (in) *in++ = d;
+			n--;
+		}
+	}
+	return crc;
+}
+#endif
+
 /* Receive multiple byte */
 static
-void rcvr_spi_multi (
+uint16_t rcvr_spi_multi (	/* CRC16, if there is one */
 	BYTE *buff,		/* Pointer to data buffer */
 	UINT btr		/* Number of bytes to receive (even number) */
 )
 {
-	uint8_t *b = (uint8_t *) buff;
 #ifndef SDCARD_PIO
-	spi_read_blocking(SDCARD_SPI_BUS, 0xff, b, btr);
+	spi_read_blocking(SDCARD_SPI_BUS, 0xff, buff, btr);
+	return 0;
 #else
-	pio_spi_repeat8_read8_blocking(&pio_spi, 0xff, b, btr);
+	return pio_block(NULL, buff, btr);
 #endif
 }
 
@@ -759,7 +844,7 @@ int _select (void)	/* 1:OK, 0:Timeout */
 
 static
 int rcvr_datablock (	/* 1:OK, 0:Error */
-	BYTE *buff,			/* Data buffer */
+	BYTE *buff,			/* Data buffer, NULL: only see if it is right */
 	UINT btr			/* Data block length (byte) */
 )
 {
@@ -771,29 +856,17 @@ int rcvr_datablock (	/* 1:OK, 0:Error */
 		token = xchg_spi(0xFF);
 		/* This loop will take a time. Insert rot_rdq() here for multitask envilonment. */
 	} while (token == 0xFF && _millis() < t + timeout);
-	if(token != 0xFE) return 0;		/* Function fails if invalid DataStart token or timeout */
+	if (token != 0xFE) {			/* Function fails if invalid DataStart token or timeout */
+		bus_error |= (token & 0xF0) != 0;	/* (else the card says why it does not) */
+		return 0;
+	}
 
-	rcvr_spi_multi(buff, btr);		/* Store trailing data to the buffer */
-	{
-		BYTE crc_hi = xchg_spi(0xFF);	/* CRC16 high byte */
-		BYTE crc_lo = xchg_spi(0xFF);	/* CRC16 low  byte */
-#ifdef SDCARD_VERIFY_CRC
-		/* The data packet always carries a valid CRC16-CCITT in SPI mode,
-		   regardless of CMD59. Verify it so a corrupted transfer is not
-		   silently accepted as a zero/garbage block. */
-		uint16_t rx = ((uint16_t)crc_hi << 8) | crc_lo;
-		uint16_t crc = 0;
-		UINT i; int k;
-		for (i = 0; i < btr; i++) {
-			crc ^= (uint16_t)buff[i] << 8;
-			for (k = 0; k < 8; k++)
-				crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021)
-				                     : (uint16_t)(crc << 1);
-		}
-		if (crc != rx) return 0;	/* CRC mismatch -> error; caller retries */
-#else
-		(void)crc_hi; (void)crc_lo;
-#endif
+	const uint16_t crc = rcvr_spi_multi(buff, btr);		/* Store trailing data to the buffer */
+	const BYTE crc_hi = xchg_spi(0xFF);
+	const BYTE crc_lo = xchg_spi(0xFF);
+	if (crc_on && crc != (uint16_t)(crc_hi << 8 | crc_lo)) {
+		bus_error = true;
+		return 0;
 	}
 
 	return 1;						/* Function succeeded */
@@ -825,16 +898,10 @@ BYTE send_cmd (		/* Return value: R1 resp (bit7==1:Failed to send) */
 		if (!_select()) return 0xFF;
 	}
 
-	/* Send command packet */
-	xchg_spi(0x40 | cmd);				/* Start + command index */
-	xchg_spi((BYTE)(arg >> 24));		/* Argument[31..24] */
-	xchg_spi((BYTE)(arg >> 16));		/* Argument[23..16] */
-	xchg_spi((BYTE)(arg >> 8));			/* Argument[15..8] */
-	xchg_spi((BYTE)arg);				/* Argument[7..0] */
-	n = 0x01;							/* Dummy CRC + Stop */
-	if (cmd == CMD0) n = 0x95;			/* Valid CRC for CMD0(0) */
-	if (cmd == CMD8) n = 0x87;			/* Valid CRC for CMD8(0x1AA) */
-	xchg_spi(n);
+	/* Send command packet: start + command index, argument, CRC + stop */
+	BYTE packet[6] = { 0x40 | cmd, (BYTE)(arg >> 24), (BYTE)(arg >> 16), (BYTE)(arg >> 8), (BYTE)arg };
+	packet[5] = crc7(packet, 5);
+	for (n = 0; n < sizeof(packet); n++) xchg_spi(packet[n]);
 
 	/* Receive command resp */
 	if (cmd == CMD12) xchg_spi(0xFF);	/* Diacard following one byte when CMD12 */
@@ -842,9 +909,165 @@ BYTE send_cmd (		/* Return value: R1 resp (bit7==1:Failed to send) */
 	do {
 		res = xchg_spi(0xFF);
 	} while ((res & 0x80) && --n);
+	bus_error |= (res & 0x8C) != 0;		/* no response, or the card got another CRC or is in a transfer */
 
 	return res;							/* Return received response */
 }
+
+/*-----------------------------------------------------------------------*/
+/* The speed of the bus                                                  */
+/*-----------------------------------------------------------------------*/
+
+#ifdef SDCARD_PIO
+/* The program has 4 cycles for a bit, 2 for each half of it: these stay alike
+ * with a divider of n / 2. */
+static
+void set_speed (void)
+{
+	const uint32_t most = 2u * speeds[speed] * MHZ;
+
+	bus_errors = 0;
+	sys_hz = clock_get_hz(clk_sys);
+	half_bit = HALF_PLAIN;
+	if (speed != SPEED_PLAIN) {
+		half_bit = (uint8_t)((sys_hz + most - 1u) / most);
+		if (half_bit < 2) half_bit = 2;
+	}
+	pio_sm_set_clkdiv(pio_spi.pio, pio_spi.sm, half_bit * 0.5f);
+	if (speed == SPEED_PLAIN && high_speed) {	/* and the card as it was, too: its data comes at another edge */
+		high_speed = false;
+		deselect();
+		if (send_cmd(CMD6, 0x80FFFFF0) == 0) rcvr_datablock(NULL, 64);
+		deselect();
+		bus_error = false;
+	}
+}
+#endif
+
+/* Before anything goes over the bus after a pause: clk_sys can be another. */
+static
+void keep_speed (void)
+{
+#ifdef SDCARD_PIO
+	if (speed != SPEED_PLAIN && clock_get_hz(clk_sys) != sys_hz) set_speed();
+#endif
+}
+
+/* Ends a read that goes on, see disk_read_impl() */
+static
+void stop_read (void)
+{
+	if (!sdcard_reading) return;
+	sdcard_reading = false;
+	keep_speed();
+	send_cmd(CMD12, 0);				/* STOP_TRANSMISSION */
+	deselect();
+}
+
+/* After an error the card may wait for a block, or send one. */
+static
+void end_transfer (void)
+{
+	sdcard_reading = false;
+	deselect();
+	if (_select()) send_cmd(CMD12, 0);
+	deselect();
+	bus_error = false;
+}
+
+/* Something went wrong. If it was the bus, and this speed has seen too much of
+ * that, take the next one. */
+static
+bool slower (void)		/* true: it did */
+{
+	if (!bus_error || !crc_on) return false;
+	end_transfer();
+#ifdef SDCARD_PIO
+	if (speed != SPEED_PLAIN && ++bus_errors >= ERRORS_MAX) {
+		speed++;
+		set_speed();
+		return true;
+	}
+#endif
+	return false;
+}
+
+#ifdef SDCARD_PIO
+static
+uint16_t bus_mhz (void)
+{
+	return (uint16_t)((clock_get_hz(clk_sys) / (2u * half_bit) + MHZ / 2) / MHZ);
+}
+
+/* One after the other from sector 8192 on, where most cards have their first partition */
+static
+uint16_t time_sectors (	/* [us] for one, 0: error */
+	DWORD sectors
+)
+{
+	uint32_t t = 0;
+	UINT n = 0;
+	if (send_cmd(CMD18, 8192u % sectors * (CardType & CT_BLOCK ? 1u : 512u)) == 0) {
+		sdcard_reading = true;
+		while (n <= 32 && rcvr_datablock(NULL, 512))
+			if (!n++) t = time_us_32();
+		t = time_us_32() - t;
+	}
+	stop_read();
+	deselect();
+	return n > 32 ? (uint16_t)((t + 16u) / 32u) : 0;
+}
+
+/* Commands to all addresses, and what is there */
+static
+bool reads_well (
+	DWORD sectors
+)
+{
+	const DWORD unit = CardType & CT_BLOCK ? 1 : 512;
+	for (UINT k = 0; k < 64; k++)
+		if (send_cmd(CMD17, (k < 32 ? (DWORD)1 << k : k * 0x9E3779B1u) % sectors * unit) != 0
+			|| !rcvr_datablock(NULL, 512)) return false;
+	return time_sectors(sectors) != 0;
+}
+
+/* The card is ready, at the plain speed. */
+static
+bool find_speed (void)		/* false: it has to start again, and stay as it is then */
+{
+	BYTE status[64];
+	DWORD sectors;
+
+	if (disk_ioctl(0, GET_SECTOR_COUNT, &sectors) != RES_OK || !sectors) return true;
+	sdcard_speed.plain_us = time_sectors(sectors);
+	sdcard_speed.plain_mhz = bus_mhz();
+	if (plain_only) {
+		plain_only = false;
+		return true;
+	}
+	crc_on = send_cmd(CMD59, 1) == 0;
+	speed = SPEED_PLAIN;
+	if (crc_on && (CardType & CT_SDC) && send_cmd(CMD6, 0x80FFFFF1) == 0) {
+		high_speed = true;		/* or it may be */
+		if (rcvr_datablock(status, sizeof(status))
+			&& (status[13] & 2) && (status[16] & 15) == 1)	/* function 1 of group 1: supported, and taken */
+			speed = 0;
+	}
+	deselect();
+
+	for (; crc_on; speed++) {
+		set_speed();
+		if (reads_well(sectors)) break;
+		end_transfer();
+		if (speed == SPEED_PLAIN) {		/* its CRCs are not what they should be, or it hangs */
+			plain_only = true;
+			return false;
+		}
+	}
+	deselect();
+	return true;
+}
+#endif
 
 /*--------------------------------------------------------------------------
 
@@ -871,6 +1094,12 @@ DSTATUS disk_initialize (
 	sdcard_reading = false;
 	next_sector = (LBA_t)-1;
 	init_spi();							/* Initialize SPI */
+	crc_on = false;						/* CMD0 */
+#ifdef SDCARD_PIO
+	high_speed = false;
+	speed = SPEED_PLAIN;
+	set_speed();
+#endif
     sleep_ms(10);
 
 	if (Stat & STA_NODISK) return Stat;	/* Is card existing in the soket? */
@@ -917,6 +1146,9 @@ DSTATUS disk_initialize (
 	if (ty) {			/* OK */
 		FCLK_FAST();			/* Set fast clock */
 		Stat &= ~STA_NOINIT;	/* Clear STA_NOINIT flag */
+#ifdef SDCARD_PIO
+		if (!find_speed()) return disk_initialize(drv);
+#endif
 	} else {			/* Failed */
 		Stat = STA_NOINIT;
 	}
@@ -953,15 +1185,6 @@ DSTATUS disk_status (
  * sdcard_idle() after a pause. */
 #define READING_MS 50u
 
-static
-void stop_read (void)
-{
-	if (!sdcard_reading) return;
-	sdcard_reading = false;
-	send_cmd(CMD12, 0);				/* STOP_TRANSMISSION */
-	deselect();
-}
-
 void sdcard_idle (void)
 {
 	if (sdcard_reading && _millis() - last_read >= READING_MS) stop_read();
@@ -993,6 +1216,8 @@ static DRESULT disk_read_impl (
 	const DWORD unit = CardType & CT_BLOCK ? 1 : 512;	/* LBA ot BA conversion (byte addressing cards) */
 	UINT n;
 
+	bus_error = false;
+	keep_speed();
 	next_sector = sector + count;
 	last_read = _millis();
 	if (sdcard_reading && follows) {
@@ -1000,6 +1225,7 @@ static DRESULT disk_read_impl (
 		if (n == count) return RES_OK;
 		buff += n * 512u; sector += n; count -= n;
 		stop_read();
+		slower();
 	} else {
 		stop_read();
 		if (follows || count > 1) {
@@ -1011,6 +1237,7 @@ static DRESULT disk_read_impl (
 				buff += n * 512u; sector += n; count -= n;
 				stop_read();
 			}
+			slower();
 		}
 	}
 
@@ -1021,6 +1248,7 @@ static DRESULT disk_read_impl (
 			CARD_COMMAND();
 			if (send_cmd(CMD17, sector * unit) == 0	/* READ_SINGLE_BLOCK */
 				&& rcvr_datablock(buff, 512)) break;
+			if (slower()) tries = 6;
 		} while (--tries);
 		if (!tries) break;
 	}
@@ -1031,6 +1259,16 @@ static DRESULT disk_read_impl (
 }
 
 
+
+void sdcard_measure (void)
+{
+#ifdef SDCARD_PIO
+	DWORD sectors;
+	if (Stat & STA_NOINIT || disk_ioctl(0, GET_SECTOR_COUNT, &sectors) != RES_OK || !sectors) return;
+	sdcard_speed.us = time_sectors(sectors);
+	sdcard_speed.mhz = bus_mhz();
+#endif
+}
 
 #if !FF_FS_READONLY && !FF_FS_NORTC
 /* get the current time */
@@ -1043,16 +1281,16 @@ DWORD get_fattime (void)
 #if FF_FS_READONLY == 0
 /* Transmit multiple byte */
 static
-void xmit_spi_multi (
+uint16_t xmit_spi_multi (	/* CRC16, or a dummy */
 	const BYTE *buff,		/* Pointer to data buffer */
 	UINT btx		/* Number of bytes to transmit (even number) */
 )
 {
-	const uint8_t *b = (const uint8_t *) buff;
 #ifndef SDCARD_PIO
-	spi_write_blocking(SDCARD_SPI_BUS, b, btx);
+	spi_write_blocking(SDCARD_SPI_BUS, buff, btx);
+	return 0xFFFF;
 #else
-	pio_spi_write8_blocking(&pio_spi, b, btx);
+	return pio_block(buff, NULL, btx);
 #endif
 }
 
@@ -1067,15 +1305,20 @@ int xmit_datablock (	/* 1:OK, 0:Error */
 )
 {
 	BYTE resp;
-	if (!wait_ready(500)) return 0;
+	if (!wait_ready(500)) {
+		bus_error = true;
+		return 0;
+	}
 	xchg_spi(token); /* Xmit data token */
 	if (token != 0xFD) { /* Is data token */
-		xmit_spi_multi(buff, 512); /* Xmit the data block to the MMC */
-		xchg_spi(0xFF); /* CRC (Dummy) */
-		xchg_spi(0xFF);
+		const uint16_t crc = xmit_spi_multi(buff, 512); /* Xmit the data block to the MMC */
+		xchg_spi((BYTE)(crc >> 8));
+		xchg_spi((BYTE)crc);
 		resp = xchg_spi(0xFF); /* Reveive data response */
-		if ((resp & 0x1F) != 0x05) /* If not accepted, return with error */
+		if ((resp & 0x1F) != 0x05) { /* If not accepted, return with error */
+			bus_error |= (resp & 0x1F) != 0x0D;	/* (0x0D: a write error of the card) */
 			return 0;
+		}
 	}
 	return 1;
 }
@@ -1095,27 +1338,32 @@ static DRESULT disk_write_impl (
 	if (Stat & STA_NOINIT) return RES_NOTRDY;	/* Check drive status */
 	if (Stat & STA_PROTECT) return RES_WRPRT;	/* Check write protect */
 	stop_read();
+	keep_speed();
+	bus_error = false;
 
-	if (!(CardType & CT_BLOCK)) sector *= 512;	/* LBA ==> BA conversion (byte addressing cards) */
+	const DWORD unit = CardType & CT_BLOCK ? 1 : 512;	/* LBA ot BA conversion (byte addressing cards) */
+	UINT tries = crc_on ? 5 : 1;	/* without a CRC an error is not one of the bus */
 
 	if (!_select()) return RES_NOTRDY;
 
-	if (count == 1) {	/* Single sector write */
-		if ((send_cmd(CMD24, sector) == 0)	/* WRITE_BLOCK */
-			&& xmit_datablock(buff, 0xFE)) {
-			count = 0;
+	do {
+		UINT n = 0;		/* sectors that the card took */
+		if (count == 1) {	/* Single sector write */
+			if (send_cmd(CMD24, sector * unit) == 0	/* WRITE_BLOCK */
+				&& xmit_datablock(buff, 0xFE)) n = 1;
+		} else {			/* Multiple sector write */
+			if (CardType & CT_SDC) send_cmd(ACMD23, count);	/* Predefine number of sectors */
+			if (send_cmd(CMD25, sector * unit) == 0) {	/* WRITE_MULTIPLE_BLOCK */
+				while (n < count && xmit_datablock(buff + n * 512u, 0xFC)) n++;
+				if (n < count)
+					send_cmd(CMD12, 0);			/* a block that was not taken: not the token */
+				else if (!xmit_datablock(0, 0xFD))	/* STOP_TRAN token */
+					n--;
+			}
 		}
-	}
-	else {				/* Multiple sector write */
-		if (CardType & CT_SDC) send_cmd(ACMD23, count);	/* Predefine number of sectors */
-		if (send_cmd(CMD25, sector) == 0) {	/* WRITE_MULTIPLE_BLOCK */
-			do {
-				if (!xmit_datablock(buff, 0xFC)) break;
-				buff += 512;
-			} while (--count);
-			if (!xmit_datablock(0, 0xFD)) count = 1;	/* STOP_TRAN token */
-		}
-	}
+		buff += n * 512u; sector += n; count -= n;
+		if (count && slower()) tries = crc_on ? 6 : 1;
+	} while (count && --tries);
 	deselect();
 
 	return count ? RES_ERROR : RES_OK;	/* Return result */
@@ -1141,7 +1389,11 @@ DRESULT disk_ioctl (
 	if (drv) return RES_PARERR;					/* Check parameter */
 	if (Stat & STA_NOINIT) return RES_NOTRDY;	/* Check if drive is ready */
 
+	UINT tries = crc_on ? 5 : 1;
+again:
 	stop_read();
+	keep_speed();
+	bus_error = false;
 	res = RES_ERROR;
 
 	switch (cmd) {
@@ -1201,6 +1453,10 @@ DRESULT disk_ioctl (
 
 	default:
 		res = RES_PARERR;
+	}
+	if (res == RES_ERROR && --tries && bus_error) {
+		if (slower()) tries = 6;
+		goto again;
 	}
 
 	deselect();

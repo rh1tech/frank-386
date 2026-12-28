@@ -207,8 +207,9 @@ In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager hig
 - [x] Time `fast16` in the paging firmware on a board (M2P2, 504 MHz), `VGA512` with PSRAM and `MCGA` without it: SI 65.3 and 58.2, CheckIt 3 14412 and 14732 Dhrystones, 2161K and 1951K Whetstones. (CheckIt 1.1 takes only four timer ticks now: 22758 Dhrystones for both.)
 - [x] Doom286 (`-timedemo demo1`) without PSRAM (`MCGA`): 3.87 fps, 2.22 before the items below that are done up to XMS moves; with PSRAM (`VGA512`) 15.1. It uses 317 KB in a frame, and the cache has 192: 275 commands to read and 82 to write.
 - [x] The number of dirty pages that are passed for a clean one follows the program (2 to 12): 287 commands to read and 39 to write for a frame of Doom286, as before for the compiler, Volkov Commander and CheckIt.
-- [ ] Time Doom286 with this on a board without PSRAM (`MCGA`): 4.2 to 4.7 fps are expected.
-- [ ] The SD card is read at 24 MHz (`clk_peri` is 48 MHz after `set_sys_clock_khz()`), not at the 30 of `CLK_FAST`, and the SPI pauses after each byte in mode 0: a page of 1 KiB is on the way for 0.34 ms and more.
+- [x] Time Doom286 with this on a board without PSRAM (`MCGA`, M2P2, 504 MHz): 4.41 fps.
+- [x] The SD card in High Speed: 50.4 MHz at a CPU clock of 504, or 42; it was `clk_sys` / 16, 31.5 MHz. Card and driver check the CRC of commands and data, repeat what was wrong, and go to a slower clock after a few errors; a card that takes none of this runs as before. The start screen shows both speeds. Boards C2 and Z2 have the hardware SPI, and nothing changes there.
+- [ ] Time the card (start screen) and Doom286 with this on a board without PSRAM (`MCGA`): 5.2 fps are expected at 50.4 MHz, 4.9 at 42.
 - [ ] `fast16` for EGA256 and VGA256 without PSRAM: it takes 28 KB, and their page cache has the only 40 KB.
 - [x] A better page to replace than the next in turn, which may be one in use (a second chance, and a few dirty pages passed for a clean one: to prefer clean ones at any price reads far more on a trace of Volkov Commander).
 - [x] Commands to the SD card on traces, before and after: Volkov Commander in 40 KB (`VGA256`) 4760 and 2864, the Open Watcom C compiler under DOS/32A in 192 KB (`MCGA`) 277.8K and 99.4K with FAT32 clusters of 4 KB, 250.2K and 99.4K with 16 KB.

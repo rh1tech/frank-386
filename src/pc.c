@@ -2335,6 +2335,13 @@ static void bios_post_components(PC *pc, size_t psram_size)
              pc->mouse_enabled ? "PS/2" : "not installed");
     bios_post_table_row(pc, left, right);
 
+    sdcard_measure();
+    if (sdcard_speed.mhz) {     /* as it runs, and as it would without High Speed and a CRC */
+        snprintf(left, sizeof(left), "SD card  : %u MHz, %u us a sector", sdcard_speed.mhz, sdcard_speed.us);
+        snprintf(right, sizeof(right), "SD plain : %u MHz, %u us a sector", sdcard_speed.plain_mhz, sdcard_speed.plain_us);
+        bios_post_table_row(pc, left, right);
+    }
+
     bios_post_table_rule(pc, 0xC3, 0xC5, 0xB4);
 
     snprintf(serial, sizeof(serial), "Serial   : %s",
