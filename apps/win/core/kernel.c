@@ -608,6 +608,13 @@ ATOM WINAPI AddAtom(LPCSTR name)
     return 0;
 }
 
+/* one more user of the atom (a property set by its number) */
+void win_atom_keep(ATOM a)
+{
+    if (atom_is_stored(a) && atoms[a - ATOM_BASE].name)
+        atoms[a - ATOM_BASE].refs++;
+}
+
 ATOM WINAPI DeleteAtom(ATOM a)
 {
     if (a < ATOM_BASE)

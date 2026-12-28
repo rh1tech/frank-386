@@ -1,0 +1,18 @@
+# What installers take for granted of Windows and DOS (NEINST, made by
+# mkne_installer.py: the errors of INT 21h, "." and "..", locks, the drive
+# DOS started from, selector 0040h, resources by name, an iterated
+# segment): its message box, "As in Windows", or the step that failed
+#     ./winhost scripts/neinst.txt PROGMAN
+wait 100
+keydown ALT
+key F
+keyup ALT
+key R
+wait 20
+type NEINST
+key RETURN
+wait 300
+snap neinst.ppm
+key RETURN
+wait 100
+exit

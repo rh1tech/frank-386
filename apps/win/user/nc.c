@@ -674,9 +674,8 @@ static void scroll_draw(wwnd *w, int bar, int redraw)
     s->stale = 0;
 }
 
-void user_scroll_set(wwnd *w, int bar, int min, int max, int pos, int redraw)
+static void scroll_values(wscroll *s, int min, int max, int pos)
 {
-    wscroll *s = bar_info(w, bar);
     if (pos < min) pos = min;
     if (pos > max) pos = max;
     if (s->min != min || s->max != max || s->pos != pos)
@@ -684,6 +683,12 @@ void user_scroll_set(wwnd *w, int bar, int min, int max, int pos, int redraw)
     s->min = min;
     s->max = max;
     s->pos = pos;
+}
+
+/* a range: the window's bar is there while it is not empty */
+void user_scroll_set(wwnd *w, int bar, int min, int max, int pos, int redraw)
+{
+    scroll_values(bar_info(w, bar), min, max, pos);
     if (bar == SB_CTL) {
         scroll_draw(w, bar, redraw);
         return;
@@ -703,6 +708,9 @@ void user_scroll_set(wwnd *w, int bar, int min, int max, int pos, int redraw)
         scroll_draw(w, bar, redraw);
 }
 
+/* a position only: it neither shows nor hides the bar (a program that shows
+ * it with an empty range, ShowScrollBar, at each WM_SIZE and then sets the
+ * position would never come to an end) */
 int WINAPI SetScrollPos(HWND h, int bar, int pos, BOOL redraw)
 {
     wwnd *w = user_wnd(h);
@@ -710,7 +718,9 @@ int WINAPI SetScrollPos(HWND h, int bar, int pos, BOOL redraw)
         return 0;
     wscroll *s = bar_info(w, bar);
     int old = s->pos;
-    user_scroll_set(w, bar, s->min, s->max, pos, redraw);
+    scroll_values(s, s->min, s->max, pos);
+    if (bar == SB_CTL || (w->style & (bar == SB_VERT ? WS_VSCROLL : WS_HSCROLL)))
+        scroll_draw(w, bar, redraw);
     return old;
 }
 

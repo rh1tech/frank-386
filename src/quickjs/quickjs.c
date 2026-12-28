@@ -6428,6 +6428,12 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
                     /* cannot fail */
                     pr = add_property(ctx, p, JS_ATOM_length,
                                       JS_PROP_WRITABLE | JS_PROP_LENGTH);
+                    if (unlikely(!pr)) {    /* murm386: it can */
+                        sh = p->shape;
+                        js_free(ctx, p->prop);
+                        js_free(ctx, p);
+                        goto fail;
+                    }
                 }
                 pr->u.value = js_int32(0);
             }
@@ -23426,6 +23432,8 @@ static __exception int next_token(JSParseState *s)
     }
 
     free_token(s, &s->token);
+    if (s->cur_func && dbuf_error(&s->cur_func->byte_code))
+        goto fail;      /* murm386: no memory, and that has been thrown: no further */
 
     p = s->last_ptr = s->buf_ptr;
     s->got_lf = false;
@@ -24436,7 +24444,8 @@ static void emit_label_raw(JSParseState *s, int label)
 {
     emit_u8(s, OP_label);
     emit_u32(s, label);
-    s->cur_func->label_slots[label].pos = s->cur_func->byte_code.size;
+    if (label >= 0)     /* murm386: there was no memory for it */
+        s->cur_func->label_slots[label].pos = s->cur_func->byte_code.size;
 }
 
 /* return the label ID offset */
@@ -24475,8 +24484,10 @@ static int cpool_add(JSParseState *s, JSValue val)
     JSFunctionDef *fd = s->cur_func;
 
     if (js_resize_array(s->ctx, (void *)&fd->cpool, sizeof(fd->cpool[0]),
-                        &fd->cpool_size, fd->cpool_count + 1))
+                        &fd->cpool_size, fd->cpool_count + 1)) {
+        dbuf_set_error(&fd->byte_code);     /* murm386: not all look at the result */
         return -1;
+    }
     fd->cpool[fd->cpool_count++] = val;
     return fd->cpool_count - 1;
 }
@@ -26309,6 +26320,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             goto fail;
     }
     /* patch the constant pool index for the constructor */
+    if (dbuf_error(&fd->byte_code))     /* murm386: that place may not be there */
+        goto fail;
     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
 
     /* store the class source code in the constructor. */
@@ -26337,7 +26350,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             }
             /* patch the start of the function to enable the
                OP_add_brand_instance code */
-            cf->fields_init_fd->byte_code.buf[cf->brand_push_pos] = OP_push_true;
+            if (!dbuf_error(&cf->fields_init_fd->byte_code))        /* murm386 */
+                cf->fields_init_fd->byte_code.buf[cf->brand_push_pos] = OP_push_true;
         }
 
         /* store the function to initialize the fields to that it can be
@@ -27378,7 +27392,8 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
         /* remove test and decrement label ref count */
         memset(s->cur_func->byte_code.buf + start_addr, OP_nop,
                assign_addr - start_addr);
-        s->cur_func->label_slots[label_parse].ref_count--;
+        if (label_parse >= 0)   /* murm386: there was no memory for it */
+            s->cur_func->label_slots[label_parse].ref_count--;
         has_initializer = false;
     }
     return has_initializer;
@@ -29604,7 +29619,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         int chunk_size = pos_expr - pos_next;
         int offset = bc->size - pos_next;
         int i;
-        if (dbuf_claim(bc, chunk_size))
+        if (dbuf_error(bc) || dbuf_claim(bc, chunk_size))       /* murm386: dbuf_error() */
             return -1;
         dbuf_put(bc, bc->buf + pos_next, chunk_size);
         memset(bc->buf + pos_next, OP_nop, chunk_size);
@@ -30123,7 +30138,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 int chunk_size = pos_body - pos_cont;
                 int offset = bc->size - pos_cont;
                 int i;
-                if (dbuf_claim(bc, chunk_size))
+                if (dbuf_error(bc) || dbuf_claim(bc, chunk_size))       /* murm386: dbuf_error() */
                     return -1;
                 dbuf_put(bc, bc->buf + pos_cont, chunk_size);
                 memset(bc->buf + pos_cont, OP_nop, chunk_size);
@@ -30300,7 +30315,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             }
             if (js_parse_expect(s, '}'))
                 goto fail;
-            if (default_label_pos >= 0) {
+            if (default_label_pos >= 0 && !dbuf_error(&s->cur_func->byte_code)) {
                 /* Ugly patch for the `default` label, shameful and risky */
                 put_u32(s->cur_func->byte_code.buf + default_label_pos,
                         label_case);
@@ -36381,7 +36396,8 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                 for(re = ls->first_reloc; re != NULL; re = re_next) {
                     int diff = ls->addr - re->addr;
                     re_next = re->next;
-                    switch (re->size) {
+                    /* murm386: without memory for the code there is no such place */
+                    switch (dbuf_error(&bc_out) ? 0 : re->size) {
                     case 4:
                         put_u32(bc_out.buf + re->addr, diff);
                         break;
@@ -37170,7 +37186,9 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
     }
     return 0;
  fail:
-    /* XXX: not safe */
+    /* murm386: some of its atoms have gone already: the others stay until the
+       end, they were freed twice */
+    s->byte_code.size = 0;
     dbuf_free(&bc_out);
     return -1;
 }
@@ -37471,6 +37489,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int stack_size, scope, idx;
     int function_size, byte_code_offset, cpool_offset;
     int closure_var_offset, vardefs_offset;
+
+    if (dbuf_error(&fd->byte_code)) {   /* murm386: the end of it is not there */
+        JS_ThrowOutOfMemory(ctx);
+        goto fail;
+    }
 
     /* recompute scope linkage */
     for (scope = 0; scope < fd->scope_count; scope++) {

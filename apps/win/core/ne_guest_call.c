@@ -444,6 +444,8 @@ static void ne_memory_failure_note(win_ne_guest_image *g, const char *api,
     logged++;
 }
 
+enum { L_FREE, L_FIXED, L_MOVEABLE, L_ENTRY };  /* a local heap's blocks */
+
 /* LocalAlloc and the rest: blocks in a local heap, the caller's DS's (the
  * program's DGROUP, or a DLL's); a handle is the offset. DGROUP's is
  * between its data and its stack, as the NE header sizes it, then beyond
@@ -462,23 +464,55 @@ static uint16_t dgroup_sel(win_ne_guest_api_context *c)
     return c->image->segments[dgroup_index(c)].selector;
 }
 
+static int heap_find(ne_user *u, uint16_t sel)
+{
+    for (int i = 0; i < u->nheaps; i++)
+        if ((u->heap[i].sel & ~3u) == (sel & ~3u))
+            return i;
+    return -1;
+}
+
+/* a free place for a heap, -1 if there is none */
+static int heap_place(ne_user *u)
+{
+    int i = heap_find(u, 0);
+    if (i < 0) {
+        void *more = ne_grow(u->heap, &u->nheaps, sizeof(u->heap[0]), NE_HEAPS);
+        if (more)
+            u->heap = more, i = u->nheaps - 16;
+    }
+    return i;
+}
+
+/* a segment that is no more, or whose heap is made anew: its blocks forgotten */
+static void heap_gone(ne_user *u, uint16_t sel)
+{
+    int h = (sel & ~3u) ? heap_find(u, sel) : -1;
+    for (int i = 0; h >= 0 && i < u->nlocals; i++)
+        if (u->local[i].heap == h)
+            u->local[i].kind = L_FREE;
+    if (h >= 0)
+        u->heap[h].sel = 0;
+}
+
 /* the heap of the caller's DS (made at the first call: DGROUP's from the
- * header, a DLL's at its segment's end), -1 if none can be */
+ * header, a DLL's at its segment's end; a global block's by LocalInit), -1
+ * if none can be */
 static int heap_of(args *a, ne_user *u, uint16_t ds)
 {
     win_ne_guest_image *g = (win_ne_guest_image *)a->ctx->image;
     uint16_t own = dgroup_sel(a->ctx);
-    if (!ds || win_ne_guest_dll_of(g, ds) < 0)
+    int i = (ds & ~3u) ? heap_find(u, ds) : -1;
+    if (i >= 0)
+        return i;
+    if (!ds || win_ne_guest_dll_of(g, ds) < 0) {
         ds = own;
-    int free_slot = -1;
-    for (int i = 0; i < NE_HEAPS; i++) {
-        if (u->heap[i].sel && (u->heap[i].sel & ~3u) == (ds & ~3u))
+        if ((i = heap_find(u, ds)) >= 0)
             return i;
-        if (!u->heap[i].sel && free_slot < 0)
-            free_slot = i;
     }
     win_ne_guest_segment *s = win_ne_guest_segment_of(g, ds);
-    if (free_slot < 0 || !s)
+    int free_slot = s ? heap_place(u) : -1;
+    if (free_slot < 0)
         return -1;
     uint32_t lo, hi, end;
     if ((ds & ~3u) == (own & ~3u)) {    /* above the stack, as Windows has it */
@@ -502,7 +536,6 @@ static int heap_of(args *a, ne_user *u, uint16_t ds)
  * pointer (0 when discarded), its lock count, its flags (LMEM_DISCARDABLE
  * and LMEM_DISCARDED >> 8), which a program may read itself (*(PSTR *)h).
  * A block moves only as LocalReAlloc grows it, its entry kept up to date. */
-enum { L_FREE, L_FIXED, L_MOVEABLE, L_ENTRY };
 #define LHE_DISCARDED 0x40u
 
 /* a record of the program's; NULL if it has no room for more */
@@ -608,7 +641,7 @@ static ne_local *local_block(args *a, ne_user *u, int heap, uint32_t size, int k
     if (!at)
         return NULL;
     l->kind = (uint8_t)kind;
-    l->heap = (uint8_t)heap;
+    l->heap = (uint16_t)heap;
     l->at = at;
     l->size = (uint16_t)size;
     l->handle = 0;
@@ -661,7 +694,7 @@ static uint16_t local_alloc(args *a, ne_user *u, int heap, uint16_t flags, uint3
         return 0;
     }
     l->kind = L_MOVEABLE;
-    l->heap = (uint8_t)heap;
+    l->heap = (uint16_t)heap;
     l->at = at;
     l->size = (uint16_t)size;
     l->handle = e->at;
@@ -872,6 +905,22 @@ static int local_service(args *a, ne_user *u, uint16_t service, uint32_t *v)
         return 1;
     case 4: {                           /* LocalInit(seg, start, end) */
         uint16_t seg = w(a, 8), start = w(a, 6), end = w(a, 4);
+        win_ne_guest_image *g = (win_ne_guest_image *)a->ctx->image;
+        const win_ne_guest_segment *s = seg ? win_ne_guest_global(g, seg) : NULL;
+        if (s && (s->flags & 1u)) {     /* a global block's (OLE 2 makes them): start 0,
+                                         * end its size, at its end; else start..end */
+            uint32_t top = s->size > 0xfff0u ? 0xfff0u : s->size;
+            heap_gone(u, seg);
+            int i = heap_place(u);
+            *v = i >= 0 && end <= top && start < end;
+            if (!*v)
+                return 1;
+            u->heap[i].sel = seg;
+            u->heap[i].lo = (uint16_t)(start ? start : top - end);
+            u->heap[i].hi = (uint16_t)(start ? end : top);
+            u->heap[i].end = (uint16_t)top;
+            return 1;
+        }
         int h = seg ? heap_of(a, u, seg) : heap;
         *v = h >= 0;
         if (h < 0 || (u->heap[h].sel & ~3u) == (dgroup_sel(a->ctx) & ~3u))
@@ -942,7 +991,7 @@ static int local_service(args *a, ne_user *u, uint16_t service, uint32_t *v)
 
 /* ---------------------------------------------------------------- global memory */
 
-static int global_service(args *a, uint16_t service, uint32_t *v, int *dword)
+static int global_service(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
 {
     win_ne_guest_image *g = (win_ne_guest_image *)a->ctx->image;
     uint16_t h;
@@ -968,8 +1017,9 @@ static int global_service(args *a, uint16_t service, uint32_t *v, int *dword)
     case 17:                            /* GlobalFree(h): 0 */
         h = w(a, 4);
         *v = h;
-        if (win_ne_guest_global_free(g, h)) {
+        if (!ne_own_handle(h) && win_ne_guest_global_free(g, h)) {
             win_ne_forget_selector(a->ctx, a->cpu, h);
+            heap_gone(u, h);
             *v = 0;
         }
         return 1;
@@ -977,10 +1027,15 @@ static int global_service(args *a, uint16_t service, uint32_t *v, int *dword)
                                          * selector (odd, RPL 3) as Windows has it:
                                          * programs tell it from a handle by bit 0 */
         h = w(a, 4);
-        *v = win_ne_guest_global(g, h) ? (uint32_t)(h | 3u) << 16 : 0;
+        *v = ne_own_handle(h) ? (uint32_t)ne_icon_lock(a, u, h) << 16 :
+             win_ne_guest_global(g, h) ? (uint32_t)(h | 3u) << 16 : 0;
         *dword = 1;
         return 1;
     case 19: case 24:                   /* GlobalUnlock, UnlockSegment */
+        if (service == 19 && ne_own_handle(w(a, 4)))
+            ne_icon_unlock(a, u, w(a, 4));
+        *v = 0;
+        return 1;
     case 192: case 197: case 198:       /* GlobalPageUnlock, GlobalFix, GlobalUnfix */
         *v = 0;
         return 1;
@@ -1065,6 +1120,36 @@ static void create_to_guest(ne_user *u, const CREATESTRUCT *cs, uint32_t far, ui
 /* The program's window (or dialog, subclass) procedure proc with a message:
  * lParam a guest copy where it points to a structure it may read. */
 static WNDPROC token_proc(uint32_t t);
+static uint32_t call_native(args *a, ne_user *u, WNDPROC native, HWND h, UINT msg, WPARAM wp,
+                            uint32_t lp);
+
+/* WM_GETTEXT of WINN's own to the program's window: a buffer of the
+ * program's for its procedure to write to (on its stack, a long one a block
+ * of its own), the text then back */
+static __attribute__((noinline)) LRESULT text_from(win_ne_guest_api_context *c, uint32_t proc,
+                                                   HWND h, uint16_t cap, char *to)
+{
+    win_ne_guest_image *g = (win_ne_guest_image *)c->image;
+    uint8_t blob[128];
+    const uint16_t len = cap <= sizeof(blob) ? (uint16_t)((cap + 1u) & ~1u) : 0;
+    const uint16_t sel = len ? 0 : win_ne_guest_global_alloc(g, cap);
+    to[0] = 0;
+    if (!len && !sel)
+        return 0;
+    memset(blob, 0, sizeof(blob));
+    const uint32_t far = len ? win_ne_blob_far(c, len) : (uint32_t)sel << 16;
+    const uint16_t words[5] = { (uint16_t)h, WM_GETTEXT, cap, (uint16_t)(far >> 16),
+                                (uint16_t)far };
+    LRESULT r = (LRESULT)(int32_t)win_ne_call(c, proc, words, 5, len ? blob : NULL, len);
+    if (len)
+        memcpy(to, blob, cap);
+    else if (!win_ne_read(c, sel, 0, to, cap))
+        to[0] = 0;
+    to[cap - 1] = 0;
+    if (sel)
+        win_ne_guest_global_free(g, sel);
+    return r;
+}
 
 LRESULT ne_message(ne_user *u, uint32_t proc, HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -1072,8 +1157,10 @@ LRESULT ne_message(ne_user *u, uint32_t proc, HWND h, UINT msg, WPARAM wp, LPARA
     if (msg >= 0x3E0 && msg <= 0x3E8)
         lp = (LPARAM)ne_dde_in(c, u, msg, (uint32_t)lp, 1);
     WNDPROC native = token_proc(proc);
-    if (native)                         /* a native one it holds (a superclass) */
-        return CallWindowProc(native, h, msg, wp, lp);
+    if (native) {                       /* a native one it holds (a superclass) */
+        args a = { c, NULL, 0, 0 };
+        return (LRESULT)(int32_t)call_native(&a, u, native, h, msg, wp, (uint32_t)lp);
+    }
     if (msg >= 0xC000u && lp) {         /* a native DLL's (COMMDLG's Find): its structure */
         uint32_t far = win_dll_ne_lparam(msg, (uint32_t)lp);
         if (far)
@@ -1087,9 +1174,10 @@ LRESULT ne_message(ne_user *u, uint32_t proc, HWND h, UINT msg, WPARAM wp, LPARA
         const CREATESTRUCT *cs = (const CREATESTRUCT *)(uintptr_t)lp;
         len = create_size(cs);
         create_to_guest(u, cs, win_ne_blob_far(c, len), blob);
-    } else if (msg == WM_SETTEXT &&
-               (!lp || !win_ne_read(c, (uint16_t)((uint32_t)lp >> 16),
-                                    (uint16_t)lp, blob, 1))) {
+    } else if (msg == WM_GETTEXT && wp && lp && (uint32_t)lp != u->far) {
+        return text_from(c, proc, h, (uint16_t)(wp < 0xfff0u ? wp : 0xfff0u),
+                         (char *)(uintptr_t)lp);
+    } else if (msg == WM_SETTEXT && (!lp || (uint32_t)lp != u->far)) {
         /* Native SetWindowText/SendMessage passes an ARM pointer, not a
          * Win16 selector:offset. A Win16 WndProc may dereference lParam
          * itself (MPLAYER.EXE does), so lend it a string on its own stack.
@@ -1227,6 +1315,10 @@ LRESULT ne_defproc(args *a, ne_user *u, LRESULT (WINAPI *fn)(HWND, UINT, WPARAM,
 {
     int lent;
     char text[160];
+    uint8_t one;
+    if (msg == WM_GETTEXT && lend_find(u, lp) < 0 &&
+        win_ne_read(a->ctx, (uint16_t)(lp >> 16), lp & 0xffffu, &one, 1))
+        return (LRESULT)(int32_t)call_native(a, u, fn, h, msg, wp, lp);     /* its own buffer */
     LPARAM l = defproc_lparam(a, u, msg, lp, &lent, text, sizeof(text));
     if (a->bad)
         return 0;
@@ -1247,9 +1339,17 @@ enum {
     CB_FINDSTRING_ = 0x40c, CB_SELECTSTRING_ = 0x40d, CB_FINDSTRINGEXACT_ = 0x418
 };
 
-/* SendMessage to a window of the program's own: lParam as it is (its
- * procedure gets its own pointer). To another (a control): a string in, a
- * buffer out, a rectangle, made native. */
+/* a message to the window h; native given (CallWindowProc), to that
+ * procedure of WINN's for h */
+static uint32_t msg_to(WNDPROC native, HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    return (uint32_t)(native ? CallWindowProc(native, h, msg, wp, lp) : SendMessage(h, msg, wp, lp));
+}
+
+/* SendMessage to a window of the program's own, or one it subclassed: lParam
+ * as it is (its procedure gets its own pointer; what it then gives to
+ * CallWindowProc is made native there). To another (a control): a string in,
+ * a buffer out, a rectangle, made native. */
 static uint32_t dde_out(win_ne_guest_api_context *c, ne_user *u, UINT msg, uint32_t lp);
 
 /* EM_GETHANDLE, EM_SETHANDLE: an edit control's text in the program's local
@@ -1290,7 +1390,7 @@ static __attribute__((noinline)) uint32_t edit_handle(args *a, ne_user *u, HWND 
     return handle;
 }
 
-static uint32_t send_mdi_create(args *a, ne_user *u, HWND h, WPARAM wp, uint32_t lp)
+static uint32_t send_mdi_create(args *a, ne_user *u, WNDPROC native, HWND h, WPARAM wp, uint32_t lp)
 {
     uint8_t guest[26];
     if (!lp || !rd(a, lp, guest, sizeof(guest)))
@@ -1312,36 +1412,26 @@ static uint32_t send_mdi_create(args *a, ne_user *u, HWND h, WPARAM wp, uint32_t
             return 0;
         child.szTitle = title;
     }
-    return a->bad ? 0 : (uint32_t)SendMessage(h, WM_MDICREATE, wp, (LPARAM)(uintptr_t)&child);
+    return a->bad ? 0 : msg_to(native, h, WM_MDICREATE, wp, (LPARAM)(uintptr_t)&child);
 }
 
-static __attribute__((noinline)) uint32_t send(args *a, ne_user *u, HWND h, UINT msg, WPARAM wp,
-                                               uint32_t lp, int post)
+static int subclassed(ne_user *u, HWND h)
 {
-    if (msg == WM_MDICREATE) {
-        wwnd *wnd = user_wnd(h);
-        if (wnd && wnd->proc == user_mdiclient_proc)
-            return post ? 0 : send_mdi_create(a, u, h, wp, lp);
-    }
-    if (msg >= 0x3E0 && msg <= 0x3E8 && h && h != 0xFFFF && GetWindowTask(h) != u->task)
-        lp = dde_out(a->ctx, u, msg, lp);   /* DDE's memory: the other one's copy */
-    if ((msg == EM_GETHANDLE_ || msg == EM_SETHANDLE_) && h && !post && !ne_own_window(u, h)) {
-        wwnd *wnd = user_wnd(h);
-        if (wnd && !lstrcmpi(wnd->cls->name, "EDIT"))
-            return edit_handle(a, u, h, msg == EM_SETHANDLE_, (uint16_t)wp);
-    }
-    if (!h || ne_own_window(u, h) || !(lp >> 16) || lend_find(u, lp) >= 0) {
-        if (post)
-            return (uint32_t)PostMessage(h, msg, wp, (LPARAM)lp);
-        int lent;
-        LPARAM l = lp_native(a, u, msg, lp, &lent);
-        uint32_t r = (uint32_t)SendMessage(h, msg, wp, l);
-        lp_back(a, u, msg, lp, lent);
-        return r;
-    }
+    for (int i = 0; i < u->nsub; i++)
+        if (u->sub[i].hwnd == h)
+            return 1;
+    return 0;
+}
+
+/* a control's message with a far pointer of the program's in lParam */
+static __attribute__((noinline)) uint32_t control(args *a, WNDPROC native, HWND h,
+                                                  UINT msg, WPARAM wp, uint32_t lp, int post)
+{
     char cls[16];
     GetClassName(h, cls, sizeof(cls));
-    int lb = !lstrcmpi(cls, "LISTBOX"), cb = !lstrcmpi(cls, "COMBOBOX"), ed = !lstrcmpi(cls, "EDIT");
+    const int lb = native == user_listbox_proc || !lstrcmpi(cls, "LISTBOX");
+    const int cb = native == user_combo_proc || !lstrcmpi(cls, "COMBOBOX");
+    const int ed = native == user_edit_proc || !lstrcmpi(cls, "EDIT");
     DWORD style = lb ? (DWORD)GetWindowLong(h, GWL_STYLE) : 0;
     int data_list = lb && (style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) &&
                     !(style & LBS_HASSTRINGS);
@@ -1351,15 +1441,15 @@ static __attribute__((noinline)) uint32_t send(args *a, ne_user *u, HWND h, UINT
             (msg == CB_ADDSTRING_ || msg == CB_INSERTSTRING_ || msg == CB_FINDSTRING_ ||
              msg == CB_FINDSTRINGEXACT_ || msg == CB_SELECTSTRING_))
             return post ? (uint32_t)PostMessage(h, msg, wp, (LPARAM)lp)
-                        : (uint32_t)SendMessage(h, msg, wp, (LPARAM)lp);
+                        : msg_to(native, h, msg, wp, (LPARAM)lp);
     }
     if (data_list && (msg == LB_ADDSTRING_ || msg == LB_INSERTSTRING_ || msg == LB_FINDSTRING_ ||
                       msg == LB_FINDSTRINGEXACT_ || msg == LB_SELECTSTRING_))
         return post ? (uint32_t)PostMessage(h, msg, wp, (LPARAM)lp)
-                    : (uint32_t)SendMessage(h, msg, wp, (LPARAM)lp);
+                    : msg_to(native, h, msg, wp, (LPARAM)lp);
     if (data_list && msg == LB_GETTEXT_) {
-        DWORD data = (DWORD)SendMessage(h, LB_GETITEMDATA, wp, 0);
-        if (SendMessage(h, LB_GETTEXTLEN, wp, 0) == LB_ERR || !wr(a, lp, &data, sizeof(data)))
+        DWORD data = msg_to(native, h, LB_GETITEMDATA, wp, 0);
+        if ((int32_t)msg_to(native, h, LB_GETTEXTLEN, wp, 0) == LB_ERR || !wr(a, lp, &data, sizeof(data)))
             return LB_ERR;
         return sizeof(data);
     }
@@ -1373,7 +1463,7 @@ static __attribute__((noinline)) uint32_t send(args *a, ne_user *u, HWND h, UINT
                     msg == LB_DIR_ || msg == LB_FINDSTRING_ || msg == LB_FINDSTRINGEXACT_))
         kind = IN;
     else if (lb && msg == LB_GETTEXT_)
-        kind = OUT, size = (uint32_t)SendMessage(h, LB_GETTEXTLEN, wp, 0) + 1u;
+        kind = OUT, size = msg_to(native, h, LB_GETTEXTLEN, wp, 0) + 1u;
     else if (lb && msg == LB_GETITEMRECT_)
         kind = RECT_OUT;
     else if (lb && msg == LB_GETSELITEMS_)
@@ -1385,7 +1475,7 @@ static __attribute__((noinline)) uint32_t send(args *a, ne_user *u, HWND h, UINT
                     msg == CB_SELECTSTRING_ || msg == CB_DIR_))
         kind = IN;
     else if (cb && msg == CB_GETLBTEXT_)
-        kind = OUT, size = (uint32_t)SendMessage(h, CB_GETLBTEXTLEN, wp, 0) + 1u;
+        kind = OUT, size = msg_to(native, h, CB_GETLBTEXTLEN, wp, 0) + 1u;
     else if (ed && msg == EM_REPLACESEL_)
         kind = IN;
     else if (ed && msg == EM_GETLINE_)
@@ -1396,25 +1486,25 @@ static __attribute__((noinline)) uint32_t send(args *a, ne_user *u, HWND h, UINT
         kind = RECT_IN;
     if (kind == NONE)
         return post ? (uint32_t)PostMessage(h, msg, wp, (LPARAM)lp)
-                    : (uint32_t)SendMessage(h, msg, wp, (LPARAM)lp);
+                    : msg_to(native, h, msg, wp, (LPARAM)lp);
     uint32_t r = 0;
     if (kind == IN) {
         uint32_t cap = ne_text_size(a, lp);
         char *s = cap ? (char *)win_alloc(cap) : NULL;
         if (s && str(a, lp, s, cap))
-            r = (uint32_t)SendMessage(h, msg, wp, (LPARAM)(uintptr_t)s);
+            r = msg_to(native, h, msg, wp, (LPARAM)(uintptr_t)s);
         win_free(s);
     } else if (kind == INTS_IN || kind == INTS_OUT) {   /* 16-bit ones */
         uint32_t n = wp & 0xffffu;
-        if (kind == INTS_OUT && n > (uint32_t)SendMessage(h, LB_GETCOUNT, 0, 0))
-            n = (uint32_t)SendMessage(h, LB_GETCOUNT, 0, 0);
+        if (kind == INTS_OUT && n > msg_to(native, h, LB_GETCOUNT, 0, 0))
+            n = msg_to(native, h, LB_GETCOUNT, 0, 0);
         int *v = n ? (int *)win_alloc(n * sizeof(int)) : NULL;
         uint8_t g[2];
         if (n && !v)
             return (uint32_t)LB_ERR;
         for (uint32_t i = 0; kind == INTS_IN && i < n; i++)
             v[i] = rd(a, lp + 2u * i, g, 2) ? (int16_t)rd16(g) : 0;
-        r = (uint32_t)SendMessage(h, msg, (WPARAM)n, (LPARAM)(uintptr_t)v);
+        r = msg_to(native, h, msg, (WPARAM)n, (LPARAM)(uintptr_t)v);
         for (uint32_t i = 0; kind == INTS_OUT && i < n && (int32_t)r > (int32_t)i; i++) {
             wr16(g, (uint16_t)v[i]);
             wr(a, lp + 2u * i, g, 2);
@@ -1430,7 +1520,7 @@ static __attribute__((noinline)) uint32_t send(args *a, ne_user *u, HWND h, UINT
         if (size > 0x10000u - (lp & 0xffffu))
             size = 0x10000u - (lp & 0xffffu);
         if (msg == WM_GETTEXT) {            /* no more than there is */
-            uint32_t len = (uint32_t)SendMessage(h, WM_GETTEXTLENGTH, 0, 0) + 1u;
+            uint32_t len = msg_to(native, h, WM_GETTEXTLENGTH, 0, 0) + 1u;
             if (size > len && len > 256)
                 size = len;
             else if (size > 256 && len <= 256)
@@ -1441,7 +1531,7 @@ static __attribute__((noinline)) uint32_t send(args *a, ne_user *u, HWND h, UINT
             return 0;
         if (kind == LINE)
             wr16((uint8_t *)s, (uint16_t)size);
-        r = (uint32_t)SendMessage(h, msg, wp, (LPARAM)(uintptr_t)s);
+        r = msg_to(native, h, msg, wp, (LPARAM)(uintptr_t)s);
         uint32_t n = kind == LINE ? (r < size ? r : size) : (r < size ? r + 1u : size);
         if (kind != LINE && n)
             s[n - 1] = s[n - 1] && r >= size ? 0 : s[n - 1];
@@ -1453,11 +1543,61 @@ static __attribute__((noinline)) uint32_t send(args *a, ne_user *u, HWND h, UINT
         memset(&rc, 0, sizeof(rc));
         if (kind == RECT_IN)
             struct_in(a, F_RECT, lp, &rc);
-        r = (uint32_t)SendMessage(h, msg, wp, (LPARAM)(uintptr_t)&rc);
+        r = msg_to(native, h, msg, wp, (LPARAM)(uintptr_t)&rc);
         if (kind == RECT_OUT)
             struct_out(a, F_RECT, lp, &rc);
     }
     return r;
+}
+
+/* CallWindowProc (and a superclass's messages) to one of WINN's own: lParam
+ * is what WINN lent it, the program's own pointer, or a native one it only
+ * passed on (WINN's own message to the control) */
+static uint32_t call_native(args *a, ne_user *u, WNDPROC native, HWND h, UINT msg, WPARAM wp,
+                            uint32_t lp)
+{
+    uint8_t one;
+    int lent;
+    if ((msg == EM_GETHANDLE_ || msg == EM_SETHANDLE_) && native == user_edit_proc)
+        return edit_handle(a, u, h, msg == EM_SETHANDLE_, (uint16_t)wp);
+    if ((lp >> 16) && lend_find(u, lp) < 0 &&
+        win_ne_read(a->ctx, (uint16_t)(lp >> 16), lp & 0xffffu, &one, 1))
+        return msg == WM_MDICREATE && native == user_mdiclient_proc ?
+               send_mdi_create(a, u, native, h, wp, lp) : control(a, native, h, msg, wp, lp, 0);
+    LPARAM l = lp_native(a, u, msg, lp, &lent);
+    uint32_t r = msg_to(native, h, msg, wp, l);
+    lp_back(a, u, msg, lp, lent);
+    return r;
+}
+
+static __attribute__((noinline)) uint32_t send(args *a, ne_user *u, HWND h, UINT msg, WPARAM wp,
+                                               uint32_t lp, int post)
+{
+    if (msg == WM_MDICREATE) {
+        wwnd *wnd = user_wnd(h);
+        if (wnd && wnd->proc == user_mdiclient_proc)
+            return post ? 0 : send_mdi_create(a, u, NULL, h, wp, lp);
+    }
+    if (msg >= 0x3E0 && msg <= 0x3E8 && h && h != 0xFFFF && GetWindowTask(h) != u->task)
+        lp = dde_out(a->ctx, u, msg, lp);   /* DDE's memory: the other one's copy */
+    if ((msg == EM_GETHANDLE_ || msg == EM_SETHANDLE_) && h && !post && !ne_own_window(u, h)) {
+        wwnd *wnd = user_wnd(h);
+        if (wnd && !lstrcmpi(wnd->cls->name, "EDIT"))
+            return edit_handle(a, u, h, msg == EM_SETHANDLE_, (uint16_t)wp);
+    }
+    if (!h || ne_own_window(u, h) || subclassed(u, h) || !(lp >> 16) || lend_find(u, lp) >= 0) {
+        if (post)
+            return (uint32_t)PostMessage(h, msg, wp, (LPARAM)lp);
+        int lent;
+        LPARAM l = lp_native(a, u, msg, lp, &lent);
+        const uint32_t was = u->far;
+        u->far = lent < 0 ? lp : 0;
+        uint32_t r = (uint32_t)SendMessage(h, msg, wp, l);
+        u->far = was;
+        lp_back(a, u, msg, lp, lent);
+        return r;
+    }
+    return control(a, NULL, h, msg, wp, lp, post);
 }
 
 /* ---------------------------------------------------------------- timers, enumerations, subclassing */
@@ -1493,13 +1633,13 @@ static BOOL CALLBACK ne_enumproc(HWND h, LPARAM lp)
 static LRESULT CALLBACK ne_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     ne_user *u = ne_user_of(GetWindowTask(h));
-    for (int i = 0; u && i < NE_SUBCLASSED; i++)
+    for (int i = 0; u && i < u->nsub; i++)
         if (u->sub[i].hwnd == h) {
             WNDPROC old = u->sub[i].old;
             if (u->ctx->dead || u->ctx->exited || u->ctx->stopped)
                 return CallWindowProc(old, h, msg, wp, lp);
             LRESULT r = ne_message(u, u->sub[i].proc, h, msg, wp, lp);
-            if (msg == WM_NCDESTROY)
+            if (msg == WM_NCDESTROY && u->sub[i].hwnd == h)
                 u->sub[i].hwnd = 0;
             return r;
         }
@@ -1927,7 +2067,7 @@ static int class_of(ne_user *u, HWND h)
     char cls[32];
     if (!GetClassName(h, cls, sizeof(cls)))
         return -1;
-    for (int i = 0; i < NE_CLASSES; i++)
+    for (int i = 0; i < u->ncls; i++)
         if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, cls))
             return i;
     return -1;
@@ -1936,12 +2076,12 @@ static int class_of(ne_user *u, HWND h)
 /* the window procedure of a window, as the program sees it */
 static uint32_t wndproc_of(ne_user *u, HWND h)
 {
-    for (int i = 0; i < NE_SUBCLASSED; i++)
+    for (int i = 0; i < u->nsub; i++)
         if (u->sub[i].hwnd == h)
             return u->sub[i].proc;
     char cls[32];
     GetClassName(h, cls, sizeof(cls));
-    for (int i = 0; i < NE_CLASSES; i++)
+    for (int i = 0; i < u->ncls; i++)
         if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, cls))
             return u->cls[i].proc;
     return token_of((WNDPROC)(intptr_t)GetWindowLong(h, GWL_WNDPROC));
@@ -1952,26 +2092,30 @@ static uint32_t set_wndproc(ne_user *u, HWND h, uint32_t proc)
     uint32_t old = wndproc_of(u, h);
     WNDPROC native = token_proc(proc);
     if (native) {                       /* back to a native one */
-        for (int i = 0; i < NE_SUBCLASSED; i++)
+        for (int i = 0; i < u->nsub; i++)
             if (u->sub[i].hwnd == h)
                 u->sub[i].hwnd = 0;
         SetWindowLong(h, GWL_WNDPROC, (LONG)(intptr_t)native);
         return old;
     }
-    for (int i = 0; i < NE_SUBCLASSED; i++)
+    for (int i = 0; i < u->nsub; i++)
         if (u->sub[i].hwnd == h) {
             u->sub[i].proc = proc;
             return old;
         }
-    for (int i = 0; i < NE_SUBCLASSED; i++)
-        if (!u->sub[i].hwnd) {
-            u->sub[i].hwnd = h;
-            u->sub[i].proc = proc;
-            u->sub[i].old = (WNDPROC)(intptr_t)SetWindowLong(h, GWL_WNDPROC,
-                                                             (LONG)(intptr_t)ne_subclass);
-            return old;
-        }
-    return 0;
+    int i = 0;
+    while (i < u->nsub && u->sub[i].hwnd)
+        i++;
+    if (i == u->nsub) {
+        void *more = ne_grow(u->sub, &u->nsub, sizeof(u->sub[0]), NE_SUBCLASSED);
+        if (!more)
+            return 0;
+        u->sub = more;
+    }
+    u->sub[i].hwnd = h;
+    u->sub[i].proc = proc;
+    u->sub[i].old = (WNDPROC)(intptr_t)SetWindowLong(h, GWL_WNDPROC, (LONG)(intptr_t)ne_subclass);
+    return old;
 }
 
 /* ---------------------------------------------------------------- the services */
@@ -2191,7 +2335,7 @@ uint16_t ne_class_info(args *a, ne_user *u, uint16_t inst, uint32_t name_far, ui
                    !GetClassInfo(0, nm, &wc)))
         return 0;
     uint32_t proc = 0, menu = 0;
-    for (int i = 0; i < NE_CLASSES; i++)
+    for (int i = 0; i < u->ncls; i++)
         if (u->cls[i].proc && (name_far >> 16) && !lstrcmpi(u->cls[i].name, name)) {
             proc = u->cls[i].proc;
             menu = u->cls[i].menu_id;
@@ -2498,7 +2642,7 @@ static int hook_service(args *a, ne_user *u, uint16_t service, uint32_t *v, int 
 int ne_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
 {
     win_ne_guest_api_context *c = a->ctx;
-    if (service < 0x1000u && (local_service(a, u, service, v) || global_service(a, service, v, dword)))
+    if (service < 0x1000u && (local_service(a, u, service, v) || global_service(a, u, service, v, dword)))
         return 1;
     if (ne_dos_service(a, u, service, v, dword) || text_service(a, service, v, dword) ||
         bitmap_service(a, service, v, dword) || ne_kernel_service(a, u, service, v, dword) ||
@@ -2679,16 +2823,16 @@ int ne_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
         WNDPROC native = token_proc(proc);
         if (a->bad)
             return 1;
-        if (native) {
-            int lent;
-            LPARAM l = lp_native(a, u, msg, lp, &lent);
-            *v = (uint32_t)CallWindowProc(native, h, msg, wp, l);
-            lp_back(a, u, msg, lp, lent);
-        }
+        if (native)
+            *v = call_native(a, u, native, h, msg, wp, lp);
         else if (lend_find(u, lp) >= 0 || !(lp >> 16))
             *v = win_ne_callback(c, proc, (uint16_t)h, (uint16_t)msg, (uint16_t)wp, lp);
-        else
+        else {
+            const uint32_t was = u->far;
+            u->far = lp;
             *v = (uint32_t)ne_message(u, proc, h, msg, wp, (LPARAM)lp);
+            u->far = was;
+        }
         *dword = 1;
         return 1;
     }

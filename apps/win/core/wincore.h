@@ -38,6 +38,7 @@ enum {
 HANDLE win_handle_alloc(int type, void *obj);
 void  *win_handle_get(HANDLE h, int type);   /* NULL if h is not that type */
 int    win_handle_type(HANDLE h);
+void   win_atom_keep(ATOM a);                 /* one more user of a string atom */
 void   win_handle_free(HANDLE h);
 /* Stock objects are never freed by DeleteObject. */
 void   win_handle_set_stock(HANDLE h);
@@ -367,6 +368,11 @@ BOOL     mf_region_op(wdc *dc, int fn, HRGN rgn, HBRUSH br, int w, int h);
  * max), NULL if not */
 BOOL     win_file_save(const char *path, const void *p, uint32_t size);
 int      win_file_codepage(int set, UINT *active, UINT *system);    /* DOS's (66h) */
+int      win_file_country(int fn, UINT *bx, UINT dx, uint8_t *buf, UINT n); /* DOS's (38h, 65h) */
+uint8_t  win_file_upper(uint8_t c, int name);   /* DOS's (6520h; a file's name: 65A0h) */
+HFILE    win_file_dup(HFILE f, int to);          /* DOS's (45h, 46h) */
+int      win_file_boot_drive(void);     /* DOS's (3305h): 1 is A */
+int      win_file_lock(HFILE f, int unlock, uint32_t at, uint32_t n);   /* DOS's (5Ch) */
 uint8_t *win_file_load(const char *path, uint32_t *size, uint32_t max);
 /* a file's bytes, zeros but for its first head ones and the parts part()
  * asks for (called with i = 0, 1 ... and what is read so far: 1 and where
@@ -577,6 +583,8 @@ BOOL   win_file_chdir(LPCSTR path);
 int    win_file_drive(int set);
 void   win_file_mscdex(uint16_t *ax, uint16_t *bx, uint16_t *cx);
 int    win_file_attr(LPCSTR path, int set, UINT attr);
+int    win_file_find(LPCSTR spec, UINT attr, WINFIND_N *out, int max, int dots);
+uint16_t win_file_error(void);      /* DOS's, of the last of these that failed */
 BOOL   win_file_time(HFILE f, int set, WORD *date, WORD *time_);
 int    win_file_environment(char *buf, int size);
 /* GetTempFileName's: the Windows directory's TEMP, ~PRE1234.TMP (unique 0:

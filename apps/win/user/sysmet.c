@@ -492,7 +492,7 @@ int WINAPI GetSystemMetrics(int i)
     case SM_CYVTHUMB: case SM_CXHTHUMB: return UM_SCROLL;
     case SM_CXICON: case SM_CYICON: return UM_ICON;
     case SM_CXCURSOR: case SM_CYCURSOR: return 32;
-    case SM_CYMENU: return 18;
+    case SM_CYMENU: return UM_MENU + 1;
     case SM_CXFULLSCREEN:
     case SM_CYFULLSCREEN:
         user_work_area(&work);

@@ -15,23 +15,26 @@
  * programs load the system's bitmaps, cursors and icons from it (Word for
  * Windows 1.0), as LoadBitmap(NULL, ...) does now */
 #define NE_DISPLAY_HANDLE 0xf0ffu
-#define NE_CLASSES 32                   /* Word for Windows 1.0 registers 17 */
 #define NE_PAINTS  4
 #define NE_DIALOGS 8
 #define NE_ACCELS  4
 #define NE_TIMERS  16
-#define NE_SUBCLASSED 16
-#define NE_HEAPS   4
 #define NE_LENT    8
-#define NE_IMAGES  16
-#define NE_RESOURCES 16
+/* at most; the tables grow by 16 (ne_grow) */
+#define NE_CLASSES 512                  /* Delphi's programs: one for each kind of control */
+#define NE_SUBCLASSED 4096              /* ... and every window of theirs subclassed */
+#define NE_RESOURCES 512
+#define NE_IMAGES  512
+#define NE_HEAPS   1024                 /* DGROUP's, its DLLs', global blocks' (OLE 2) */
 #define NE_HOOKS   8
+#define NE_LOCKED_ICONS 8
 
 /* a block of a local heap (ne_guest_call.c) */
 typedef struct {
     uint16_t at, size;              /* place, bytes (a discarded one: 0, 0) */
     uint16_t handle;                /* a moveable one's: its entry's place */
-    uint8_t heap, kind;
+    uint16_t heap;
+    uint8_t kind;
 } ne_local;
 
 /* Each active BeginPaint has its own PAINTSTRUCT and Win16 far address.
@@ -50,12 +53,14 @@ typedef struct ne_user {
     struct ne_user *next;
     win_ne_guest_api_context *ctx;
     HTASK task;
+    /* its classes: ncls, grown as needed */
     struct {
         char name[32];
         uint32_t proc;
         char menu[32];              /* its menu resource: a name, */
         uint16_t menu_id;           /* or a number */
-    } cls[NE_CLASSES];
+    } *cls;
+    int ncls;
     ne_paint *paints;                   /* active BeginPaint/EndPaint pairs */
     /* the dialog procedures of its dialogs (and the lParam of their
      * WM_INITDIALOG), and those of the dialog being made */
@@ -64,30 +69,41 @@ typedef struct ne_user {
     HACCEL accel[NE_ACCELS];        /* destroyed at the end */
     /* its timers with procedures of its own */
     struct { HWND hwnd; UINT id; uint32_t proc; } timer[NE_TIMERS];
-    /* windows it subclassed: their procedure (its own), the one before */
-    struct { HWND hwnd; uint32_t proc; WNDPROC old; } sub[NE_SUBCLASSED];
+    /* windows it subclassed: their procedure (its own), the one before;
+     * nsub places, grown as needed */
+    struct { HWND hwnd; uint32_t proc; WNDPROC old; } *sub;
+    int nsub;
     /* its local heap in DGROUP: blocks (offset, size) */
-    /* the local heaps (heap 0 DGROUP's, the others its DLLs'): the
-     * segment's selector, the heap's place in it, where it grows from (the
-     * segment's end as it was); blocks (offset, size) of each */
-    struct { uint16_t sel, lo, hi, end; } heap[NE_HEAPS];
+    /* the local heaps (DGROUP's, its DLLs', those LocalInit made in global
+     * blocks): the segment's selector (0: a free place), the heap's place
+     * in it, where it grows from (the segment's end as it was); blocks
+     * (offset, size) of each; nheaps places, grown as needed */
+    struct { uint16_t sel, lo, hi, end; } *heap;
+    int nheaps;
     ne_local *local;                /* nlocals of them, grown as needed */
     int nlocals;
     /* native pointers handed to its procedures as guest copies (lParam of
      * WM_CREATE, WM_GETMINMAXINFO ...), for DefWindowProc to take back */
     struct { uint32_t far; void *native; UINT msg; } lent[NE_LENT];
     int lents;
+    uint32_t far;                       /* the program's lParam in the message it sends */
     /* DOS (ne_guest_int21.c): the DTA (0: the PSP's), the search, the last
      * error, the environment's block */
     uint32_t dta;
     struct { char spec[128]; uint16_t attr; int next; } find;
     uint16_t dos_error;
     uint16_t env;
-    /* its icons (kind 2) and cursors (1), by number or name */
-    struct { HANDLE h; uint8_t kind; uint16_t id, inst; char name[32]; } image[NE_IMAGES];
+    /* its icons (kind 2) and cursors (1), by number or name: nimages
+     * places, grown as needed */
+    struct { HANDLE h; uint8_t kind; uint16_t id, inst; char name[32]; } *image;
+    int nimages;
+    /* its icons and cursors that are locked as global memory (Windows 3.1's
+     * are: Delphi reads their bits so): the block, how often */
+    struct { HICON icon; uint16_t sel, locks; } locked[NE_LOCKED_ICONS];
     /* ne_guest_kernel.c: the resources it found (FindResource), its error
      * mode. A type can be numeric (type) or user-defined (type_name). */
-    struct { uint16_t type, id, inst; char name[32], type_name[16]; } res[NE_RESOURCES];
+    struct { uint16_t type, id, inst; char name[32], type_name[16]; } *res;
+    int nres;
     uint16_t error_mode;
     uint32_t signal_proc;           /* SetTaskSignalProc's (WINN sends no signals) */
     uint16_t handle_delta;          /* LocalHandleDelta's; 0: the default */
@@ -101,6 +117,10 @@ typedef struct ne_user {
     struct { int16_t type; uint16_t task, id, word_result; uint32_t proc; } hook[NE_HOOKS];
 } ne_user;
 
+
+/* 16 more places, zeroed, for a table of n of size bytes (at most max): the
+ * table, moved, or NULL (as it was) */
+void *ne_grow(void *table, int *n, uint32_t size, int max);
 
 typedef struct {
     win_ne_guest_api_context *ctx;
@@ -217,6 +237,14 @@ int ne_win95_service(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dw
 uint16_t ne_register_class(args *a, ne_user *u, uint32_t p);
 uint16_t ne_class_info(args *a, ne_user *u, uint16_t inst, uint32_t name_far, uint32_t out);
 uint16_t ne_load_image(args *a, ne_user *u, uint16_t service, uint16_t inst, uint32_t far);
+/* true for WINN's own handle of a resource (an icon, a cursor, a bitmap, a
+ * menu, accelerators): its number, a multiple of 4, may be a block's
+ * selector's less its low bits, which FreeResource must not free */
+int ne_own_handle(uint16_t h);
+/* GlobalLock (LockResource), GlobalUnlock of an icon or a cursor: the
+ * selector of its block, 0 if it is none; true if it was a locked one */
+uint16_t ne_icon_lock(args *a, ne_user *u, uint16_t icon);
+int ne_icon_unlock(args *a, ne_user *u, uint16_t icon);
 /* ne_guest_kernel.c: a program's printers' AbortProcs forgotten */
 void win_ne_abort_task_gone(win_ne_guest_api_context *ctx);
 void ne_more_end(const win_ne_guest_api_context *ctx);

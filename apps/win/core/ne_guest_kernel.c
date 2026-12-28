@@ -179,7 +179,7 @@ static uint16_t module_handle(args *a, uint32_t far)
 static int resource_index(ne_user *u, uint16_t h)
 {
     int i = h - RESOURCE_HANDLE(0);
-    return i >= 0 && i < NE_RESOURCES && (u->res[i].type || u->res[i].type_name[0]) ? i : -1;
+    return i >= 0 && i < u->nres && (u->res[i].type || u->res[i].type_name[0]) ? i : -1;
 }
 
 static int resource_bytes(args *a, ne_user *u, int i, uint8_t **d, uint32_t *n)
@@ -230,12 +230,8 @@ static uint16_t find_resource(args *a, ne_user *u)
     name[0] = 0;
     if ((name_far >> 16) && !str_(a, name_far, name, sizeof(name)))
         return 0;
-    int free_slot = -1;
-    for (int i = 0; i < NE_RESOURCES; i++) {
-        if (!u->res[i].type && !u->res[i].type_name[0]) {
-            if (free_slot < 0)
-                free_slot = i;
-        } else if (u->res[i].type == t && u->res[i].id == (name[0] ? 0 : id) &&
+    for (int i = 0; i < u->nres; i++) {
+        if (u->res[i].type == t && u->res[i].id == (name[0] ? 0 : id) &&
                    !lstrcmpi(u->res[i].name, name) &&
                    !lstrcmpi(u->res[i].type_name, type_name ? type_name : "") &&
                    win_ne_guest_path_of(a->ctx->image, u->res[i].inst, a->ctx->path) == path) {
@@ -243,12 +239,21 @@ static uint16_t find_resource(args *a, ne_user *u)
         }
     }
     uint32_t place, n;
-    if (free_slot < 0 ||
-        (type_name ? win_ne_resource_named_type_place(path, type_name, name[0] ? 0 : id,
+    if ((type_name ? win_ne_resource_named_type_place(path, type_name, name[0] ? 0 : id,
                                                       name[0] ? name : NULL, &place, &n) :
                      win_ne_resource_place(path, t, name[0] ? 0 : id,
                                            name[0] ? name : NULL, &place, &n)) != WIN_NE_OK)
         return 0;
+    /* a handle is good for as long as the program runs: every resource it
+     * has found has its place in the table (an installer finds hundreds) */
+    if (u->nres % 16 == 0) {
+        int places = u->nres;
+        void *more = ne_grow(u->res, &places, sizeof(u->res[0]), NE_RESOURCES);
+        if (!more)
+            return 0;
+        u->res = more;
+    }
+    int free_slot = u->nres++;
     u->res[free_slot].type = t;
     u->res[free_slot].id = name[0] ? 0 : id;
     u->res[free_slot].inst = inst;
@@ -1970,7 +1975,7 @@ int ne_kernel_service(args *a, ne_user *u, uint16_t service, uint32_t *v, int *d
         *v = service == 25 ? win_ne_guest_compact(dw(a, 4)) :
              win_ne_guest_free_space() + win_ne_guest_discardable();
 #else
-        *v = 0x00080000u;               /* host-test fallback */
+        *v = 0x00400000u;               /* host-test fallback */
 #endif
         *dword = 1;
         return 1;
@@ -1994,10 +1999,12 @@ int ne_kernel_service(args *a, ne_user *u, uint16_t service, uint32_t *v, int *d
         return 1;
     case 62:                            /* LockResource(HGLOBAL): its block's start */
         *v = (uint32_t)w(a, 4) << 16;
+        if (ne_own_handle(w(a, 4)))     /* an icon's, a cursor's */
+            *v = (uint32_t)ne_icon_lock(a, u, w(a, 4)) << 16;
         *dword = 1;
         return 1;
     case 63:                            /* FreeResource: DS or ES the block's no more */
-        if (win_ne_guest_global_free(g, w(a, 4))) {
+        if (!ne_own_handle(w(a, 4)) && win_ne_guest_global_free(g, w(a, 4))) {
             win_ne_forget_selector(a->ctx, a->cpu, w(a, 4));
             *v = 0;
         } else {
@@ -2067,6 +2074,20 @@ int ne_kernel_service(args *a, ne_user *u, uint16_t service, uint32_t *v, int *d
     case 133:                           /* GetExePtr: the module is the instance */
         *v = w(a, 4);
         return 1;
+#ifdef WINN_NE_HOST
+    case 134: case 135: {               /* GetWindowsDirectory, GetSystemDirectory(LPSTR, UINT):
+                                         * the host's name as DOS has it */
+        char dir[160];
+        UINT n = service == 134 ? GetWindowsDirectory(dir, sizeof(dir)) : GetSystemDirectory(dir, sizeof(dir));
+        for (char *p = dir; *p; p++)
+            if (*p == '/')
+                *p = '\\';
+        if (n < w(a, 4))
+            win_ne_write(c, w(a, 8), w(a, 6), dir, n + 1u);
+        *v = n;
+        return 1;
+    }
+#endif
     case 155:                           /* GetTaskDS */
         *v = dgroup(c);
         return 1;

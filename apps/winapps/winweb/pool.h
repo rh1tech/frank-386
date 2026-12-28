@@ -23,4 +23,5 @@ uint32_t pool_bytes(const pool *p);
 
 /* When there is no memory: false, it cannot make any */
 extern bool (*pool_wants)(void);
+extern uint32_t pool_short;                     /* how often there was none in the end */
 #endif

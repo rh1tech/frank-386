@@ -904,6 +904,16 @@ was reported in the captured benchmark round.
 - [x] WinWeb shows frames (`<iframe>`, `<frameset>`): pages with styles, scripts
   and a window of their own, `postMessage()` between them; the compiled code of
   a script is there once for all of them.
+- [x] White pages with "Done." in WinWeb since it has frames: after a page whose
+  script had asked for something, WinWeb dropped each next page behind its first
+  packet, as if it was the answer to that script. A page that has not come to its
+  end is called so in the status line now.
+- [x] The JavaScript engine wrote outside its blocks when the memory ended while
+  it compiled a script, which could damage the heap of WINN.
+- [x] WinWeb gives up what it keeps for later (texts, pictures, copies of pages)
+  when memory is missing. If that is not enough, it shows the page without
+  scripts, then without style sheets, and the status line says so.
+- [ ] Verify on hardware: Google's search and murmulator.ru after it.
 - [ ] Verify on hardware: frames, how much memory is left with several of them.
 - [ ] reCAPTCHA (two frames) in WinWeb has not been tried: whether it fits into
   the memory, and whether Google accepts it. Google Search asks for it after its
@@ -945,11 +955,22 @@ was reported in the captured benchmark round.
   (not only as the loading ends), the pointer's smoothness, a click made
   between two polls, sound during file reads (now by 4 KB pieces,
   `dos_set_io_service()`).
-- [ ] Try on a board: a setup program that makes its group by DDE under
-  PROG98 and under the Program Manager (Mind Games from the CD, started from
-  File Manager, that closed meanwhile); the CD-ROM as such in File Manager
-  and My Computer, no letters without a drive (needs the firmware's DOS of
-  the same version).
+- [x] A setup program that makes its group by DDE under PROG98 (Mind Games
+  from the CD, on a board); the CD-ROM as such in File Manager and My
+  Computer, no letters without a drive (needs the firmware's DOS of the same
+  version).
+- [ ] Try the same setup program under the Program Manager on a board.
+- [ ] Try Delphi 1.0 on a board: its installation (SETUP.EXE: the script
+  found, all pages, the files unpacked, the program group), DELPHI.EXE, a
+  project compiled and run, BDECFG.EXE. In the host test all of it works.
+- [ ] Delphi's own debugger (Options, Environment, Integrated debugging: on
+  by default): TOOLHELP tells no task's start, modules or end
+  (NotifyRegister), no breakpoints (InterruptRegister), no stack
+  (TaskSetCSIP, StackTraceFirst ...). Run says "Error creating process", the
+  program runs all the same; with the debugging switched off it does not.
+- [ ] Try Myst's installer on a board: "You need rights to create this
+  directory" (INT 21h 39h told "access denied" also where only the directory
+  above was missing). If it still says so, its files are needed.
 - [ ] A busy program's menu bar, scroll bars and MDI child windows still
   wait until it looks at its messages.
 - [ ] A click on a minimized program's icon does not open its system menu

@@ -32,18 +32,29 @@ static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
 /* ---------------------------------------------------------------- resources */
 
+/* a file's resource; a file without a directory is looked for as OpenFile
+ * looks for it (here, in Windows' directory, in its system one) */
+static DWORD file_resource(LPCSTR file, LPCSTR type, LPCSTR id, DWORD off, void *buf, DWORD len)
+{
+    OFSTRUCT of;
+    HFILE f = OpenFile(file, &of, OF_READ);
+    if (f != HFILE_ERROR)
+        _lclose(f);
+    return GetFileResourceN(f != HFILE_ERROR ? of.szPathName : file, type, id, off, buf, len);
+}
+
 static DWORD WINAPI GetFileResourceSize(LPCSTR file, LPCSTR type, LPCSTR id, DWORD *off)
 {
     if (off)
         *off = 0;
-    return file ? GetFileResourceN(file, type, id, 0, NULL, 0) : 0;
+    return file ? file_resource(file, type, id, 0, NULL, 0) : 0;
 }
 
 static BOOL WINAPI GetFileResource(LPCSTR file, LPCSTR type, LPCSTR id, DWORD off, DWORD len,
                                    void *buf)
 {
     (void)off;                          /* GetFileResourceSize's: always 0 */
-    return file && buf && GetFileResourceN(file, type, id, 0, buf, len) != 0;
+    return file && buf && file_resource(file, type, id, 0, buf, len) != 0;
 }
 
 /* VERSIONINFO's: the first of its type; its own length (a block may have
@@ -53,7 +64,7 @@ static DWORD WINAPI GetFileVersionInfoSize(LPCSTR file, DWORD *handle)
     uint8_t head[2];
     if (handle)
         *handle = 0;
-    DWORD n = file ? GetFileResourceN(file, MAKEINTRESOURCE(RT_VERSION_), NULL, 0, head, 2) : 0;
+    DWORD n = file ? file_resource(file, MAKEINTRESOURCE(RT_VERSION_), NULL, 0, head, 2) : 0;
     if (n >= 2 && rd16(head) <= n)
         n = rd16(head);
     return n;
@@ -63,7 +74,7 @@ static BOOL WINAPI GetFileVersionInfo(LPCSTR file, DWORD handle, DWORD len, void
 {
     (void)handle;
     return file && buf &&
-           GetFileResourceN(file, MAKEINTRESOURCE(RT_VERSION_), NULL, 0, buf, len) != 0;
+           file_resource(file, MAKEINTRESOURCE(RT_VERSION_), NULL, 0, buf, len) != 0;
 }
 
 /* ---------------------------------------------------------------- VerQueryValue */
@@ -394,7 +405,7 @@ static int ne_call(win_dll_call *c, uint16_t ordinal, uint32_t *v)
             ok = tmp && file[0] && GetFileResource(file, t, i, 0, len, tmp);
         }
         /* as much as the resource has */
-        DWORD n = ok ? GetFileResourceN(file, t, i, 0, NULL, 0) : 0;
+        DWORD n = ok ? file_resource(file, t, i, 0, NULL, 0) : 0;
         if (n > len)
             n = len;
         *v = ok && NE->write(c, buf, tmp, n);

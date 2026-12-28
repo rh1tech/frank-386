@@ -2142,12 +2142,12 @@ static int kernel32(pe_args *a, uint16_t service, uint32_t *eax)
         pe_find *f = (pe_find *)malloc(sizeof(pe_find) + 255 * sizeof(WINFIND_N));
         if (!f)
             break;
-        f->n = WinFindFilesN(spec, 0x16, f->e, 256);
+        f->n = win_file_find(spec, 0x16, f->e, 256, 1);
         f->at = 0;
         int i = f->n ? pe_new_handle(ctx, PE_H_FIND, 0, (uint32_t)(uintptr_t)f) : -1;
         if (i < 0) {
             free(f);
-            ctx->last_error = ERROR_FILE_NOT_FOUND;
+            ctx->last_error = win_file_error() == 3 ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND;
             break;
         }
         fill_find(d, &f->e[f->at++]);
@@ -2177,9 +2177,30 @@ static int kernel32(pe_args *a, uint16_t service, uint32_t *eax)
         v = 1;
         break;
     }
-    case PEF_DeleteFileA: { const char *s = pe_str(a, pe_arg(a, 0)); v = s && DeleteFileN(s); break; }
-    case PEF_CreateDirectoryA: { const char *s = pe_str(a, pe_arg(a, 0)); v = s && CreateDirectoryN(s); break; }
-    case PEF_RemoveDirectoryA: { const char *s = pe_str(a, pe_arg(a, 0)); v = s && RemoveDirectoryN(s); break; }
+    case PEF_DeleteFileA: {
+        const char *s = pe_str(a, pe_arg(a, 0));
+        v = s && DeleteFileN(s);
+        if (!v)
+            ctx->last_error = win_file_error();
+        break;
+    }
+    case PEF_CreateDirectoryA: {
+        const char *s = pe_str(a, pe_arg(a, 0));
+        v = s && CreateDirectoryN(s);
+        if (!v) {
+            ctx->last_error = win_file_error();
+            if (s && win_file_attr(s, 0, 0) >= 0)
+                ctx->last_error = ERROR_ALREADY_EXISTS;
+        }
+        break;
+    }
+    case PEF_RemoveDirectoryA: {
+        const char *s = pe_str(a, pe_arg(a, 0));
+        v = s && RemoveDirectoryN(s);
+        if (!v)
+            ctx->last_error = win_file_error();
+        break;
+    }
     case PEF_MoveFileA: {
         const char *s = pe_str(a, pe_arg(a, 0)), *d = pe_str(a, pe_arg(a, 1));
         v = s && d && MoveFileN(s, d);
