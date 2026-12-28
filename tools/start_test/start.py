@@ -104,6 +104,18 @@ for name, value in ('core0_stack_floor_runtime', floor), ('core0_stack_top_runti
 uc.mem_write(floor, UNUSED * ((top - 64 - floor) // 4))
 uc.mem_write(symbol['timer_callback'], b'\x01\x20\x70\x47')       # no sound: MOVS R0,#1; BX LR
 
+# Each entry that f16_tables() (fast32.inl) puts back for real mode is what the table begins with
+if 'fast16_protected' in symbol:
+    table = struct.unpack('<1024I', uc.mem_read(symbol['fast16_tables'], 4096))
+    for list_of in ('fast16_protected', 'fast16_protected_end'), ('fast16_own', 'fast16_own_end'):
+        begin, end = (symbol[name] for name in list_of)
+        for real, own in struct.iter_unpack('<2I', bytes(uc.mem_read(begin, end - begin))):
+            real, to = real - 0x20000000 & 0xFFFFFFFF, 0x20000000 + (real & 0x3FFFFF)
+            if to & 0x200000: to -= 0x10200000
+            for n in range((own - 0x20000000 >> 22) + 1):
+                if table[(real >> 22) + n] != to:
+                    sys.exit('%s: entry %x is %s, its table has %s' % (list_of[0], (real >> 22) + n, name_of(to), name_of(table[(real >> 22) + n])))
+
 # A disk with one FAT16 partition
 disk = bytearray((FIRST + SECTORS) * 512)
 struct.pack_into('<BBBBBBBBII', disk, 446, 0x80, 1, 1, 0, 6, 254, 63, 4, FIRST, SECTORS)

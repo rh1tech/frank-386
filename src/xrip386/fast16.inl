@@ -8,7 +8,8 @@
 #if FAST16_JIT
 #include "fast16_jit.h"
 #endif
-_Static_assert(__builtin_offsetof(CPU, flags) == 40 && __builtin_offsetof(CPU, intr) == 48,
+_Static_assert(__builtin_offsetof(CPU, flags) == 40 && __builtin_offsetof(CPU, intr) == 48 &&
+               __builtin_offsetof(CPU, i286_irq_shadow) == 1204,
                "fast16_m33.S uses these offsets");
 
 #define F16_LIMIT 0xA0000u      /* conventional memory: read and written directly */

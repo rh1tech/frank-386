@@ -10,6 +10,7 @@
  *
  *   fast16_test [programs] [seed]
  *   fast16_test --irq            interrupts between batches
+ *   fast16_test --when [programs] [seed]    one that waits comes after the instruction it comes after in XRIP
  *   fast16_test --bench=x|f      ARM instructions are counted by run.sh
  */
 #ifndef FAST16_JIT
@@ -178,10 +179,13 @@ static void port_tables(int p, uint32_t v) { (void)p; (void)v; }
 #define VGA_OUT(p, v)
 #define VGA_OUT16(p, v)
 #endif
+/* --when: OUT E1h, AL raises an IRQ */
+static unsigned raises;
+static void port_raises(int p) { if (raises && p == 0xE1) { raises--; active_cpu->intr = true; } }
 static u8 io_r8(void *o, int p) { (void)o; VGA_IN(p) port_waits(p); port_flush(p); port_pages(p); bus_note(p); return (u8)(p * 37 + 5); }
 static u16 io_r16(void *o, int p) { (void)o; VGA_IN16(p) port_waits(p); port_flush(p); port_pages(p); bus_note(p + 1); return (u16)(p * 1237 + 5); }
 static u32 io_r32(void *o, int p) { (void)o; bus_note(p + 2); return (u32)p * 0x9e3779b1u; }
-static void io_w8(void *o, int p, u8 v) { (void)o; VGA_OUT(p, v) port_waits(p); port_flush(p); port_tables(p, v); port_pages(p); bus_note(p); bus_note(v); }
+static void io_w8(void *o, int p, u8 v) { (void)o; port_raises(p); VGA_OUT(p, v) port_waits(p); port_flush(p); port_tables(p, v); port_pages(p); bus_note(p); bus_note(v); }
 static void io_w16(void *o, int p, u16 v) { (void)o; VGA_OUT16(p, v) port_waits(p); port_flush(p); port_tables(p, v); port_pages(p); bus_note(p); bus_note(v); }
 static void io_w32(void *o, int p, u32 v) { (void)o; bus_note(p); bus_note(v); }
 static int read_irq(void *o) { (void)o; return 0x60; }
@@ -694,7 +698,15 @@ static void instruction(uint16_t cs)
                 put(0x68); jump_field(3); code_len--; put(op); return;
             case 0xE4: case 0xE5: case 0xE6: case 0xE7: put(op); put((uint8_t)rnd()); return;
             case 0xCD: if (shifts) continue; put(op); put((uint8_t)rnd()); return;
-            case 0x9D: if (shifts) continue; put(0x68); put16(rnd() & 0x0ED5u); put(op); return;
+            case 0x9D:
+                if (shifts) continue;
+                put(0x68);
+#ifdef PROTECTED
+                put16(rnd() & 0x0ED5u);
+#else                                               /* now and then with TF, IOPL, NT */
+                put16(rnd() & (below(8) ? 0x0ED5u : 0x7FD5u));
+#endif
+                put(op); return;
             case 0xF4: if (below(20)) continue; put(op); return;
             default: continue;
         }
@@ -1264,6 +1276,102 @@ static int bench(bool fast, bool irqs)
     return !irqs || taken + cpu->intr == raised ? 0 : 1;
 }
 
+#ifndef PROTECTED
+/* ---- when does an IRQ come that was raised while IF was off? ----
+ * What lets it in: STI, POPF, IRET; what makes it wait: an instruction after
+ * STI and after a load of SS. Its handler notes where it came. */
+static void some(unsigned n)            /* instructions of one or two bytes */
+{
+    static const uint8_t kinds[][2] = { { 0x90 }, { 0x40 }, { 0x4B }, { 0x89, 0xC3 }, { 0x01, 0xD8 }, { 0x11, 0xD2 }, { 0x9C }, { 0x58 }, { 0x9F }, { 0x9E }, { 0xF8 }, { 0x43 } };
+    while (n--) {
+        const unsigned k = below(sizeof(kinds) / sizeof(kinds[0]));
+        put(kinds[k][0]);
+        if (kinds[k][1]) put(kinds[k][1]);
+        if (kinds[k][0] == 0x9C) put(0x58);        /* PUSHF, POP AX */
+        if (kinds[k][0] == 0x58) { code[code_len - 1] = 0x50; put(0x58); }
+    }
+}
+static int when(unsigned n, unsigned seed)
+{
+    /* CS = 510h: [0] = notes, PUSH BP; MOV BP,SP; PUSH AX; PUSH SI; MOV SI,CS:[0]; MOV AX,[BP+2]; MOV CS:[SI+100h],AX;
+     * MOV AX,[BP+6]; MOV CS:[SI+102h],AX; ADD WORD CS:[0],4; MOV AL,20h; OUT E1h,AL; POP SI; POP AX; POP BP; IRET */
+    static const uint8_t handler[] = { 0, 0, 0x55, 0x8B, 0xEC, 0x50, 0x56, 0x2E, 0x8B, 0x36, 0, 0, 0x8B, 0x46, 2, 0x2E, 0x89, 0x84, 0, 1,
+        0x8B, 0x46, 6, 0x2E, 0x89, 0x84, 2, 1, 0x2E, 0x83, 6, 0, 0, 4, 0xB0, 0x20, 0xE6, 0xE1, 0x5E, 0x58, 0x5D, 0xCF };
+    /* INT 1: PUSH BP; MOV BP,SP; AND WORD [BP+6],FEFFh; POP BP; INC WORD CS:[F0h]; IRET */
+    static const uint8_t trap[] = { 0x55, 0x8B, 0xEC, 0x81, 0x66, 6, 0xFF, 0xFE, 0x5D, 0x2E, 0xFF, 6, 0xF0, 0, 0xCF };
+    unsigned bad = 0, taken = 0;
+    unsigned long in_loop = 0;
+    for (unsigned k = 0; k < n && bad < 5; ++k) {
+        rng = (seed + k) * 2654435761u + 1u;
+        for (int j = 0; j < 4; ++j) rnd();
+        code_len = 0;
+        put(0xB9); put16(1 + below(6));         /* MOV CX: so many rounds */
+        const unsigned start = code_len;
+        for (unsigned parts = 1 + below(5); parts--;) {
+            put(0xFA);
+            some(below(4));
+            put(0xE6); put(0xE1);
+            some(below(3) ? below(4) : below(40));
+            const uint16_t popped = (uint16_t)((rnd() & 0x0CD5u) | (below(6) ? 0x202u : 2u) | (below(6) ? 0u : rnd() & 0x7100u));
+            switch (below(9)) {
+                case 0: case 1: put(0xFB); break;                       /* STI */
+                case 2: case 3: put(0x68); put16(popped); if (!below(3)) put(0x2E); put(0x9D); break;   /* POPF */
+                case 4:                                                 /* IRET */
+                    put(0x68); put16(popped); put(0x0E); put(0x68); put16(0x100u + code_len + 3u); put(0xCF); break;
+                case 5: put(0x8C); put(0xD0); put(0xFB); put(0x8E); put(0xD0); break;   /* MOV AX,SS; STI; MOV SS,AX */
+                case 6: put(0x16); put(0xFB); put(0x17); break;         /* PUSH SS; STI; POP SS */
+                case 7: put(0xFB); put(0x2E); put(0xA1); put16(0x100); break;   /* STI; MOV AX,CS:[100h] */
+                default: put(0xFB); put(0xFA); break;                   /* STI; CLI: only one of them */
+            }
+            some(below(5));
+        }
+        put(0x49); put(0x0F); put(0x85); put16(start - (code_len + 2u));        /* DEC CX; JNZ start */
+        put(0xFA); put(0xE6); put(0xE1); put(0xFB); put(0xF4);          /* CLI; OUT; STI; HLT: it ends the HLT */
+        put(0xFA); put(0xF4);
+        struct state t = {0}, x = {0}, f = {0};
+        for (int j = 0; j < 6; ++j) { t.seg[j] = 0x1000; t.base[j] = 0x10000; }
+        t.seg[regss] = 0x2000; t.base[regss] = 0x20000;
+        t.ip = 0x100; t.gpr[4] = 0x8000; t.flags = 0x202;
+        for (int fast = 0; fast < 2; ++fast) {
+            memset(ram + 0x5100, 0, 0x4000);
+            memset(ram + 0x27000, 0, 0x1000);
+            memcpy(ram + 0x5100, handler, sizeof(handler));
+            memcpy(ram + 0x5160, trap, sizeof(trap));
+            memcpy(ram + 4 * 0x60, (const uint8_t[]){ 2, 0, 0x10, 0x05 }, 4);
+            memcpy(ram + 4, (const uint8_t[]){ 0x60, 0, 0x10, 0x05 }, 4);
+            memcpy(ram + 0x10100, code, code_len);
+#if FAST16_JIT
+            jit16_flush();
+#endif
+            set(&t);
+            raises = 40 + 60u * (k & 1u);
+            cpu->intr = false;
+            for (unsigned steps = 0; (!halted || (cpu->intr && ifl)) && steps < 20000; ++steps) {
+                if (fast) run_guest(1 + below(200));
+                else run_instructions(1);
+            }
+            get(fast ? &f : &x);
+            (fast ? &f : &x)->steps = cpu->intr;
+            if (!fast) memcpy(after, ram + 0x5100, 0x4000), memcpy(after + 0x4000, ram + 0x27000, 0x1000);
+        }
+        taken += (after[0] | after[1] << 8) / 4u;
+        if (memcmp(&x, &f, sizeof(x)) || memcmp(after, ram + 0x5100, 0x4000) || memcmp(after + 0x4000, ram + 0x27000, 0x1000)) {
+            bad++;
+            printf("when: program %u differs\n", seed + k);
+            for (unsigned j = 0; j < code_len; ++j) printf("%02x%s", code[j], j + 1u < code_len ? " " : "\n");
+            show("xrip", &x); show("fast", &f);
+            for (unsigned j = 0; j < 4u; ++j)
+                printf("  IRQ %u: at %02x%02x, %02x%02x\n", j, after[0x101 + 4 * j], after[0x100 + 4 * j], ram[0x5201 + 4 * j], ram[0x5200 + 4 * j]);
+        }
+    }
+    raises = 0;
+    cpu->intr = false;
+    in_loop = fast16_retired;
+    printf("when: %u programs, %u differ; %u IRQs, %lu instructions in the loop\n", n, bad, taken, in_loop);
+    return bad != 0;
+}
+#endif
+
 #include <signal.h>
 #include <ucontext.h>
 static void crashed(int number, siginfo_t *info, void *context)
@@ -1306,6 +1414,10 @@ int main(int argc, char **argv)
 #endif
     if (argc > 1 && !strcmp(argv[1], "--irq"))
         return bench(true, true);
+#ifndef PROTECTED
+    if (argc > 1 && !strcmp(argv[1], "--when"))
+        return when(argc > 2 ? (unsigned)atoi(argv[2]) : 3000, argc > 3 ? (unsigned)atoi(argv[3]) : 1);
+#endif
     if (argc > 1 && !strncmp(argv[1], "--bench", 7)) {
         return bench(argv[1][7] == '=' && argv[1][8] == 'f', false);
     }

@@ -47,6 +47,7 @@
 /* CPU */
 #define C_FLAGS   40
 #define C_INTR    48
+#define C_SHADOW  1204          /* IRQs wait for one more instruction */
 #define C_AX 0
 #define C_CX 4
 #define C_DX 8
@@ -831,6 +832,9 @@ fast16_run:
     adds    r1, r1, r8
     str     r1, [RS, #S_LEFT]
     mov     r8, #0
+#if HAS_COLD
+    strb    r8, [r5, #C_SHADOW]
+#endif
     ble     .Lleave
 #else
     mov     r8, #0
@@ -1411,7 +1415,7 @@ fast16_run:
     movs    r2, #0x39           /* ES DS FS GS */
     lsrs    r2, r2, r3
     lsls    r2, r2, #31
-    beq.w   .Lfallback_m
+    beq.w   .Lx_8e
     RD16    r12, r3
     GREG    r1
     b       .Lload_seg
@@ -1420,7 +1424,7 @@ fast16_run:
     movs    r2, #0x39
     lsrs    r2, r2, r3
     lsls    r2, r2, #31
-    beq.w   .Lfallback_m
+    beq.w   .Lx_8e
     EREG    r2
     ldrh    r12, [r5, r2, lsl #2]
     mov     r1, r3
@@ -1462,6 +1466,49 @@ fast16_run:
     POPV     r12
     movs    r1, #3
     b       .Lload_seg
+#if HAS_COLD
+.Lx_8e:
+    ldr.w   pc, 1f
+    .balign 4
+1:  .word   .Lcold_8e + 1
+    COLD
+.Lcold_8e:                      /* a load of SS (or nothing) */
+    cmp     r3, #2
+    it      eq
+    cmpeq   r8, #1              /* (not the last of a batch, and no prefix) */
+    GO      fallback_m, blo
+    cmp     r3, #2
+    GO      fallback_m, bne
+    cmp     r1, #0xC0
+    bhs     1f
+    RD16    r12, r3
+    b       .Lload_ss
+1:  EREG    r2
+    ldrh    r12, [r5, r2, lsl #2]
+    b       .Lload_ss
+.Lo_pop_ss:
+    cmp     r8, #0
+    GO      fallback, beq
+    POPV    r12
+.Lload_ss:                      /* (in real mode) */
+    ldr     r3, [RS, #S_SEGREGS]
+    strh    r12, [r3, #4]
+    lsl     r10, r12, #4
+    str     r10, [r6, #S_SS]
+    str     r10, [RS, #S_STACK]
+.Lshadow:                       /* one more instruction before a look at the IRQs */
+    ldr     r1, [RS, #S_LEFT]
+    add     r1, r1, r8
+    subs    r1, r1, #1
+    str     r1, [RS, #S_LEFT]
+    mov     r8, #1
+    strb    r8, [r5, #C_SHADOW]
+    NEXT
+    HOT
+#else
+.set .Lx_8e, .Lfallback_m
+.set .Lo_pop_ss, .Lfallback
+#endif
 
 .Lm_c6:
     tst     r1, #0x38
@@ -1586,6 +1633,114 @@ fast16_run:
     POPV     r12
     strh    r12, [r5, #C_BP]
     NEXT
+#if HAS_COLD
+    COLD
+.Lo_pusha:                      /* AX CX DX BX, SP as it was, BP SI DI */
+    ldrh    r12, [r5, #C_SP]
+    push    {r4, r12}
+    movs    r4, #C_AX
+1:  ldrh    r2, [r5, r4]
+    cmp     r4, #C_SP
+    it      eq
+    ldreq   r2, [sp, #4]
+    PUSH2
+    adds    r4, r4, #4
+    cmp     r4, #C_DI
+    bls     1b
+    pop     {r4, r12}
+    NEXT
+.Lo_popa:                       /* (not SP) */
+    push    {r4, r12}
+    movs    r4, #C_DI
+1:  POPV    r12
+    cmp     r4, #C_SP
+    it      ne
+    strhne  r12, [r5, r4]
+    subs    r4, r4, #4
+    bpl     1b
+    pop     {r4, r12}
+    NEXT
+.Lo_pushf:
+    GO      flags_out, bl       /* (EFLAGS stay in r0) */
+    add     lr, r7, #T_EA
+    movw    r2, #0x7FD5
+    ands    r2, r2, r0
+    orr     r2, r2, #2
+    GO      push2
+.Lo_lahf:
+    GO      flags_out, bl
+    and     r0, r0, #0xD5
+    orr     r0, r0, #2
+    strb    r0, [r5, #C_AX + 1]
+    add     lr, r7, #T_EA
+    NEXT
+.Lo_sahf:
+    GO      flags_out, bl
+    ldrb    r1, [r5, #C_AX + 1]
+    bic     r0, r0, #0xD5
+    and     r1, r1, #0xD5
+    orrs    r0, r0, r1
+    str     r0, [r5, #C_FLAGS]
+    GO      flags_in, bl
+    add     lr, r7, #T_EA
+    NEXT
+/* The flags r12. NE: XRIP must do it (TF, IOPL and NT; and what has a prefix,
+ * which ends without a look at the IRQs) */
+.Lnew_flags:
+    ldr     r3, [RS, #S_OVR]
+    ldr     r2, [r5, #C_FLAGS]
+    cbnz    r3, 2f
+    eor     r1, r2, r12
+    tst     r1, #0x7100
+    bne     2f
+    movw    r3, #0x7FD5
+    ands    r1, r1, r3
+    eors    r2, r2, r1
+    str     r2, [r5, #C_FLAGS]
+    ands    r1, r1, r2
+    lsls    r1, r1, #22         /* IF, and it was off: IRQs may wait */
+    bpl     1f
+    ldr     r1, [RS, #S_LEFT]
+    add     r1, r1, r8
+    str     r1, [RS, #S_LEFT]
+    mov     r8, #0
+1:  movs    r3, #0
+    strb    r3, [r6, #S_FLAGSOP]
+    push    {r3, lr}
+    GO      flags_in, bl
+    pop     {r3, lr}
+    cmp     r3, r3
+2:  bx      lr
+.Lo_popf:
+    ldrh    r0, [r5, #C_SP]
+    ldr     r3, [RS, #S_STACK]
+    add     r0, r0, r3
+    RD16    r12, r3
+    bl      .Lnew_flags
+    GO      fallback, bne
+    add     lr, r7, #T_EA
+    ldrh    r0, [r5, #C_SP]
+    adds    r0, r0, #2
+    strh    r0, [r5, #C_SP]
+    NEXT
+.Lo_iret:                       /* (in real mode) */
+    ldrh    r0, [r5, #C_SP]
+    ldr     r3, [RS, #S_STACK]
+    adds    r0, r0, #4
+    uxth    r0, r0
+    add     r0, r0, r3
+    RD16    r12, r3
+    bl      .Lnew_flags
+    GO      fallback, bne
+    add     lr, r7, #T_EA
+    movs    r2, #2
+    GO      retf_more
+    HOT
+#else
+.irp n, pusha, popa, pushf, popf, lahf, sahf, iret
+.set .Lo_\n, .Lfallback
+.endr
+#endif
 
 /* ---- INC, DEC: CF stays ---- */
 .macro INCDEC op, bits
@@ -1761,6 +1916,7 @@ fast16_run:
     b       1f
 .Lo_retf:
     movs    r2, #0
+.Lretf_more:                    /* and r2 bytes */
 1:  POPV     r12                 /* IP */
     ldrh    r1, [r5, #C_SP]
     ldr     r0, [RS, #S_STACK]
@@ -2270,11 +2426,23 @@ fast16_run:
     bic     r3, r3, #0x200
     str     r3, [r5, #C_FLAGS]
     NEXT_
-.Lo_sti:                        /* setting IF has an interrupt shadow: XRIP's */
+    COLD
+.Lo_sti:                        /* setting IF has an interrupt shadow */
     ldr     r3, [r5, #C_FLAGS]
     tst     r3, #0x200
+#if HAS_COLD
+    bne     1f
+    cmp     r8, #0
+    GO      fallback, beq
+    orr     r3, r3, #0x200
+    str     r3, [r5, #C_FLAGS]
+    b       .Lshadow
+1:  NEXT_
+#else
     beq.w   .Lfallback
     NEXT_
+#endif
+    HOT
 .Lo_cld:
     ldr     r3, [r5, #C_FLAGS]
     bic     r3, r3, #0x400
@@ -4524,7 +4692,7 @@ f16p_datas:
     .size fast16_run, . - fast16_run
 #if HAS_COLD
     COLD
-    .irp    to, next, read8, read16, write8, write16, taken, fallback_m, call_near, goto_seen, push2, new_cs, flags_out, flags_in
+    .irp    to, next, read8, read16, write8, write16, taken, fallback, fallback_m, call_near, goto_seen, push2, retf_more, new_cs, flags_out, flags_in
     .balign 4
 .Lcold_\to:
     ldr.w   pc, 1f
@@ -4575,7 +4743,7 @@ fast16_tables:
     .elseif \n == 1
     T       o_push_cs, o_0f
     .elseif \n == 2
-    T       o_push_ss, F
+    T       o_push_ss, o_pop_ss
     .elseif \n == 3
     T       o_push_ds, o_pop_ds
     .elseif \n == 4
@@ -4592,20 +4760,21 @@ fast16_tables:
          TN 8, o_dec
 /* 50 */ TN 8, o_push
          TN 8, o_pop
-/* 60 */ TN 8, F
+/* 60 */ T  o_pusha, o_popa
+         TN 6, F
          T  o_push_iv, M, o_push_ib, M, F, F, F, F
 /* 70 */ T  o_jo, o_jno, o_jb, o_jnb, o_jz, o_jnz, o_jbe, o_ja
          T  o_js, o_jns, o_jp, o_jp, o_jl, o_jge, o_jle, o_jg
 /* 80 */ TN 16, M
 /* 90 */ T  o_nop
          TN 7, o_xchg_ax
-         T  o_cbw, o_cwd, o_callf, F, F, F, F, F
+         T  o_cbw, o_cwd, o_callf, F, o_pushf, o_popf, o_sahf, o_lahf
 /* A0 */ T  o_a0, o_a1, o_a2, o_a3, o_movsb, o_movsw, o_string, o_string
          T  o_a8, o_a9, o_stosb, o_stosw, o_lodsb, o_lodsw, o_string, o_string
 /* B0 */ TN 8, o_mov_r8
          TN 8, o_mov_r16
 /* C0 */ T  M, M, o_ret_iw, o_ret, M, M, M, M
-         T  o_enter, o_leave, o_retf_iw, o_retf, F, F, F, F
+         T  o_enter, o_leave, o_retf_iw, o_retf, F, F, F, o_iret
 /* D0 */ T  M, M, M, M, F, F, F, o_xlat
          TN 8, F
 /* E0 */ T  o_loopz, o_loopz, o_loop, o_jcxz, o_in_ib, o_in_ib, o_out_ib, o_out_ib
@@ -4673,9 +4842,18 @@ fast16p_pages:
 /* What f16_tables() changes for protected mode: { real, protected }. The bits
  * 22 to 31, which all these addresses have in common, have the entry, and how
  * many more there are like it. From fast16_io on: without the I/O privilege
- * there */
-.macro P at, real, protected, more=0
-    .word   .L\real + 1 + ((\at) << 22), \protected + (\more << 22)
+ * there. PC: the one of real mode is in the cold part, in flash; bit 21 says
+ * so. */
+#if HAS_COLD && defined(__ARM_ARCH_8M_MAIN__)
+#define IN_FLASH  0x10200000
+#else
+#define IN_FLASH  0
+#endif
+.macro P at, real, protected, more=0, where=0
+    .word   .L\real + 1 + ((\at) << 22) + \where, \protected + (\more << 22)
+.endm
+.macro PC at, real, protected
+    P       \at, \real, \protected, 0, IN_FLASH
 .endm
     .section .rodata.fast16_protected, "a", %progbits
     .balign 4
@@ -4683,7 +4861,8 @@ fast16p_pages:
     .type fast16_protected, %object
 fast16_protected:
     P       0x07, o_pop_es, f16_protected_op
-    P       0x17, F, f16_protected_op
+    PC      0x17, o_pop_ss, f16_protected_op
+    PC      0xCF, o_iret, .Lfallback + 1
     P       0x1F, o_pop_ds, f16_protected_op
     P       0x9A, o_callf, f16_protected_op
     P       0xCA, o_retf_iw, f16_protected_op
@@ -4711,8 +4890,9 @@ fast16_io:
     P       \n + 8, o_in_dx, .Lfallback + 1
     P       \n + 10, o_out_dx, .Lfallback + 1
 .endr
+    PC      0x9D, o_popf, .Lfallback + 1
     P       0xFA, o_cli, .Lfallback + 1
-    P       0xFB, o_sti, .Lfallback + 1
+    PC      0xFB, o_sti, .Lfallback + 1
 fast16_protected_end:
     .size fast16_protected, . - fast16_protected
 /* and with the variant of fast32 for this (fast32_16) on top of the first part */
@@ -4731,8 +4911,8 @@ fast16_own:
     P       T_MEM / 4 + 0xC5, m_c5, f16_fast_lfp
     P       T_MEM / 4 + 0xFF, m_ff, f16_fast_ff
     P       0x9B, F, f16_fast_wait
-    P       0x9E, F, f16_fast_ahf
-    P       0x9F, F, f16_fast_ahf
+    PC      0x9E, o_sahf, f16_fast_ahf
+    PC      0x9F, o_lahf, f16_fast_ahf
     P       0xD8, F, .Lo_modrm + 1, 7
     P       T_REG / 4 + 0xD8, F, f16_fast_x87_r, 7
     P       T_MEM / 4 + 0xD8, F, f16_fast_x87_m, 7

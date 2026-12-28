@@ -155,7 +155,11 @@ static __attribute__((always_inline)) inline void f16_entries(const f16_entry_t 
     const uint32_t from = (uint32_t)(uintptr_t)fast16_tables & ~0x3FFFFFu;      /* (the place of the entry is above that) */
     for (; e != end; ++e) {
         const uint32_t real = e->real - from, other = e->own - from;
-        for (uint32_t n = 0; n <= other >> 22; ++n) fast16_tables[(real >> 22) + n] = from + ((own ? other : real) & 0x3FFFFFu);
+        uint32_t to = from + ((own ? other : real) & 0x3FFFFFu);
+#if defined(__ARM_ARCH_8M_MAIN__)
+        if (to & 0x200000u) to -= 0x10200000u;          /* (IN_FLASH) */
+#endif
+        for (uint32_t n = 0; n <= other >> 22; ++n) fast16_tables[(real >> 22) + n] = to;
     }
 }
 static __attribute__((noinline)) void f16_tables(uint8_t what)

@@ -90,7 +90,7 @@ if [[ "${1:-}" == --bench ]]; then
     python3 -I count.py "$out" f
     exit
 fi
-[[ "$out" == *-jit32 || "$out" == *-frames || "$out" == *-protected || "$out" == *-display ]] || qemu-arm "$out" --irq
+[[ "$out" == *-jit32 || "$out" == *-frames || "$out" == *-protected || "$out" == *-display ]] || { qemu-arm "$out" --irq; qemu-arm "$out" --when 3000 "${2:-1}"; }
 pids=()
 for k in $(seq "$(nproc)"); do
     [[ "$out" != *-display ]] || {          # one of them with the least memory
