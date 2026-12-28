@@ -55,6 +55,7 @@ static bool paging_table_right(void)
 #endif
         const bool cold = cache_state[slot] & SLOT_COLD;
         if (cold && (page == INVALID_PAGE || (cache_state[slot] & SLOT_PINNED) || *page_entry(page) == slot + 1u)) return false;
+        if ((cache_state[slot] & SLOT_PASSED) && !cold) return false;
         if (low && !cold) want[page] = (uint8_t)(slot + 1u);
         /* what differs from the file is to be written */
         if (page != INVALID_PAGE && !slot_dirty(slot) && !(cache_state[slot] & SLOT_PINNED) &&
@@ -62,6 +63,7 @@ static bool paging_table_right(void)
     }
     for (uint32_t page = 0; fast && page < EGA128_LOW_PAGES; ++page)
         if (fast->delta[page] != (want[page] ? (uint32_t)(uintptr_t)ega128_map.cache + (want[page] - page) * EGA128_PAGE_SIZE : 0)) return false;
+    if (dirty_passed < PASSED_MIN || dirty_passed > PASSED_MAX) return false;
     return !memcmp(want, ega128_map.slot, sizeof(want));
 }
 
@@ -173,6 +175,41 @@ static int paging_pages(unsigned steps, uint32_t (*rnd)(void))
     free(plain);
     active = false;
     return !same;
+}
+
+/* How many dirty pages are passed follows the program (dirty_passed): many
+ * for one that writes the same pages in every round through more than the
+ * cache holds, few for one that would find most of its pages if they stayed. */
+static int paging_replacement(uint32_t (*rnd)(void))
+{
+    unsigned long reads[2], writes[2];
+    uint32_t passed[2];
+    for (int fits = 0; fits < 2; ++fits) {
+        paging_start(192);
+        const uint32_t at = 0x200000u;
+        uint32_t top = 0;
+        for (unsigned round = 0; round < 400; ++round) {
+            if (round == 100) { page_reads = page_writes = 0; top = 0; }
+            for (uint32_t k = 0; k < 400; ++k) {
+                const uint32_t page = fits ? rnd() % 200u : k;
+                const bool write = fits ? !(rnd() % 8u) : k % 5u == 0;
+                if (write) ega128_mem_write8(at + page * EGA128_PAGE_SIZE, (uint8_t)round);
+                else (void)ega128_mem_read8(at + page * EGA128_PAGE_SIZE);
+                if (!fits && k % 5u == 4u)      /* (what is used all the time) */
+                    ega128_mem_write8(at + (400u + rnd() % 60u) * EGA128_PAGE_SIZE, (uint8_t)k);
+            }
+            if (dirty_passed > top) top = dirty_passed;
+        }
+        reads[fits] = page_reads;
+        writes[fits] = page_writes;
+        passed[fits] = top;
+        if (!paging_table_right() || !ega128_paging_flush()) passed[0] = 0;
+        active = false;
+    }
+    const bool right = passed[0] == PASSED_MAX && passed[1] < PASSED_MIN + 32u;
+    printf("replacement: %lu read, %lu written, up to %u passed; one that nearly fits: %lu, %lu, %u%s\n", reads[0], writes[0], passed[0] / 32u,
+        reads[1], writes[1], passed[1] / 32u, right ? "" : ", not as it should be");
+    return !right;
 }
 
 /* Linear video memory (mode 13h) or a device that is a log of accesses */

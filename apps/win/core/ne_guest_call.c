@@ -1011,6 +1011,12 @@ static int global_service(args *a, ne_user *u, uint16_t service, uint32_t *v, in
             return 1;                   /* reloading: Word for Windows 1.0 discards its */
         }                               /* code segments so) */
         *v = !a->bad && win_ne_guest_global_realloc(g, h, dw(a, 6), a->ctx->read) ? h : 0;
+        if (!*v && !a->bad && (w(a, 4) & 2u) &&     /* the selectors behind it are taken */
+            (*v = win_ne_guest_global_moved(g, h, dw(a, 6), a->ctx->read)) != 0 &&
+            win_ne_guest_global_free(g, h)) {
+            win_ne_forget_selector(a->ctx, a->cpu, h);
+            heap_gone(u, h);
+        }
         if (!*v && !a->bad)
             ne_memory_failure_note(g, "GlobalReAlloc", dw(a, 6), w(a, 4), h);
         return 1;
@@ -1090,7 +1096,9 @@ static uint16_t create_size(const CREATESTRUCT *cs)
 
 static void create_to_guest(ne_user *u, const CREATESTRUCT *cs, uint32_t far, uint8_t *g)
 {
-    wr32(g, (uint32_t)(uintptr_t)cs->lpCreateParams);
+    /* an MDI child's: the program's own MDICREATESTRUCT, not its copy */
+    wr32(g, u->mdi && cs->lpCreateParams == u->mdi ? u->mdi_far
+                                                   : (uint32_t)(uintptr_t)cs->lpCreateParams);
     wr16(g + 4, cs->hInstance == (HINSTANCE)u->task ? dgroup_sel(u->ctx) : (uint16_t)cs->hInstance);
     wr16(g + 6, (uint16_t)cs->hMenu);
     wr16(g + 8, (uint16_t)cs->hwndParent);
@@ -1327,6 +1335,14 @@ LRESULT ne_defproc(args *a, ne_user *u, LRESULT (WINAPI *fn)(HWND, UINT, WPARAM,
     return r;
 }
 
+/* DefFrameProc as one of those: its MDI client given beside, taken at once */
+static HWND frame_client;
+
+static LRESULT WINAPI frame_defproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    return DefFrameProc(h, frame_client, msg, wp, lp);
+}
+
 /* Win16 values (WM_USER + n) of the control messages with pointers */
 enum {
     EM_GETRECT_ = 0x402, EM_SETRECT_ = 0x403, EM_REPLACESEL_ = 0x412, EM_GETLINE_ = 0x414,
@@ -1412,7 +1428,16 @@ static uint32_t send_mdi_create(args *a, ne_user *u, WNDPROC native, HWND h, WPA
             return 0;
         child.szTitle = title;
     }
-    return a->bad ? 0 : msg_to(native, h, WM_MDICREATE, wp, (LPARAM)(uintptr_t)&child);
+    if (a->bad)
+        return 0;
+    const void *const outer = u->mdi;   /* a child made in another's WM_CREATE */
+    const uint32_t outer_far = u->mdi_far;
+    u->mdi = &child;
+    u->mdi_far = lp;
+    const uint32_t r = msg_to(native, h, WM_MDICREATE, wp, (LPARAM)(uintptr_t)&child);
+    u->mdi = outer;
+    u->mdi_far = outer_far;
+    return r;
 }
 
 static int subclassed(ne_user *u, HWND h)
@@ -2639,6 +2664,60 @@ static int hook_service(args *a, ne_user *u, uint16_t service, uint32_t *v, int 
     return 0;
 }
 
+/* What ne_call hands to functions of their own has the larger buffers: it is
+ * on the stack once for each procedure of the program's in another's call
+ * (a chain of CallWindowProc: WinBench 96 has sixteen) */
+
+/* WinHelp(HWND, LPCSTR, UINT, DWORD): a string or a MULTIKEYHELP of the
+ * program's for some */
+static __attribute__((noinline)) int win_help(args *a, uint32_t *v)
+{
+    char file[144], text[256];
+    UINT cmd = w(a, 8);
+    uint32_t data = dw(a, 4);
+    file[0] = text[0] = 0;
+    if (dw(a, 10))
+        str(a, dw(a, 10), file, sizeof(file));
+    if ((cmd == HELP_KEY || cmd == HELP_PARTIALKEY || cmd == HELP_COMMAND ||
+         cmd == HELP_MULTIKEY) && data) {
+        if (cmd == HELP_MULTIKEY) {
+            uint8_t mk[3 + sizeof(text)];
+            memset(mk, 0, sizeof(mk));
+            str(a, data + 3, (char *)mk + 3, sizeof(text));
+            memcpy(text, mk, sizeof(text));
+            text[sizeof(text) - 1] = 0;
+        } else {
+            str(a, data, text, sizeof(text));
+        }
+        data = (uint32_t)(uintptr_t)text;
+    }
+    *v = !a->bad && WinHelp(w(a, 14), file, cmd, data);
+    return 1;
+}
+
+/* GetObject(HGDIOBJ, int, LPVOID) */
+static __attribute__((noinline)) int get_object(args *a, uint32_t *v)
+{
+    uint32_t p = dw(a, 4);
+    int size = (int16_t)w(a, 8);
+    HGDIOBJ h = w(a, 10);
+    union { LOGBRUSH b; LOGFONT f; LOGPEN p; BITMAP m; uint8_t raw[64]; } l;
+    memset(&l, 0, sizeof(l));
+    int n = GetObject(h, sizeof(l), &l);
+    const char *fmt = n == (int)sizeof(LOGPEN) ? F_LOGPEN : n == (int)sizeof(LOGBRUSH) ? F_LOGBRUSH :
+                      n == (int)sizeof(LOGFONT) ? F_LOGFONT : n == (int)sizeof(BITMAP) ? F_BITMAP : NULL;
+    if (!fmt || !p)
+        return 1;
+    uint8_t g[64];
+    uint32_t gs = guest_size(fmt);
+    pack(fmt, g, l.raw, 0);
+    if (size > (int)gs)
+        size = (int)gs;
+    if (size > 0 && wr(a, p, g, (uint32_t)size))
+        *v = (uint16_t)size;
+    return 1;
+}
+
 int ne_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
 {
     win_ne_guest_api_context *c = a->ctx;
@@ -2678,30 +2757,8 @@ int ne_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
          * do not abort applications that probe WNetGetCaps(0xffff). */
         *v = 0;
         return 1;
-    case 0x10ab: {                      /* WinHelp(HWND, LPCSTR, UINT, DWORD): a string or a
-                                         * MULTIKEYHELP of the program's for some */
-        char file[144], text[256];
-        UINT cmd = w(a, 8);
-        uint32_t data = dw(a, 4);
-        file[0] = text[0] = 0;
-        if (dw(a, 10))
-            str(a, dw(a, 10), file, sizeof(file));
-        if ((cmd == HELP_KEY || cmd == HELP_PARTIALKEY || cmd == HELP_COMMAND ||
-             cmd == HELP_MULTIKEY) && data) {
-            if (cmd == HELP_MULTIKEY) {
-                uint8_t mk[3 + sizeof(text)];
-                memset(mk, 0, sizeof(mk));
-                str(a, data + 3, (char *)mk + 3, sizeof(text));
-                memcpy(text, mk, sizeof(text));
-                text[sizeof(text) - 1] = 0;
-            } else {
-                str(a, data, text, sizeof(text));
-            }
-            data = (uint32_t)(uintptr_t)text;
-        }
-        *v = !a->bad && WinHelp(w(a, 14), file, cmd, data);
-        return 1;
-    }
+    case 0x10ab:
+        return win_help(a, v);
     case 0x11b5: case 0x11b6: case 0x11af: case 0x11b0:
         return call_strings(a, service, v, dword);
     case 0x100a: {                      /* SetTimer(HWND, UINT, UINT, TIMERPROC) */
@@ -2800,21 +2857,11 @@ int ne_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
         *v = (uint32_t)ne_defproc(a, u, DefMDIChildProc, w(a, 12), w(a, 10), w(a, 8), dw(a, 4));
         *dword = 1;
         return 1;
-    case 0x11bd: {                      /* DefFrameProc(HWND, HWND, UINT, WPARAM, LPARAM) */
-        HWND frame = w(a, 14), client = w(a, 12);
-        UINT msg = w(a, 10);
-        WPARAM wp = w(a, 8);
-        uint32_t lp = dw(a, 4);
-        int lent;
-        char text[160];
-        LPARAM l = defproc_lparam(a, u, msg, lp, &lent, text, sizeof(text));
-        if (!a->bad) {
-            *v = (uint32_t)DefFrameProc(frame, client, msg, wp, l);
-            lp_back(a, u, msg, lp, lent);
-        }
+    case 0x11bd:                        /* DefFrameProc(HWND, HWND, UINT, WPARAM, LPARAM) */
+        frame_client = w(a, 12);
+        *v = (uint32_t)ne_defproc(a, u, frame_defproc, w(a, 14), w(a, 10), w(a, 8), dw(a, 4));
         *dword = 1;
         return 1;
-    }
     case 0x107a: {                      /* CallWindowProc(proc, HWND, UINT, WPARAM, LPARAM) */
         uint32_t proc = dw(a, 14), lp = dw(a, 4);
         HWND h = w(a, 12);
@@ -2979,26 +3026,8 @@ int ne_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
             *v = CreatePenIndirect(&l.p);
         return 1;
     }
-    case 0x3052: {                      /* GetObject(HGDIOBJ, int, LPVOID) */
-        uint32_t p = dw(a, 4);
-        int size = (int16_t)w(a, 8);
-        HGDIOBJ h = w(a, 10);
-        union { LOGBRUSH b; LOGFONT f; LOGPEN p; BITMAP m; uint8_t raw[64]; } l;
-        memset(&l, 0, sizeof(l));
-        int n = GetObject(h, sizeof(l), &l);
-        const char *fmt = n == (int)sizeof(LOGPEN) ? F_LOGPEN : n == (int)sizeof(LOGBRUSH) ? F_LOGBRUSH :
-                          n == (int)sizeof(LOGFONT) ? F_LOGFONT : n == (int)sizeof(BITMAP) ? F_BITMAP : NULL;
-        if (!fmt || !p)
-            return 1;
-        uint8_t g[64];
-        uint32_t gs = guest_size(fmt);
-        pack(fmt, g, l.raw, 0);
-        if (size > (int)gs)
-            size = (int)gs;
-        if (size > 0 && wr(a, p, g, (uint32_t)size))
-            *v = (uint16_t)size;
-        return 1;
-    }
+    case 0x3052:
+        return get_object(a, v);
     case 0x3068: {                      /* GDI.104 RectVisibleOld(HDC, const RECT FAR *) */
         RECT rc;
         uint32_t rect = dw(a, 4);

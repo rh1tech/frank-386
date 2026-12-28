@@ -3,13 +3,16 @@
  * its own, and memory for the programs' segments: extended memory first
  * (as WINN's heap above the HMA has it on the target; WINN_EXT_KB, decimal,
  * at most: 0 none, without it all 8M of it), then DOS memory blocks. */
+#define _DEFAULT_SOURCE                 /* clock_gettime, with -std=c11 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include "dos-api.h"
 #include "dos_guest_ptr.h"
 #include "../../core/ne_guest.h"
+#include "../../core/ne_guest_api.h"
 #include "ne_pool.h"
 
 CPU *cpu_new(int gen, CPU_CB **cb);
@@ -19,6 +22,41 @@ CPU *cpu_new(int gen, CPU_CB **cb);
 #endif
 
 static PC pc;
+
+/* The ports a program may ask (its IN and OUT, ne_guest_api.c): the timer's
+ * channel 2 (its count, down at 1.193182 MHz from 65536), VGA's status (the
+ * retraces, 70 a second; one that waits for them counts the BIOS's ticks,
+ * 0040:006C, too); the others FFh */
+static uint32_t microseconds(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint32_t)t.tv_sec * 1000000u + (uint32_t)t.tv_nsec / 1000u;
+}
+
+static u8 port_in(void *io, int port)
+{
+    static int high;
+    static uint16_t count;
+    (void)io;
+    if (port == 0x42) {
+        if (!high)
+            count = (uint16_t)-(uint32_t)((uint64_t)microseconds() * 1193182u / 1000000u);
+        high = !high;
+        return (u8)(high ? count : count >> 8);
+    }
+    if (port == 0x3da) {
+        const uint32_t us = microseconds(), ticks = us / 54925u;
+        memcpy(X86RUN_RAM + 0x46c, &ticks, sizeof(ticks));
+        return (u8)((us % 14286u < 900u ? 9 : 0) | (us % 32u < 6u));
+    }
+    return port == 0x61 ? 0x00 : 0xff;
+}
+
+static void port_out(void *io, int port, u8 v)
+{
+    (void)io; (void)port; (void)v;
+}
 
 /* the CPU as DOS left it when WINN started: what every guest run comes
  * back to */
@@ -33,12 +71,34 @@ PC *get_PC(void)
     }
     CPU_CB *cb;
     CPU *cpu = cpu_new(3, &cb);
+    cb->io_read8 = port_in;
+    cb->io_write8 = port_out;
     cpu->ext_accessors->set_seg16(cpu, 1, 0xf000);      /* CS */
     cpu->ext_accessors->set_seg16(cpu, 2, 0x1000);      /* SS */
     cpu->gprx[regsp].r16 = 0xfffe;
     cpu->ip = cpu->next_ip = 0x1234;
     pc.cpu = cpu;
     return &pc;
+}
+
+/* The DOS below WINN, for DPMI's simulated interrupts: its list of lists (INT
+ * 21h 52h), with the NUL device, no file tables, one free memory block */
+int win_ne_dos_interrupt(unsigned vector, win_ne_dos_regs *r)
+{
+    if (vector != 0x21 || r->ax >> 8 != 0x52)
+        return 0;
+    static const uint8_t nul[18] = { 0xff, 0xff, 0xff, 0xff, 0x04, 0x80, 0, 0, 0, 0,
+                                     'N', 'U', 'L', ' ', ' ', ' ', ' ', ' ' };
+    uint8_t *p = X86RUN_RAM + 0x800;    /* 0080:0000; the block's header 0090:0000 */
+    memset(p, 0, 0x110);
+    p[0x24] = 0x90;
+    memset(p + 0x26 + 4, 0xff, 4);
+    memcpy(p + 0x26 + 0x22, nul, sizeof(nul));
+    p[0x100] = 'Z';
+    r->es = 0x80;
+    r->bx = 0x26;
+    r->carry = 0;
+    return 1;
 }
 
 /* DOS memory: first fit in 128K..640K (WINN_DOS_TOP, hex: less, as a

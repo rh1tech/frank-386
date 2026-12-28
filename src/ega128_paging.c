@@ -27,6 +27,7 @@ static uint16_t cache_page[CACHE_PAGE_COUNT_MAX];
 static uint8_t cache_state[CACHE_PAGE_COUNT_MAX];
 #define SLOT_PINNED 1u
 #define SLOT_COLD   2u      /* its page was not used since the hand passed: in no table, so that a use shows */
+#define SLOT_PASSED 4u      /* cold, and passed because it would have to be written */
 static uint8_t backing_valid[PAGE_COUNT / 8u];
 
 /* Page -> slot (ega128_paging.h). Exact for the low pages, a hint for the
@@ -43,7 +44,19 @@ static ega128_fast_t *fast;     /* NULL: fast16 is not there */
 #define UNPINNED_SLOTS (8192u / EGA128_PAGE_SIZE)
 
 static uint16_t victim;         /* the hand: next slot to look at for a page to replace */
-#define DIRTY_PASSED 2u         /* so many cold pages that would have to be written are passed for one that would not */
+/* So many cold pages that would have to be written are passed for one that
+ * would not. A program that goes through more memory than there is here, and
+ * writes the same pages every time, gains from many: they are used again
+ * before they are ever written. One that nearly fits loses the pages that go
+ * in their place. Which it is shows in what comes back: a page that was passed
+ * and is used again allows more, a page that is read in though it went a
+ * moment ago allows less. */
+#define PASSED_MIN  (2u * 32u)  /* [1/32 page] */
+#define PASSED_MAX  (12u * 32u)
+#define GONE_PAGES  16u         /* a moment: this many pages went since */
+static uint16_t dirty_passed;   /* [1/32 page] */
+static uint16_t gone[GONE_PAGES];       /* a ring */
+static uint8_t gone_next;
 static uint8_t spare;           /* slot + 1 of a page that is not needed any more, 0: none */
 static uint32_t cache_page_count;
 static bool active;
@@ -217,7 +230,7 @@ static void leave_page(uint32_t slot)
         return;
     slot_unmap(slot);
     cache_page[slot] = INVALID_PAGE;
-    cache_state[slot] &= (uint8_t)~SLOT_COLD;
+    cache_state[slot] &= (uint8_t)~(SLOT_COLD | SLOT_PASSED);
 }
 
 /* The hand makes pages cold that were used since it last passed, and takes
@@ -247,8 +260,21 @@ static uint32_t slot_to_replace(void)
             return slot;
         } else {
             if (dirty == cache_page_count) dirty = slot;
-            if (passed++ == DIRTY_PASSED) return dirty;
+            if (passed++ == dirty_passed / 32u) return dirty;
+            cache_state[slot] |= SLOT_PASSED;
         }
+    }
+}
+
+/* A page is read in: did it go only a moment ago? */
+static void page_wanted_back(uint32_t page)
+{
+    for (uint32_t i = 0; i < GONE_PAGES; ++i) {
+        if (gone[i] != page)
+            continue;
+        gone[i] = INVALID_PAGE;
+        dirty_passed = dirty_passed > PASSED_MIN + 2u ? dirty_passed - 2u : PASSED_MIN;
+        return;
     }
 }
 
@@ -262,7 +288,11 @@ static __attribute__((noinline)) uint32_t load_page(uint32_t page, bool write_ac
             printf("guest-RAM paging: backing write failed for page %u\n", cache_page[slot]);
         }
     }
+    if (cache_page[slot] != INVALID_PAGE)
+        gone[gone_next++ % GONE_PAGES] = cache_page[slot];
     leave_page(slot);
+    if (!whole)
+        page_wanted_back(page);
     if (!whole && !backing_read(page, at)) {
         nf_memset(at, 0, EGA128_PAGE_SIZE);
         printf("guest-RAM paging: backing read failed for page %u\n", (unsigned)page);
@@ -289,7 +319,9 @@ static uint32_t __not_in_flash_func(map_page)(uint32_t page, bool write_access)
         slot = find_page(page);
         if (slot == cache_page_count)
             return load_page(page, write_access, false);
-        cache_state[slot] &= (uint8_t)~SLOT_COLD;
+        if ((cache_state[slot] & SLOT_PASSED) && dirty_passed < PASSED_MAX)
+            ++dirty_passed;
+        cache_state[slot] &= (uint8_t)~(SLOT_COLD | SLOT_PASSED);
         enter_page(page, slot);
     }
     if (write_access) cache_dirty[slot] = 1;
@@ -630,6 +662,8 @@ bool ega128_paging_init(void)
     nf_memset(ram_pages, 0, ram_pages_size);
     victim = 0;
     spare = 0;
+    dirty_passed = PASSED_MIN;
+    nf_memset(gone, 0xff, sizeof(gone));
 
 #ifdef BOARD_M1
     psram_spi = psram_spi_init_clkdiv(pio1, -1, 2.4f, false);

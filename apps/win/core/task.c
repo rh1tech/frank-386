@@ -39,8 +39,12 @@
  * winapp.cmake), the sanitizer makes four times as much of it */
 #if defined(TASK_HOST) && defined(__SANITIZE_ADDRESS__)
 #define TASK_STACK 1048576u
+#define NE_STACK   TASK_STACK
 #else
 #define TASK_STACK 32768u
+/* a Win16 or Win32 program's: some 2 KB of it for each of its procedures in
+ * another's call (WinBench 96's classes have sixteen: 35 KB) */
+#define NE_STACK   49152u
 #endif
 
 struct wtask_ctx {
@@ -115,6 +119,24 @@ HTASK task_next(HTASK h)
     for (; t; t = t->next)
         if (t != &kernel_task && t->state != WTASK_DEAD)
             return t->h;
+    return 0;
+}
+
+HTASK task_of_module(LPCSTR name)
+{
+    char base[16];
+    for (LPCSTR p = name; *p; p++)
+        if (*p == '\\' || *p == '/' || *p == ':')
+            name = p + 1;
+    lstrcpyn(base, name, sizeof(base));
+    char *dot = strchr(base, '.');
+    if (dot)
+        *dot = 0;
+    if (base[0])
+        for (wtask *t = tasks; t; t = t->next)
+            if (t != &kernel_task && t->state != WTASK_DEAD &&
+                (!lstrcmpi(t->name, base) || !lstrcmpi(t->module_name, base)))
+                return t->h;
     return 0;
 }
 
@@ -789,7 +811,8 @@ UINT WINAPI WinExec(LPCSTR cmd, UINT show)
         runner = run_ne_app;
     }
 #endif
-    wtask *t = task_create(name, runner, img.stack_size ? img.stack_size : TASK_STACK);
+    wtask *t = task_create(name, runner, img.stack_size ? img.stack_size :
+                                         ne_guest ? NE_STACK : TASK_STACK);
     if (!t) {
         win_free(ne_path);
         win_free(img.raw);
@@ -797,6 +820,10 @@ UINT WINAPI WinExec(LPCSTR cmd, UINT show)
         return 8;                   /* out of memory */
     }
     t->module = ne_guest ? ne_path : img.raw;
+#ifdef TASK_NE
+    if (ne_guest)
+        win_ne_module_name(path, t->module_name, sizeof(t->module_name));
+#endif
     t->entry = ne_guest ? NULL : (int (*)(const win_app_host *))img.entry;
     t->info = win_app_info(path);
     lstrcpyn(t->cmdline, args, sizeof(t->cmdline));

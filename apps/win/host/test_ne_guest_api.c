@@ -53,6 +53,18 @@ int MessageBox(uint16_t owner, const char *text, const char *title, unsigned typ
     return 1; /* IDOK */
 }
 
+static uint16_t get16(size_t at) { return (uint16_t)(mem[at] | mem[at + 1] << 8); }
+static int port_calls;
+static uint16_t port_last;
+
+static void port_io(uint16_t port, int bytes, int out, uint16_t *v)
+{
+    port_calls++;
+    port_last = port;
+    if (!out)
+        *v = bytes == 2 ? 0x5aa5 : 0xa5;
+}
+
 int main(void)
 {
     win_ne_regs cpu;
@@ -98,6 +110,35 @@ int main(void)
     put16(0x84, 5);
     assert(win_ne_guest_api(&ctx, &cpu, 0x10b4));
     assert(cpu.gprx[regax].r16 == 0x3456 && cpu.gprx[regdx].r16 == 0x0012);
+
+    /* #GP of a program's IN and OUT: made for it, AL or AX the result in the
+     * saved registers, IP behind it; a write Windows keeps is not made */
+    static const struct { uint8_t code[2]; uint16_t dx, ax; int calls; uint16_t port, after; } io[] = {
+        { { 0xe4, 0x61 }, 0, 0x1234, 1, 0x61, 0x12a5 },         /* in al,61h */
+        { { 0xe6, 0x61 }, 0, 0x1234, 1, 0x61, 0x1234 },         /* out 61h,al */
+        { { 0xed, 0 }, 0x3da, 0x1234, 1, 0x3da, 0x5aa5 },       /* in ax,dx */
+        { { 0xee, 0 }, 0x3c8, 0x1234, 1, 0x3c8, 0x1234 },       /* out dx,al */
+        { { 0xe6, 0x21 }, 0, 0x12ff, 0, 0, 0x12ff },            /* the IRQ mask */
+        { { 0xe6, 0x43 }, 0, 0x1236, 0, 0, 0x1236 },            /* counter 0's mode */
+        { { 0xe6, 0x43 }, 0, 0x12b4, 1, 0x43, 0x12b4 },         /* counter 2's */
+        { { 0xe6, 0x43 }, 0, 0x1200, 1, 0x43, 0x1200 },         /* counter 0 latched */
+    };
+    cpu.frame = BASE + 0x60;
+    ctx.port = port_io;
+    for (unsigned i = 0; i < sizeof(io) / sizeof(io[0]); i++) {
+        mem[0x90] = io[i].code[0];
+        mem[0x91] = io[i].code[1];
+        put16(0x60, io[i].ax);
+        put16(0x62, io[i].dx);
+        put16(0x64, 0);
+        put16(0x66, 0x90);
+        put16(0x68, 0x1b);
+        port_calls = 0;
+        assert(win_ne_guest_api(&ctx, &cpu, WIN_NE_SERVICE_GP) == 1 && !ctx.dead);
+        assert(port_calls == io[i].calls && (!port_calls || port_last == io[i].port));
+        assert(get16(0x60) == io[i].after && get16(0x62) == io[i].dx);
+        assert(get16(0x66) == (io[i].code[0] & 8 ? 0x91 : 0x92));
+    }
 
     /* Win16 yield must service native PCM without waiting for GetMessage,
      * and preserve the ring-0 frame's saved AX:DX. */

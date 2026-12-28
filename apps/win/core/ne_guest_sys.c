@@ -109,6 +109,19 @@ static uint16_t module_after(uint16_t h)
     return 0;
 }
 
+/* the file of Windows' own module h (0xf000 + its number), 0: it is none */
+int ne_system_file(uint16_t h, char *path, unsigned size)
+{
+    const int m = h >= 0xf000u ? h - 0xf000 : -1;
+    const char *name = m >= 0 ? win_ne_guest_module_name(m) : NULL;
+    if (!name)
+        return 0;
+    UINT n = GetSystemDirectory(path, size - 16);
+    wsprintf(path + n, "%s%s.%s", n && path[n - 1] != '\\' ? "\\" : "", name,
+             m < 3 ? "EXE" : m == 3 ? "DRV" : "DLL");
+    return 1;
+}
+
 static int module_entry(args *a, uint32_t far, uint16_t h)
 {
     int m = h >= 0xf000u ? h - 0xf000 : -1, s = h < 0xf000u ? win_dll_of(h) : -1;
@@ -122,13 +135,10 @@ static int module_entry(args *a, uint32_t far, uint16_t h)
     lstrcpyn((char *)e + 4, name, 10);
     wr16(e + 14, h);
     wr16(e + 16, 1);
-    if (s >= 0) {
+    if (s >= 0)
         lstrcpyn(path, win_dll_path(s), sizeof(path));
-    } else {
-        UINT n = GetSystemDirectory(path, sizeof(path) - 16);
-        wsprintf(path + n, "%s%s.%s", n && path[n - 1] != '\\' ? "\\" : "", name,
-                 m < 3 ? "EXE" : m == 3 ? "DRV" : "DLL");
-    }
+    else
+        ne_system_file(h, path, sizeof(path));
     lstrcpyn((char *)e + 18, path, 256);
     wr16(e + 274, module_after(h));
     return wr_(a, far, e, sizeof(e));

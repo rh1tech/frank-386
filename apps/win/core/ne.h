@@ -184,5 +184,7 @@ int win_ne_entries(const char *path, unsigned segment,
 /* The module's description (the first entry of its non-resident names):
  * 1 with it in buf, 0 if there is none */
 int win_ne_description(const char *path, char *buf, uint32_t cap);
+/* Its name (the first of its resident names, not always the file's) */
+int win_ne_module_name(const char *path, char *buf, uint32_t cap);
 
 #endif

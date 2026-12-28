@@ -15,6 +15,7 @@
  * Copyright (c) 2026 murm386 contributors. MIT License.
  */
 #include "ne_guest.h"
+#include "ne_guest_api.h"
 
 #if defined(__arm__) || defined(__thumb__)
 #include <stdlib.h>
@@ -55,6 +56,36 @@ static void dos_free_seg(uint16_t seg)
     sr.es = seg;
     in.w.ax = 0x4900;
     int386x(0x21, &in, &out, &sr);
+}
+
+int win_ne_dos_interrupt(unsigned vector, win_ne_dos_regs *r)
+{
+    uint32_t at;
+    memcpy(&at, dos_guest_linear_ptr(4u * vector), 4);
+    if (!at)                            /* nobody has it */
+        return 0;
+    union REGS x = { 0 };
+    struct SREGS sr;
+    segread(&sr);
+    x.w.ax = r->ax;
+    x.w.bx = r->bx;
+    x.w.cx = r->cx;
+    x.w.dx = r->dx;
+    x.w.si = r->si;
+    x.w.di = r->di;
+    sr.ds = r->ds;
+    sr.es = r->es;
+    int386x((int)vector, &x, &x, &sr);
+    r->ax = x.w.ax;
+    r->bx = x.w.bx;
+    r->cx = x.w.cx;
+    r->dx = x.w.dx;
+    r->si = x.w.si;
+    r->di = x.w.di;
+    r->ds = sr.ds;
+    r->es = sr.es;
+    r->carry = x.w.cflag != 0;
+    return 1;
 }
 
 /* ---------------------------------------------------------------- extended */

@@ -199,6 +199,47 @@ static int frame_set(win_ne_guest_api_context *ctx, win_ne_regs *cpu, int at, ui
            ctx->image->io.write(ctx->image->opaque, (uint32_t)(cpu->frame + at), b, 2);
 }
 
+/* What Windows' virtual devices keep to themselves of a program's writes to
+ * the ports: the interrupt controllers', the system timer's (channel 0; the
+ * others it may set: the speaker's measures its time), the keyboard
+ * controller's (the reset), the A20 gate's. They are not made. */
+static int port_kept(uint16_t port, uint8_t v)
+{
+    switch (port) {
+    case 0x20: case 0x21: case 0xa0: case 0xa1:
+    case 0x40: case 0x60: case 0x64: case 0x92:
+        return 1;
+    case 0x43:                          /* (its counter latched: 0) */
+        return !(v & 0xc0u) && (v & 0x30u);
+    }
+    return 0;
+}
+
+/* IN and OUT of a program (ring 3, IOPL 0: a fault) at cs:ip, AX and DX in
+ * the frame: Windows makes them for it. The bytes it is long, 0: not one. */
+static int port_io(win_ne_guest_api_context *ctx, win_ne_regs *cpu, uint16_t cs, uint16_t ip)
+{
+    uint8_t c[2];
+    uint16_t ax, port;
+    if (!ctx->port || !read_segment(ctx, cs, ip, c, 1) || (c[0] & 0xf4u) != 0xe4u ||
+        !frame_get(ctx, cpu, FR_AX, &ax) || !frame_get(ctx, cpu, 2, &port))
+        return 0;
+    const int n = c[0] & 8u ? 1 : 2, word = c[0] & 1u, out = c[0] & 2u;   /* DX, or a byte */
+    if (n == 2) {
+        if (!read_segment(ctx, cs, ip + 1u, c + 1, 1))
+            return 0;
+        port = c[1];
+    }
+    if (out) {
+        if (!port_kept(port, (uint8_t)ax))
+            ctx->port(port, word ? 2 : 1, 1, &ax);
+        return n;
+    }
+    uint16_t v = 0xffffu;
+    ctx->port(port, word ? 2 : 1, 0, &v);
+    return frame_set(ctx, cpu, FR_AX, word ? v : (uint16_t)((ax & 0xff00u) | (v & 0xffu))) ? n : 0;
+}
+
 /* CLI/STI and the DPMI virtual-interrupt functions share one task-local bit.
  * This does not alter the emulator's IF/IOPL or the host DOS IRQ state. */
 unsigned win_ne_virtual_if(win_ne_guest_api_context *ctx, unsigned op)
@@ -634,6 +675,24 @@ void win_ne_vm_return(void *opaque, win_ne_regs *cpu, uint16_t service)
         win_ne_guest_present(g, v);
 }
 
+/* a #NP of a program's that ends it (not in win_ne_guest_api, which is on the
+ * stack once for each of its nested calls) */
+static __attribute__((noinline)) void absent_note(const char *path, uint16_t sel, int fault)
+{
+    char msg[200];
+    const char *name = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '\\' || *p == '/' || *p == ':')
+            name = p + 1;
+    if (fault)
+        wsprintf(msg, "%s caused a Segment Not Present fault (selector %04X).", name,
+                 (unsigned)sel);
+    else
+        wsprintf(msg, "There is not enough memory to load a segment (%04X) of %s.",
+                 (unsigned)sel, name);
+    MessageBox(0, msg, "Application Error", 0x10u);    /* MB_ICONSTOP */
+}
+
 int win_ne_guest_api(void *opaque, win_ne_regs *cpu, uint16_t service)
 {
     if (!cpu) return 0;
@@ -757,18 +816,7 @@ int win_ne_guest_api(void *opaque, win_ne_regs *cpu, uint16_t service)
             return 0;
         int r = win_ne_guest_present(g, (uint16_t)((err & ~7u) | 3u));
         if (r != 1) {
-            char msg[200];
-            const char *name = g->path, *p;
-            for (p = g->path; *p; p++)
-                if (*p == '\\' || *p == '/' || *p == ':')
-                    name = p + 1;
-            if (r < 0)
-                wsprintf(msg, "%s caused a Segment Not Present fault (selector %04X).", name,
-                         (unsigned)(err | 3u));
-            else
-                wsprintf(msg, "There is not enough memory to load a segment (%04X) of %s.",
-                         (unsigned)(err | 3u), name);
-            MessageBox(0, msg, "Application Error", 0x10u);    /* MB_ICONSTOP */
+            absent_note(g->path, (uint16_t)(err | 3u), r < 0);
             ctx->stopped = 1;
             return WINX86_SERVICE_EXIT;
         }
@@ -789,6 +837,12 @@ int win_ne_guest_api(void *opaque, win_ne_regs *cpu, uint16_t service)
             (opcode == 0xfau || opcode == 0xfbu) &&
             frame_set(ctx, cpu, 6, (uint16_t)(ip + 1u))) {
             win_ne_virtual_if(ctx, opcode == 0xfbu ? 1u : 0u);
+            value = 0;
+            dword = 1;
+            break;
+        }
+        const int port = valid && err == 0 && (cs & 3u) == 3u ? port_io(ctx, cpu, cs, ip) : 0;
+        if (port && frame_set(ctx, cpu, 6, (uint16_t)(ip + (unsigned)port))) {
             value = 0;
             dword = 1;
             break;
@@ -869,8 +923,11 @@ int win_ne_guest_api(void *opaque, win_ne_regs *cpu, uint16_t service)
         } else {
             /* the caption's (4) and the menu bar's height (15) as Windows 3.1
              * counts them, the first with both its lines, the second with
-             * none: the same sum (Delphi sizes its window by it) */
-            value = (uint16_t)(GetSystemMetrics((int)(int16_t)arg) + (arg == 4) - (arg == 15));
+             * none: the same sum (Delphi sizes its window by it); so what a
+             * maximized window has below its caption (17) is less by a line
+             * (WinBench's is to have that but the menu bar) */
+            value = (uint16_t)(GetSystemMetrics((int)(int16_t)arg) + (arg == 4) -
+                               (arg == 15 || arg == 17));
         }
         break;
     case 0x10b4:  /* USER.180 GetSysColor(int): DWORD result */
