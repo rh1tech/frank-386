@@ -791,7 +791,7 @@ static spjob *job_new(const char *port, const char *title, int direct)
     lstrcpyn(j->title, title && *title ? title : "Untitled", sizeof(j->title));
     if (direct) {
         j->f = open_port(port);
-    } else if (win_file_temp_name("SPL", 0, j->file)) {
+    } else if (win_file_temp_name(0, "SPL", 0, j->file)) {
         j->f = _lcreat(j->file, 0);
         if (j->f == HFILE_ERROR)
             DeleteFileN(j->file);

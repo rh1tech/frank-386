@@ -306,7 +306,7 @@ static uint16_t temp_file_name(args *a)
     char prefix[16], path[144];
     if (!str_(a, dw(a, 10), prefix, sizeof(prefix)))
         return 0;
-    uint16_t num = (uint16_t)win_file_temp_name(prefix, w(a, 8), path);
+    uint16_t num = (uint16_t)win_file_temp_name(w(a, 14), prefix, w(a, 8), path);
     return num && str_out(a, dw(a, 4), path, 144) ? num : 0;
 }
 

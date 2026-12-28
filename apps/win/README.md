@@ -375,7 +375,8 @@ DLLs (below), FindResource, LoadResource, LockResource (and GlobalLock) of
 a resource's block or of an icon or a cursor (its size, its AND mask and
 image, as Windows 3.1 keeps them: Delphi reads its icons so), SizeofResource,
 AccessResource (the module's file opened at the resource),
-Catch and Throw, GetTempFileName, GetWinFlags, WinExec, SetErrorMode,
+Catch and Throw, GetTempFileName (TF_FORCEDRIVE: `C:~PRE1234.TMP`, in the
+drive's current directory, as setups count on), GetWinFlags, WinExec, SetErrorMode,
 FatalAppExit and the constants __AHINCR, __AHSHIFT, __WINFLAGS, __0040H
 (the BIOS data, to write as well: selector 0040h itself, as Windows has
 it; Borland's run-time library writes there without __0040H), __0000H, __A000H, __B000H, __B800H, __C000H,

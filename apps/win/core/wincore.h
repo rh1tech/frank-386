@@ -591,8 +591,10 @@ int      win_file_full(void);       /* no more files can be open (DOS's error 4)
 BOOL   win_file_time(HFILE f, int set, WORD *date, WORD *time_);
 int    win_file_environment(char *buf, int size);
 /* GetTempFileName's: the Windows directory's TEMP, ~PRE1234.TMP (unique 0:
- * a name no file has, made); its number, 0 if none (out: 144 bytes) */
-UINT   win_file_temp_name(LPCSTR prefix, UINT unique, LPSTR out);
+ * a name no file has, made); with TF_FORCEDRIVE (80h) in drive its letter's
+ * current directory, "C:~PRE1234.TMP" (no letter: the current drive's); its
+ * number, 0 if none (out: 144 bytes) */
+UINT   win_file_temp_name(UINT drive, LPCSTR prefix, UINT unique, LPSTR out);
 /* gdi_text.c: a character between Windows-1251 (ANSI) and CP866 (OEM) */
 uint8_t win_ansi_to_oem(uint8_t c);
 /* truetype.c: a Windows-1251 character's Unicode, a Unicode one's
