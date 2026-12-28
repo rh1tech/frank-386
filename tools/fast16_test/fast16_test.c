@@ -12,7 +12,11 @@
  *   fast16_test --irq            interrupts between batches
  *   fast16_test --bench=x|f      ARM instructions are counted by run.sh
  */
+#ifndef FAST16_JIT
+#define FAST16_JIT 0
+#endif
 #include <sys/mman.h>
+#include <malloc.h>
 #include <string.h>
 #if EMULATE_LTEMS
 #include <stdint.h>
@@ -20,6 +24,7 @@ uint32_t pload32(uint32_t a);
 void pstore8(uint32_t a, uint8_t v);
 void pstore32(uint32_t a, uint32_t v);
 #endif
+#include "../../src/fpu_state.h"
 #include "../../src/xrip386/cpu.c"
 #ifndef NO_PAGING
 #include "paging_test.h"
@@ -122,7 +127,12 @@ void pstore32(uint32_t a, uint32_t v) { if (VGA_WINDOW(a) || EMS_WINDOW(a)) iome
 /* What a port handler may do in the firmware: all code goes (A20, paging,
  * a mode of the machine) while a trace or the interpreter waits for it. */
 static unsigned n_flushes;
-static void port_flush(int p) { if (jit16_busy && (p & 3) == 3) { jit16_flush(); n_flushes++; } }
+#ifdef PROTECTED
+#define FLUSH_PORTS 31
+#else
+#define FLUSH_PORTS 3
+#endif
+static void port_flush(int p) { if (jit16_busy && (p & FLUSH_PORTS) == 3) { jit16_flush(); n_flushes++; } }
 #else
 static void port_flush(int p) { (void)p; }
 #endif
@@ -151,6 +161,11 @@ static void answer(void)
     dwordregs[regax] = dwordregs[regax] * 5u + 1u;
     active_cpu->native_done = false;
 }
+#ifdef PROTECTED
+static void port_tables(int p, uint32_t v);
+#else
+static void port_tables(int p, uint32_t v) { (void)p; (void)v; }
+#endif
 #ifdef VGA_C
 #define VGA_PORT(p) (((p) & ~0x1F) == 0x3C0)
 #define VGA_IN(p) if (VGA_PORT(p)) return vga_ioport_read(display, p);
@@ -166,8 +181,8 @@ static void answer(void)
 static u8 io_r8(void *o, int p) { (void)o; VGA_IN(p) port_waits(p); port_flush(p); port_pages(p); bus_note(p); return (u8)(p * 37 + 5); }
 static u16 io_r16(void *o, int p) { (void)o; VGA_IN16(p) port_waits(p); port_flush(p); port_pages(p); bus_note(p + 1); return (u16)(p * 1237 + 5); }
 static u32 io_r32(void *o, int p) { (void)o; bus_note(p + 2); return (u32)p * 0x9e3779b1u; }
-static void io_w8(void *o, int p, u8 v) { (void)o; VGA_OUT(p, v) port_waits(p); port_flush(p); port_pages(p); bus_note(p); bus_note(v); }
-static void io_w16(void *o, int p, u16 v) { (void)o; VGA_OUT16(p, v) port_waits(p); port_flush(p); port_pages(p); bus_note(p); bus_note(v); }
+static void io_w8(void *o, int p, u8 v) { (void)o; VGA_OUT(p, v) port_waits(p); port_flush(p); port_tables(p, v); port_pages(p); bus_note(p); bus_note(v); }
+static void io_w16(void *o, int p, u16 v) { (void)o; VGA_OUT16(p, v) port_waits(p); port_flush(p); port_tables(p, v); port_pages(p); bus_note(p); bus_note(v); }
 static void io_w32(void *o, int p, u32 v) { (void)o; bus_note(p); bus_note(v); }
 static int read_irq(void *o) { (void)o; return 0x60; }
 
@@ -232,6 +247,8 @@ static void store(uint16_t at)  /* MOV WORD [at], imm16: the caller adds the wor
 #define TSS_LIMIT (0x68u + 0x2000u)
 #define SELECTORS 64u
 #define FIRST_DATA 34u
+#define GATE286 56u
+#define GATE386 57u
 #define VIDEO 59u
 static uint32_t segment_at[SELECTORS];
 static bool segment_big[TSS + 1u];      /* a stack there uses ESP */
@@ -240,29 +257,63 @@ static uint16_t good_selector(void)
 {
     if (!below(24)) return (uint16_t)(8u * (VIDEO + 1u + below(8)) + below(4));
     if (!below(24)) return (uint16_t)below(4);
-    return (uint16_t)(8u * (2u + below(VIDEO - 2u)) | level);
+    const unsigned first = FAST16_JIT && below(6) ? FIRST_DATA : 2u;
+    return (uint16_t)(8u * (first + below(VIDEO - first)) | (below(FAST16_JIT ? 2 : 6) ? 0u : 4u) | level);
 }
 #define SAME_CODE(cs) ((cs) ^ 8u * below(2))
 static void system_tables(void)
 {
     gdtr.base = TABLES; gdtr.limit = (uint16_t)((TSS + 1u) * 8u - 1u);
     idtr.base = TABLES + 0x800; idtr.limit = 0x7FF;
+    ldtr_selector = 0;
+    ldtr = (table_register_t){ TABLES + 8u, 48u * 8u - 1u };       /* the same ones, less a few */
     tr_selector = 8 * TSS;
+    tss32 = true;                           /* (a triple fault puts it back) */
     tr = (table_register_t){ TSS_AT, TSS_LIMIT };
+}
+/* A native program that changes descriptors, or where they are: segments that
+ * are loaded stay what they are, the next load is another. */
+#ifdef NO_PAGING
+static uint8_t table_byte(uint32_t at) { return ram[at]; }
+static void set_table_byte(uint32_t at, uint8_t v) { ram[at] = v; }
+#else
+static uint8_t table_byte(uint32_t at) { return ega128_mem_read8(at); }
+static void set_table_byte(uint32_t at, uint8_t v) { ega128_mem_write8(at, v); }
+#endif
+static void data_base(unsigned k, uint32_t base)
+{
+    segment_at[k] = base;
+    for (unsigned n = 0; n < 3u; ++n) set_table_byte(TABLES + 8u * k + 2u + n, (uint8_t)(base >> 8u * n));
+}
+static void port_tables(int p, uint32_t v)
+{
+    if ((p & 0x1F) != 0x11) return;
+    const unsigned data = FIRST_DATA + (v >> 2) % (GATE286 - FIRST_DATA), code = 2u + (v >> 2) % (FIRST_DATA - 2u);
+    const uint32_t d = TABLES + 8u * data;
+    const uint32_t base = segment_at[FIRST_DATA + (v >> 8) % (GATE286 - FIRST_DATA)];
+    switch (v & 3u) {
+        case 0: case 1: for (unsigned k = 0; k < 3u; ++k) set_table_byte(d + 2u + k, (uint8_t)(base >> 8u * k)); break;
+        case 2: set_table_byte(TABLES + 8u * code + 5u, table_byte(TABLES + 8u * code + 5u) ^ 0x80); break;     /* is not present, or is again */
+        default: ldtr.base ^= 0x10u; break;     /* (TABLES + 8 or + 0x18) */
+    }
 }
 static void descriptors(void)
 {
     for (unsigned k = 0; k < SELECTORS; ++k) {
         uint32_t type = k < FIRST_DATA ? 0x9A : below(6) ? 0x92 : 0x90;
         uint32_t base = below(2) ? below(0x30000) : 0x110000u + below(0xA0000);
+#if FAST16_JIT                          /* (traces are there without code in data segments, as a rule) */
+        if (below(12)) base = (k < FIRST_DATA ? 0u : 0x50000u) + (below(2) ? below(0x20000) : 0x110000u + below(0x20000));
+#endif
         if (k < FIRST_DATA && k & 1) base = segment_at[k - 1];
         if (k == 1) base = 0x1F0000;
         if (k == VIDEO) base = 0xA0000;
+        if (k == GATE286 || k == GATE386) type = k == GATE286 ? 0x84 : 0x8C;
         if (k == 60) type = 0x12;               /* not present */
         if (k == 61) type = 0xF2;               /* DPL 3 */
         if (k == 62) type = 0x98;               /* code that cannot be read */
         if (k == 63) type = 0x82;               /* an LDT */
-        segment_big[k] = k >= FIRST_DATA && !below(3);
+        segment_big[k] = k >= FIRST_DATA && !below(FAST16_JIT ? 12 : 3);
         if (segment_big[k] && k < VIDEO && base >= 0x110000u) base = 0x110000u + below(0x40000);
         segment_at[k] = base;
         const uint32_t entry[2] = { base << 16 | 0xFFFFu, (base & 0xFF000000u) | (uint32_t)segment_big[k] << 22 | base >> 16 | (type | below(2)) << 8 };
@@ -271,6 +322,16 @@ static void descriptors(void)
     for (unsigned v = 0; v < 256; ++v)
         memcpy(ram + TABLES + 0x800 + 8 * v, (uint32_t[2]){ 0x00080000u, v & 1 ? 0xE600u : 0x8600u }, 8);
     ram[0x1F0000] = 0xF4;
+    for (unsigned k = 0; k < 2u; ++k) {     /* the gates: to code of ring 0 that ends there or returns */
+        const uint32_t to = 0x10u + 0x10u * below(2), count = below(3) ? below(6) : below(32);
+        const uint32_t gate[2] = { 8u << 16 | (to + 0x20u * k), (0x84u | k << 3) << 8 | count };
+        const uint8_t end[] = { 0x50, 0xE7, 0x80, 0xFA, 0x8C, 0xD0, 0xF4 };     /* PUSH AX; OUT 80h,AX; CLI; MOV AX,SS; HLT */
+        const uint8_t back[] = { 0x50, 0xE7, 0x80, 0x58, 0x66, 0xCA, (uint8_t)(count << (1u + k)), 0 };  /* PUSH AX; OUT; POP AX; RETF n */
+        memcpy(ram + 0x1F0010 + 0x20u * k, end, sizeof(end));
+        memcpy(ram + 0x1F0020 + 0x20u * k, back, 4);
+        memcpy(ram + 0x1F0024 + 0x20u * k, back + (k ? 4 : 5), k ? 4 : 3);
+        memcpy(ram + TABLES + 8 * (GATE286 + k), gate, 8);
+    }
     memcpy(ram + TABLES + 8 * RING0_STACK, (uint32_t[2]){ 0x1000FFFFu, 0x0000921Fu }, 8);
     memcpy(ram + TABLES + 8 * TSS, (uint32_t[2]){ TSS_AT << 16 | TSS_LIMIT, TSS_AT >> 16 | 0x8B00u }, 8);
     memset(ram + TSS_AT, 0, 0x68);
@@ -366,6 +427,8 @@ static void indirect(uint16_t cs)
 /* Immediates of MOV that the program changes while it runs, itself */
 static uint8_t soft[sizeof(code)];
 static unsigned soft_at[64], n_soft, soft_writes[64], n_soft_writes;
+static uint8_t code_alias;              /* PROTECTED: the prefix of a data segment with the base of CS, */
+static uint32_t alias_was;              /* and its own base */
 static bool own_code(void)
 {
     if (below(4) || n_soft >= 60 || n_soft_writes >= 60) return false;
@@ -376,7 +439,7 @@ static bool own_code(void)
         put16(rnd());
     } else {                                    /* INC or ADD WORD CS:[one of them], a constant into it */
         const unsigned kind = below(3);
-        put(0x2E); put((uint8_t[]){ 0xFF, 0x83, 0xC7 }[kind]); put(0x06);
+        put(code_alias && rnd() & 1 ? code_alias : 0x2E); put((uint8_t[]){ 0xFF, 0x83, 0xC7 }[kind]); put(0x06);
         soft_writes[n_soft_writes++] = code_len;
         put16(0);
         if (kind == 1) put((uint8_t)rnd());
@@ -527,6 +590,27 @@ static void instruction(uint16_t cs)
     if (!below(60)) put((uint8_t[]){ 0x64, 0x65, 0xF0 }[below(3)]);
 #ifdef PROTECTED
     if (!below(4)) { wide_instruction(); return; }
+    if (!below(20)) {           /* MOV AX, imm16; OUT 11h, AX: port_tables() */
+        const bool again = pointers && rnd() & 1;       /* PUSH imm16; POP ES before it and after it */
+        const uint16_t selector = (uint16_t)(8u * (FIRST_DATA + below(14)) | (rnd() & 4u) | level);
+        if (again) { put(0x68); put16(selector); put(0x07); }
+        put(0xB8); put16(rnd()); put(0xE7); put(0x11);
+        if (again) { put(0x68); put16(selector); put(0x07); }
+        return;
+    }
+    if (!below(20)) {                               /* through a gate */
+        const uint16_t to = (uint16_t)(8u * (GATE286 + below(2)) | (below(6) ? level : below(4)));
+        if (!pointers || rnd() & 1) { put(0x9A); put16(rnd()); put16(to); return; }
+        const uint16_t at = (uint16_t)rnd();
+        store(at); put16(rnd()); store((uint16_t)(at + 2)); put16(to); put(0xFF); put(3u << 3 | 6u); put16(at);
+        return;
+    }
+    if (!below(8)) {
+        if (!below(5)) { put(shifts || rnd() & 1 ? 0x9B : 0x9F); return; }
+        put((uint8_t)(0xD8 + below(8)));            /* x87, all there is */
+        modrm(-1, false);
+        return;
+    }
 #endif
     if (!below(60)) {           /* 66h, 67h: XRIP's, without an operand they would lengthen */
         put(rnd() & 1 ? 0x66 : 0x67); put(0x89); put((uint8_t)(0xC0 | rnd())); return;
@@ -619,7 +703,7 @@ static void instruction(uint16_t cs)
 
 /* ---- one program on both ---- */
 static unsigned long fast_ran, slow_ran;    /* instructions of run_guest(): in the loop, left to XRIP */
-struct state { uint32_t gpr[8]; uint32_t flags, ip; uint16_t seg[6]; uint32_t base[6]; uint32_t hash; unsigned long steps; };
+struct state { uint32_t gpr[8]; uint32_t flags, ip; uint16_t seg[6]; uint32_t base[6]; uint32_t hash, x87, cr0; unsigned long steps; };
 static CPU *cpu;
 static uint8_t *before, *after;
 static uint32_t used;
@@ -657,6 +741,10 @@ static void off_memory(void)
 }
 #endif
 
+#ifdef PROTECTED
+static uint8_t x87_start[1024];         /* the FPU before a program */
+static size_t x87_bytes;
+#endif
 static void set(const struct state *t)
 {
     memcpy(cpu->gprx, t->gpr, sizeof(t->gpr));
@@ -677,8 +765,9 @@ static void set(const struct state *t)
     a20_enabled = 1;                        /* (there may have been a triple fault) */
     system_tables();
     cr3 = DIRECTORY;
-    set_cr0(paging ? cr0 | CR0_PE | CR0_PG : (cr0 | CR0_PE) & ~CR0_PG);
+    set_cr0((cr0 & ~(CR0_PG | 0x0Eu)) | CR0_PE | (paging ? CR0_PG : 0u) | t->cr0);
     flush_tlb();
+    memcpy(cpu->fpu, x87_start, x87_bytes);
 #endif
 }
 static void get(struct state *t)
@@ -689,6 +778,19 @@ static void get(struct state *t)
     memcpy(t->seg, segregs, sizeof(segregs));
     memcpy(t->base, segment_base, sizeof(t->base));
     t->hash = bus_hash;
+#ifdef PROTECTED
+    uint8_t x87[sizeof(x87_start)];
+    memcpy(x87, cpu->fpu, x87_bytes);
+    uint8_t *const st = x87 + (FPU_F + 32 + 7) / 8 * 8, *const raw = st + 64, *const tags = raw + 96;       /* struct FPU */
+    for (unsigned k = 0; k < 8; ++k) {
+        memset(raw + 12 * k + 10, 0, 2);        /* padding */
+        if (!(tags[1] >> k & 1)) memset(st + 8 * k, 0, 8);      /* only a copy of raw */
+    }
+    tags[0] = 0;
+    t->x87 = 0;
+    for (size_t k = 0; k < x87_bytes; ++k) t->x87 = t->x87 * 31u + x87[k];
+    t->cr0 = cr0;
+#endif
 }
 static void show(const char *name, const struct state *t)
 {
@@ -696,11 +798,18 @@ static void show(const char *name, const struct state *t)
     for (int k = 0; k < 8; ++k) printf(" %08x", t->gpr[k]);
     printf(" fl %05x ip %04x seg", t->flags, t->ip);
     for (int k = 0; k < 6; ++k) printf(" %04x", t->seg[k]);
-    printf(" bus %08x\n", t->hash);
+    printf(" bus %08x x87 %08x\n", t->hash, t->x87);
 }
 
+#if FAST16_JIT && !defined(JIT16_EXACT)
+/* The traces take it that no stack or frame wraps around 64K: a program where
+ * SP or BP comes near its ends is not compared. */
+static bool strayed;
+static bool astray(uint32_t v) { return (uint16_t)(v - 0x1000u) >= 0xE000u; }
+#endif
 #ifdef PROTECTED
 static bool sp_moved;
+static unsigned steps_of;               /* STEPS=program in the environment */
 static void run_program(bool fast, unsigned steps)
 {
     void *context[5];
@@ -709,21 +818,19 @@ static void run_program(bool fast, unsigned steps)
     while (!halted && steps--) {
         const uint32_t sp = XRIP_SP;
         const bool big = stack32;
+        if (steps_of == now) printf("%s %04x:%04x fl %05x sp %08x ax %08x %lu\n", fast ? "f" : "x", segregs[regcs], XRIP_IP & 0xFFFF, flags_now()->value, XRIP_SP, dwordregs[regax], retired);
         if (fast) run_guest(1 + below(200));
         else run_instructions(1);
         answer();
         /* fast16 looks at SP before a batch only: an instruction that puts it
          * near the ends of 64 KB, then a push past them, is not in any program. */
         if (!fast && (big || stack32) && (uint16_t)(XRIP_SP - sp + 64u) > 128u && (uint16_t)(XRIP_SP - 0x1000u) >= 0xE000u) sp_moved = true;
+#if FAST16_JIT && !defined(JIT16_EXACT)
+        if (!fast && !halted && (astray(XRIP_SP) || astray(XRIP_BP))) { strayed = true; break; }
+#endif
     }
 }
 #else
-#if FAST16_JIT && !defined(JIT16_EXACT)
-/* The traces take it that no stack or frame wraps around 64K: a program where
- * SP or BP comes near its ends is not compared. */
-static bool strayed;
-static bool astray(uint32_t v) { return (uint16_t)(v - 0x1000u) >= 0xE000u; }
-#endif
 #ifndef NO_PAGING
 /* After a jump to another segment, one to an IP of the old one goes anywhere;
  * neither the FPU nor the memory above used is the same again for the next run. */
@@ -813,8 +920,18 @@ static int program(uint32_t seed)
 #ifdef PROTECTED
     set_level(rnd() & 1 ? 3 : 0);
     if (!below(4)) t0.flags |= 0x3000u;             /* IOPL */
+    t0.cr0 = below(12) ? 0u : (rnd() & 0x0Eu);      /* MP, EM, TS */
     bool video = false;
+#if FAST16_JIT
+    paging = !below(50);        /* (no traces) */
+#else
     paging = rnd() & 1;
+#endif
+#if FAST16_JIT
+    static unsigned its;
+    if (code_alias) data_base(its, alias_was);
+    code_alias = 0;
+#endif
     const bool low = paging && below(4);            /* (fast16 has these) */
     for (int k = 0; k < 6; ++k) {
         unsigned s;
@@ -825,6 +942,16 @@ static int program(uint32_t seed)
         t0.base[k] = segment_at[s];
         video |= s == VIDEO;
     }
+#if FAST16_JIT                                  /* the program writes into its code through DS or ES */
+    const unsigned to_code = below(2) ? regds : reges;
+    its = t0.seg[to_code] >> 3;
+    if (!below(6) && its >= FIRST_DATA && its < 48u) {
+        alias_was = segment_at[its];
+        code_alias = to_code == regds ? 0x3E : 0x26;
+        data_base(its, t0.base[regcs]);
+        for (int k = 0; k < 6; ++k) if (t0.seg[k] >> 3 == its) t0.base[k] = t0.base[regcs];
+    }
+#endif
     if (below(8)) t0.gpr[regsp] = below(4) << 16 | (t0.gpr[regsp] & 0xFFFFu);
     sp_moved = false;
 #endif
@@ -994,9 +1121,10 @@ static int program(uint32_t seed)
         ended = halted && same_code(ram + at);
 #ifdef PROTECTED
         ended &= !sp_moved;
-#elif FAST16_JIT && !defined(JIT16_EXACT)
+#endif
+#if FAST16_JIT && !defined(JIT16_EXACT)
         ended &= !strayed;
-#elif !defined(NO_PAGING)
+#elif !defined(NO_PAGING) && !defined(PROTECTED)
         ended &= !strayed;
 #endif
         get(&x);
@@ -1013,7 +1141,10 @@ static int program(uint32_t seed)
         if (ended) {
             memcpy(ram + at, code, code_len);
 #if FAST16_JIT
-            if (written) xlat_note_host_write(at, code_len);
+            if (written) {
+                xlat_note_host_write(at, code_len);
+                jit32_note_write(at, code_len);
+            }
 #endif
 #ifndef NO_PAGING
             on_memory(run & 1 ? 0 : 5u + below(28), run & 2);
@@ -1133,9 +1264,21 @@ static int bench(bool fast, bool irqs)
     return !irqs || taken + cpu->intr == raised ? 0 : 1;
 }
 
+#include <signal.h>
+#include <ucontext.h>
+static void crashed(int number, siginfo_t *info, void *context)
+{
+    const ucontext_t *const c = context;
+    fprintf(stderr, "program %u: signal %d at %08lx, address %08lx, lr %08lx\n", now, number, (long)c->uc_mcontext.arm_pc,
+            (long)info->si_addr, (long)c->uc_mcontext.arm_lr);
+    _exit(3);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    const struct sigaction action = { .sa_sigaction = crashed, .sa_flags = SA_SIGINFO };
+    sigaction(SIGSEGV, &action, NULL); sigaction(SIGILL, &action, NULL); sigaction(SIGBUS, &action, NULL);
     ram = mmap((void *)0x11000000, RAM_SIZE, PROT_READ | PROT_WRITE,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (ram != (uint8_t *)0x11000000) { perror("mmap"); return 2; }
@@ -1167,6 +1310,9 @@ int main(int argc, char **argv)
         return bench(argv[1][7] == '=' && argv[1][8] == 'f', false);
     }
     bus_trace = getenv("BUS") != NULL;
+#ifdef PROTECTED
+    steps_of = getenv("STEPS") ? (unsigned)atoi(getenv("STEPS")) : 0;
+#endif
     const unsigned n = argc > 1 ? (unsigned)atoi(argv[1]) : 20000, seed = argc > 2 ? (unsigned)atoi(argv[2]) : 1;
     rng = 12345;
     for (uint32_t i = 0; i < RAM_SIZE; i += 4) { const uint32_t v = rnd(); memcpy(ram + i, &v, 4); }
@@ -1175,6 +1321,11 @@ int main(int argc, char **argv)
     ram[0xF0500] = 0x90; ram[0xF0501] = 0xF4;
 #ifdef PROTECTED
     a20_enabled = 1;
+    cpu->fpu = fpu_new();
+    x87_bytes = malloc_usable_size(cpu->fpu);
+    if (x87_bytes > sizeof(x87_start)) return 2;
+    fpu_exec1(cpu->fpu, cpu, 3, 4, 3);              /* FNINIT */
+    memcpy(x87_start, cpu->fpu, x87_bytes);
     descriptors();
     system_tables();
     set_cr0(cr0 | CR0_PE);
@@ -1196,9 +1347,9 @@ int main(int argc, char **argv)
 #elif VGA_LENDS
     printf("display memory: lent %u times\n", vga_lends);
 #endif
-    printf("traces: %u of %u, %u instructions; %u links, %u killed, %u evicted, %u compactions\n", jit16_stats.traces,
+    printf("traces: %u of %u, %u instructions; %u links, %u killed, %u evicted, %u compactions, %u flushes\n", jit16_stats.traces,
            jit16_stats.attempts, jit16_stats.insns, jit16_stats.links, jit16_stats.killed, jit16_stats.evicted,
-           jit16_stats.compactions);
+           jit16_stats.compactions, jit16_stats.flushes);
 #endif
     return failed != 0;
 }

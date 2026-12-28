@@ -30,7 +30,8 @@ static void (*original_out16)(void *, int, uint16_t);
 static void bridge_out16(void *io, int port, uint16_t value)
 {
     winx86_frame *f = active_frame;
-    if (f && f->cpu->cb.io == io && (unsigned)port == WINX86_BRIDGE_PORT) {
+    if (f && f->cpu->cb.io == io &&
+        ((unsigned)port == WINX86_BRIDGE_PORT || (unsigned)port == WINX86_DIRECT_PORT)) {
         f->request = value;
         f->pending = 1;
         f->cpu->native_done = true;

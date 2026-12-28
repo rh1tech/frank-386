@@ -147,6 +147,14 @@ size_t win_ne_boot_make(uint8_t *buffer, size_t capacity,
     /* CS points at the full thunk segment while PE=1, so scratch offsets
      * carry WIN_NE_BOOT_OFFSET. In RM, DS points at this boot image alone. */
 #define PM_SCRATCH(o) ((uint16_t)(WIN_NE_BOOT_OFFSET + (o)))
+    /* The native side does all of that itself: it puts the registers on the
+     * ring 0 stack, and returns to the caller. What it cannot return to it
+     * leaves to the code after the OUT, with SP at those registers. */
+    size_t callback_rm_ref = 0, callback_rm = 0, callback_pm_ref = 0, callback_pm = 0;
+    if (a->direct) {
+        b8(&e, 0xe7); b8(&e, WINX86_DIRECT_PORT); /* out port,ax */
+        goto resume;
+    }
     b8(&e, 0x2e); b8(&e, 0xa3); b16(&e, PM_SCRATCH(WIN_NE_BOOT_SVC_OFFSET));
     b8(&e, 0x2e); b8(&e, 0x89); b8(&e, 0x26);
     b16(&e, PM_SCRATCH(WIN_NE_BOOT_CALL_SP_OFFSET)); /* mov cs:[call_sp],sp */
@@ -166,8 +174,8 @@ size_t win_ne_boot_make(uint8_t *buffer, size_t capacity,
     b8(&e, 0x24); b8(&e, 0xfe);                /* and al,~PE */
     b8(&e, 0x0f); b8(&e, 0x22); b8(&e, 0xc0); /* mov cr0,eax */
     b8(&e, 0xea); /* jump to real-mode service code */
-    size_t callback_rm_ref = e.n; b16(&e, 0); b16(&e, a->rm_segment);
-    size_t callback_rm = e.n;
+    callback_rm_ref = e.n; b16(&e, 0); b16(&e, a->rm_segment);
+    callback_rm = e.n;
 
     b8(&e, 0x8c); b8(&e, 0xc8); /* mov ax,cs */
     b8(&e, 0x8e); b8(&e, 0xd8); /* mov ds,ax */
@@ -190,8 +198,8 @@ size_t win_ne_boot_make(uint8_t *buffer, size_t capacity,
     b8(&e, 0x0c); b8(&e, 0x01); /* or al,1 */
     b8(&e, 0x0f); b8(&e, 0x22); b8(&e, 0xc0);
     b8(&e, 0xea); /* jump to 16-bit PM resume code */
-    size_t callback_pm_ref = e.n; b16(&e, 0); b16(&e, a->pm_segment);
-    size_t callback_pm = e.n;
+    callback_pm_ref = e.n; b16(&e, 0); b16(&e, a->pm_segment);
+    callback_pm = e.n;
 
     b8(&e, 0xb8); b16(&e, a->tss);             /* mov ax,tss: TR may be */
     b8(&e, 0x0f); b8(&e, 0x00); b8(&e, 0xd8);  /* ltr ax   another program's */
@@ -199,6 +207,7 @@ size_t win_ne_boot_make(uint8_t *buffer, size_t capacity,
     b8(&e, 0x8e); b8(&e, 0xd0); /* mov ss,ax */
     b8(&e, 0x2e); b8(&e, 0x8b); b8(&e, 0x26);
     b16(&e, PM_SCRATCH(WIN_NE_BOOT_PM_SP_OFFSET)); /* mov sp,cs:[saved] */
+resume:
     if (!a->flat) {
         b8(&e, 0x66); b8(&e, 0x58);           /* pop eax */
     }
@@ -221,8 +230,10 @@ size_t win_ne_boot_make(uint8_t *buffer, size_t capacity,
         return 0;
     while (e.n < WIN_NE_BOOT_SCRATCH_OFFSET) b8(&e, 0xcc);
     while (e.n < WIN_NE_BOOT_CAPACITY) b8(&e, 0);
-    patch16(&e, callback_rm_ref, (uint16_t)callback_rm);
-    patch16(&e, callback_pm_ref, (uint16_t)(WIN_NE_BOOT_OFFSET + callback_pm));
+    if (callback_pm) {
+        patch16(&e, callback_rm_ref, (uint16_t)callback_rm);
+        patch16(&e, callback_pm_ref, (uint16_t)(WIN_NE_BOOT_OFFSET + callback_pm));
+    }
     if (e.n > WIN_NE_BOOT_CAPACITY ||
         WIN_NE_BOOT_OFFSET + pm_start > UINT16_MAX)
         return 0;
@@ -532,6 +543,12 @@ cbret:
         b8(&e, 0x89); b8(&e, 0xc3);            /* mov bx,ax */
         b8(&e, 0x89); b8(&e, 0xd1);            /* mov cx,dx */
     }
+    if (a->direct) {
+        b8(&e, 0xb8); b16(&e, WINX86_BRIDGE_RETURN); /* mov ax,return */
+        b8(&e, 0xe7); b8(&e, WINX86_DIRECT_PORT);  /* out port,ax */
+        b8(&e, 0xeb); b8(&e, 0xfe);            /* no return */
+        goto stubs;
+    }
     b8(&e, 0xfa);                              /* cli */
     b8(&e, 0x0f); b8(&e, 0x20); b8(&e, 0xc0);  /* mov eax,cr0 */
     b8(&e, 0x24); b8(&e, 0xfe);                /* and al,~PE */
@@ -552,6 +569,7 @@ cbret:
     b8(&e, 0xef);                              /* out dx,ax */
     b8(&e, 0xeb); b8(&e, 0xfe);                /* no return */
 
+stubs:
     /* ring 3 stubs: the entry's and the procedures' return address */
     if (e.n > WIN_NE_EXIT_STUB_OFFSET - WIN_NE_INT20_OFFSET)
         return 0;

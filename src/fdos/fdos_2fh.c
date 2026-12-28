@@ -566,17 +566,31 @@ static inline void xms_written(uint32_t offset, uint32_t length)
 #endif
 }
 
+/* The firmware with guest-RAM paging moves blocks: XMS may be on the card.
+ * Linear addresses; false: byte by byte. */
+static inline bool xms_move_blocks(uint32_t destination, uint32_t source, uint32_t length)
+{
+#if !defined(NO_PAGING)
+    return ega128_move(destination, source, length);
+#else
+    (void)destination; (void)source; (void)length;
+    return false;
+#endif
+}
+
 static inline void xms_move_to(uint32_t destination, uint32_t source, uint32_t length) {
     dpb_watch_check_chain("xms_move_to 1");
-    while (length--)
-        xms_store8(destination++, read86(source++));
+    if (!xms_move_blocks(FDOS_XMS_EMB_BASE_PHYS + destination, source, length))
+        while (length--)
+            xms_store8(destination++, read86(source++));
     dpb_watch_check_chain("xms_move_to 2");
 }
  
 static inline void xms_move_from(uint32_t source, uint32_t destination, uint32_t length) {
     dpb_watch_check_chain("xms_move_from 1");
-    while (length--)
-        write86(destination++, xms_load8(source++));
+    if (!xms_move_blocks(destination, FDOS_XMS_EMB_BASE_PHYS + source, length))
+        while (length--)
+            write86(destination++, xms_load8(source++));
     dpb_watch_check_chain("xms_move_from 2");
 }
 
@@ -588,7 +602,8 @@ static inline void xms_move_mem_to_mem(uint32_t destination, uint32_t source, ui
        EMS page-frame banking (and any other mapped low-memory window).
 
        Preserve memmove semantics for overlapping conventional-memory ranges. */
-    if (destination > source && destination - source < length) {
+    if (xms_move_blocks(destination, source, length)) {
+    } else if (destination > source && destination - source < length) {
         source += length;
         destination += length;
         while (length--) {
@@ -608,7 +623,8 @@ static inline void xms_move_xms_to_xms(uint32_t destination, uint32_t source, ui
     dpb_watch_check_chain("xms_move_xms_to_xms 1");
 #if !defined(NO_PAGING)
     if (ega128_paging_active()) {
-        if (destination > source && destination - source < length) {
+        if (xms_move_blocks(FDOS_XMS_EMB_BASE_PHYS + destination, FDOS_XMS_EMB_BASE_PHYS + source, length)) {
+        } else if (destination > source && destination - source < length) {
             source += length;
             destination += length;
             while (length--)
@@ -1135,6 +1151,10 @@ static bool xms_handler(CPU* cpu, bios_callback_params_t* params) {
  *             BX=1 it does from here on, and the traces and the counters of
  *             JITMODE may have memory while it runs; BX=2 it wrote code into
  *             the guest's memory: nothing translated is good any more.
+ *             BX=3: ECX = the address of its cpu_switch_fn (apps/api/cpu.h).
+ *             BX=4: from here on it tells dos_jit_note_write() (apps/api/
+ *             dos_phys.h) of all that it writes where guest code may be, so
+ *             that its 16-bit protected-mode programs may have traces.
  *             AX=0, CF=0; CF=1 for another BX.
  *   AX=E309h  AUDIO_STATS counters (tools/austat): BX=index, CX=record
  *             (0 live, 1 the last program to end, ...) -> DX:AX,
@@ -1263,6 +1283,10 @@ static void jit_2fh(CPU *cpu)
             xlat_native_guests();
         } else if (CPU_BX == 2) {
             xlat_flush();
+        } else if (CPU_BX == 3) {
+            cpu->gprx[regcx].r32 = (uint32_t)(uintptr_t)xrip_cpu_switch;
+        } else if (CPU_BX == 4) {
+            xlat_native_tells();
         } else {
             cf = 1;
             return;

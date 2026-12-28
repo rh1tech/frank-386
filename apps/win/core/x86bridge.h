@@ -13,6 +13,8 @@
 #include "../../api/cpu.h"
 
 #define WINX86_BRIDGE_PORT 0xE7E7u
+/* ... or OUT imm8,AX, which needs no DX */
+#define WINX86_DIRECT_PORT 0xE7u
 #define WINX86_BRIDGE_EXIT 0xFFFFu
 #define WINX86_BRIDGE_FAULT 0xFFFEu
 #define WINX86_BRIDGE_RETURN 0xFFFDu

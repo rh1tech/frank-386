@@ -8,6 +8,7 @@
 #   tools/fast16_test/run.sh --32 [programs per CPU] [seed]      fast32 (fast32_m33.S), flat protected mode; and with paging (fast32p_m33.S)
 #   tools/fast16_test/run.sh --jit32 [programs per CPU] [seed]   and its traces (fast32_jit.c)
 #   tools/fast16_test/run.sh --protected [programs per CPU] [seed]      fast16 in 16-bit protected mode
+#   tools/fast16_test/run.sh --protected-jit, --protected-frames, --protected-display [programs per CPU] [seed]      and as --jit, --frames, --display
 #   tools/fast16_test/run.sh --paging [programs per CPU] [seed]  the firmware with guest-RAM paging (paging_test.h)
 #   tools/fast16_test/run.sh --bench     ARM instructions per x86 instruction
 # With EMS=1 in the environment as in a build with EMM=ON: D0000-DFFFF is no RAM.
@@ -45,6 +46,11 @@ if [[ "${1:-}" == --32 || "${1:-}" == --protected ]]; then
     for p in "${pids[@]}"; do wait "$p"; done
     exit
 fi
+if [[ "${1:-}" == --protected-* ]]; then
+    out="$out-protected"
+    flags+=(-DPROTECTED -DFAST32_MANY=60u)
+    set -- "--${1#--protected-}" "${@:2}"
+fi
 if [[ "${1:-}" == --jit || "${1:-}" == --frames || "${1:-}" == --jit32 || "${1:-}" == --display ]]; then
     exact=(-DJIT16_EXACT=1)
     [[ "$1" != --display ]] || {
@@ -70,10 +76,11 @@ if [[ "${1:-}" == --jit || "${1:-}" == --frames || "${1:-}" == --jit32 || "${1:-
         sources=("${sources[@]/..\/..\/src\/fpu.c/$out-fpu.o}")
     }
     # a small arena: every trace makes room for itself; a large one: they stay
-    arm-linux-gnueabihf-gcc "${flags[@]}" -DJIT32_PATIENCE=1u -DXLAT_SRAM_ARENA_SIZE=1536u -DJIT32_TEST_ARENA=2560u -DJIT16_PAYS=0u -DJIT16_MARGIN=0u \
-        -DJIT16_BATCH=64u -DJIT32_BIG=0x3C00u -DJIT32_TRACES=40u -DJIT32_SLOTS=1024u -DJIT32_FEW_TRACES=40u -DJIT32_FEW_SLOTS=1024u -DJIT16_BIG_TRACES=40u -DJIT16_BIG_SLOTS=1024u -DJIT32_ENOUGH=0u -DROOM_WAIT=4096u -DROOM_WAIT_MAX=8192u "${sources[@]}" -lm -Wl,-z,noexecstack -o "$out-small"
+    arm-linux-gnueabihf-gcc "${flags[@]}" -DJIT32_PATIENCE=1u -DXLAT_SRAM_ARENA_SIZE=1536u -DJIT32_TEST_ARENA=2560u -DJIT16_TEST_ARENA=1024u -DJIT16_PAYS=0u -DJIT16_MARGIN=0u \
+        -DJIT16_BATCH=64u -DJIT32_BIG=0x3C00u -DJIT32_TRACES=40u -DJIT32_SLOTS=1024u -DJIT32_FEW_TRACES=40u -DJIT32_FEW_SLOTS=1024u -DJIT16_BIG_TRACES=40u -DJIT16_BIG_SLOTS=1024u -DJIT32_ENOUGH=0u -DROOM_WAIT=4096u -DROOM_WAIT_MAX=8192u "${sources[@]}" -lm -Wl,-z,noexecstack -o "$out-small" & small=$!
     arm-linux-gnueabihf-gcc "${flags[@]}" -DJIT32_PATIENCE=2u -DXLAT_SRAM_ARENA_SIZE=36864u -DJIT32_TEST_ARENA=24576u -DJIT32_ENOUGH=0u -DROOM_WAIT=4096u -DROOM_WAIT_MAX=8192u "${sources[@]}" -lm \
         -Wl,-z,noexecstack -o "$out"
+    wait "$small"
     qemu-arm "$out-small" "${1:-25000}" "${2:-1}" | grep -v '^\[op_'
 else
     arm-linux-gnueabihf-gcc "${flags[@]}" "${sources[@]}" -lm -Wl,-z,noexecstack -o "$out"
@@ -83,7 +90,7 @@ if [[ "${1:-}" == --bench ]]; then
     python3 -I count.py "$out" f
     exit
 fi
-[[ "$out" == *-jit32 || "$out" == *-frames || "$out" == *-display ]] || qemu-arm "$out" --irq
+[[ "$out" == *-jit32 || "$out" == *-frames || "$out" == *-protected || "$out" == *-display ]] || qemu-arm "$out" --irq
 pids=()
 for k in $(seq "$(nproc)"); do
     [[ "$out" != *-display ]] || {          # one of them with the least memory

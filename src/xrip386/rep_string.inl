@@ -63,8 +63,8 @@ static uint32_t rep_ram(uint32_t dst, uint32_t src, uint32_t bytes, uint32_t siz
     if (bytes > span) bytes = span;
     bytes &= ~(size - 1u);
     if (!bytes) return 0;
-    /* The page of dst may have taken the place of that of src. This puts src
-     * into the slot after dst, if at all: d stays. */
+    /* The page of dst may have taken the place of that of src. This does not
+     * replace dst, which was just used: d stays. */
     if (move) rep_copy(d, guest_span_ptr_read(src, &span), bytes, size);
     else rep_fill(d, rep_pattern(value, size), bytes);
     return bytes;

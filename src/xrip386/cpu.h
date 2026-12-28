@@ -152,12 +152,30 @@ typedef struct {
         void *cpu;
         uint32_t mode, known[2]; // the kind of traces for SS and DS as they are in known
         uint32_t ss_clean;
-        /* The 64 KB from selector s on have no translated code and are all
-         * conventional memory if s > edge[s >> 8] */
-        uint16_t edge[256];
+        union {
+            /* The 64 KB from selector s on have no translated code and are all
+             * conventional memory if s > edge[s >> 8] */
+            uint16_t edge[256];
+            struct { // the same for protected mode (fast16_prot.inl)
+                uint32_t stack_data, plain; // the selectors SS | DS << 16 of known; may traces run with them?
+                uint32_t es, es_base; // what es_host is of
+                void *code; // the code segments by number, which mode has << 16
+                uint32_t level;
+            } prot;
+        };
     } t16;
 #endif
 } cpu_state_t;
+/* level: the current privilege level: 0 in real mode, 3 in V86 mode. supervisor: descriptor
+ * tables and the TSS are read at privilege 0 from CPL 3 too. user: both, for one comparison. */
+typedef struct {
+    uint32_t base, limit;
+} table_register_t;
+typedef struct { /* fast16_m33.S reads all of it (P_* there) */
+    table_register_t gdt, ldt;
+    union { struct { uint8_t level, supervisor; }; uint16_t user; } access;
+} protection_t;
+extern protection_t xrip_protection;
 /* Declare these before the field-alias macros below. */
 #if defined(__arm__) || defined(__thumb__)
 _Static_assert(__builtin_offsetof(cpu_state_t, code32) == 53 &&

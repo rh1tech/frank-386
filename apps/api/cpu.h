@@ -204,6 +204,24 @@ _Static_assert(offsetof(struct CPU, fpu) == 1172, "CPU.fpu ABI offset");
 _Static_assert(sizeof(struct CPU) == 1176, "CPU ABI size");
 #endif
 
+/* What a mode switch changes, all at once: for a native program that runs
+ * guest programs in protected mode itself (WINN's calls between the two). The
+ * emulator gives the function's address: INT 2Fh AX=E30Dh BX=3, src/fdos/fdos_2fh.c.
+ * save (or NULL): how the CPU is now. load (or NULL): how it is from now on, as
+ * if it had come there by itself; the bases are those the descriptors have, and
+ * of CR0 only PE changes. Only between two steps, from the thread that makes them. */
+typedef struct cpu_switch {
+	u32 gpr[8], ip, flags, cr0, level;
+	u32 cs32, ss32;		/* level: the CPL; the D bits of CS and SS */
+	u32 seg[6], base[6];		/* ES CS SS DS FS GS */
+	u32 gdt_base, gdt_limit, idt_base, idt_limit;
+	u32 ldt, ldt_base, ldt_limit, tr, tr_base, tr_limit, tss32;
+} cpu_switch_t;
+typedef void (*cpu_switch_fn)(struct CPU* cpu, cpu_switch_t* save, const cpu_switch_t* load);
+#if UINTPTR_MAX == 0xffffffffu
+_Static_assert(sizeof(cpu_switch_t) == 148, "cpu_switch_t ABI size");
+#endif
+
 #pragma pack(pop)
 
 #endif /* __CPU_H__ */

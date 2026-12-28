@@ -38,6 +38,11 @@ void *xlat_test_near(size_t size)
     return p;
 }
 static __attribute__((constructor)) void xrip_traces_on(void) { xlat_policy = XLAT_POLICY_FASTER; }
+void xrip_host_wrote(uint32_t linear, uint32_t bytes)   /* dos_jit_note_write() */
+{
+    xlat_note_host_write(linear, bytes);
+    jit32_note_write(linear, bytes);
+}
 #endif
 
 #define IOMEM(bits, type) \
@@ -52,7 +57,8 @@ static void xrip_stats(void)
                 retired ? (unsigned long)(100.0 * fast16_retired / retired) : 0);
 #ifdef XRIP_TRACES
     if (getenv("XRIP_STATS"))
-        fprintf(stderr, "traces: %u and %u (32 bits); killed %u, %u\n", jit16_stats.traces, jit32_stats.traces, jit16_stats.killed, jit32_stats.killed);
+        fprintf(stderr, "traces: %u and %u (32 bits); killed %u, %u; evicted %u, %u; from the start %u, %u\n", jit16_stats.traces, jit32_stats.traces,
+                jit16_stats.killed, jit32_stats.killed, jit16_stats.evicted, jit32_stats.evicted, jit16_stats.flushes, jit32_stats.flushes);
 #endif
 }
 static __attribute__((constructor)) void xrip_stats_at_end(void) { atexit(xrip_stats); }

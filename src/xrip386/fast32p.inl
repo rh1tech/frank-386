@@ -478,7 +478,7 @@ uint32_t F32_CODE(f32p_out)(uint16_t port, uint32_t size, uint32_t ip)
 uint32_t F32_PAGED(f32p_fpu)(uint32_t opcode, uint32_t modrm, uint32_t offset)
 {
     f32p_inside = true;
-    const uint32_t done = f32_fpu_body(opcode, modrm, f32p_base + offset);
+    const uint32_t done = f32_fpu_body(opcode, modrm, f32p_base + offset, false);
     f32p_inside = false;
     return done;
 }

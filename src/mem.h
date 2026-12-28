@@ -175,6 +175,10 @@ static inline void guest_write_block(uint32_t dst, const void *src, size_t len)
             continue;
         }
         uint32_t span;
+#if !defined(NO_PAGING)
+        if (!(dst % EGA128_PAGE_SIZE) && len >= EGA128_PAGE_SIZE)
+            ega128_page_overwritten(dst);
+#endif
         uint8_t *p = guest_span_ptr(dst, &span);
         size_t n = len < span ? len : span;
         dos_api_memcpy(p, in, n);

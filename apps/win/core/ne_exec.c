@@ -121,6 +121,11 @@ typedef struct {
     uint16_t ring0_selector;
     void *pe;                   /* a Win32 program's: its pe_run */
     unsigned api_calls;         /* calls since the last safe scheduler yield */
+    /* the emulator's way into another mode at once (below); NULL: none */
+    cpu_switch_fn mode_switch;
+    uint32_t gdt_linear;
+    uint16_t gdt_limit, pm_segment;
+    uint8_t at_once;            /* this call came by it */
 } win_ne_native_gate;
 
 /* Each protected-mode entry reloads TR. LTR marks the descriptor busy,
@@ -212,6 +217,224 @@ static uint16_t gateway_entry(const win_ne_native_gate *gate, uint16_t *ss3, uin
     return call_sp;
 }
 
+/* ---- The CPU's mode switched at once (win_ne_guest_io's mode_switch). The
+ * trampoline's code needs some 60 instructions for a call of the API and as
+ * many for a callback, and those that load tables and modes are the CPU's
+ * slowest. The gateway is one OUT in ring 0 then, and what its code does
+ * around it is done here, with the same frame on the ring 0 stack and the
+ * same scratch words: nothing else has to know. */
+
+/* How DOS has the CPU: Real Mode and its descriptor tables */
+static cpu_switch_t dos_mode;
+
+static cpu_switch_fn mode_switch(const win_ne_guest_io *io)
+{
+    return io->mode_switch ? (cpu_switch_fn)(uintptr_t)io->mode_switch() : NULL;
+}
+
+enum { AS_DATA, AS_STACK, AS_CODE };
+enum { FRAME_WORDS = 13, FRAME_WORDS_16 = 15 };     /* the gateway's registers (EAX last, but for a flat one) */
+
+/* The base of a segment ring 3 may have in that register. 0: not one the CPU
+ * would load without a word (its own code does it then, and takes the fault). */
+static int ring3_segment(const win_ne_native_gate *gate, uint32_t selector, int as,
+                         uint32_t *base, uint32_t *big)
+{
+    *base = *big = 0;
+    if (!(selector & 0xfffcu))
+        return as == AS_DATA;
+    if ((selector & 4u) || (selector & 0xffffu) + 7u - (selector & 7u) > gate->gdt_limit ||
+        (as != AS_DATA && (selector & 3u) != 3u))
+        return 0;
+    uint8_t *d = (uint8_t *)dos_guest_linear_ptr(gate->gdt_linear + (selector & 0xfff8u));
+    const uint8_t access = d[5];
+    if ((access & 0xf0u) != 0xf0u)      /* present, DPL 3, code or data */
+        return 0;
+    if (as == AS_CODE ? (access & 0x0cu) != 0x08u : as == AS_STACK ? (access & 0x0au) != 0x02u :
+        (access & 0x0au) == 0x08u)
+        return 0;
+    if (!(access & 1u))
+        d[5] = access | 1u;
+    *base = d[2] | (uint32_t)d[3] << 8 | (uint32_t)d[4] << 16 | (uint32_t)d[7] << 24;
+    *big = d[6] >> 6 & 1u;
+    return 1;
+}
+
+/* a request from protected mode: the gateway's, a callback's return */
+static int from_pm(const win_ne_native_gate *gate, const CPU *cpu)
+{
+    return gate->mode_switch &&
+           cpu->ext_accessors->get_seg16(cpu, WIN_CS) == gate->pm_segment;
+}
+
+/* Real Mode as the trampoline's code comes there, the registers kept */
+static void real_mode(const win_ne_native_gate *gate, CPU *cpu, cpu_switch_t *pm)
+{
+    gate->mode_switch(cpu, pm, &dos_mode);
+    for (unsigned i = 0; i < 8; i++)
+        cpu->gprx[i].r32 = pm->gpr[i];
+    cpu->ext_accessors->set_seg16(cpu, WIN_CS, gate->rm_segment);
+}
+
+/* The gateway's code up to its OUT. 0: no ring 0 stack */
+static int gateway_enter(const win_ne_native_gate *gate, CPU *cpu, uint16_t service,
+                         cpu_switch_t *pm)
+{
+    real_mode(gate, cpu, pm);
+    const uint16_t sp = (uint16_t)pm->gpr[regsp];
+    if (sp < WIN_NE_RING0_FLOOR || sp > WIN_NE_RING0_BYTES)
+        return 0;
+    const unsigned n = gate->pe ? FRAME_WORDS : FRAME_WORDS_16;
+    const uint16_t frame[FRAME_WORDS_16] = {    /* as pushed */
+        (uint16_t)pm->gpr[regax], (uint16_t)pm->gpr[regcx], (uint16_t)pm->gpr[regdx],
+        (uint16_t)pm->gpr[regbx], sp, (uint16_t)pm->gpr[regbp], (uint16_t)pm->gpr[regsi],
+        (uint16_t)pm->gpr[regdi], (uint16_t)pm->seg[WIN_DS], (uint16_t)pm->seg[WIN_ES],
+        (uint16_t)pm->flags, (uint16_t)pm->seg[WIN_FS], (uint16_t)pm->seg[WIN_GS],
+        (uint16_t)(pm->gpr[regax] >> 16), (uint16_t)pm->gpr[regax]
+    };
+    uint8_t *at = (uint8_t *)dos_guest_linear_ptr(gate->ring0_linear + sp);
+    for (unsigned i = 0; i < n; i++) {
+        at -= 2;
+        at[0] = (uint8_t)frame[i];
+        at[1] = (uint8_t)(frame[i] >> 8);
+    }
+    guest_put16(gate->scratch_linear + WIN_NE_BOOT_SVC_OFFSET, service);
+    guest_put16(gate->scratch_linear + WIN_NE_BOOT_CALL_SP_OFFSET, sp);
+    guest_put16(gate->scratch_linear + WIN_NE_BOOT_PM_SS_OFFSET, (uint16_t)pm->seg[WIN_SS]);
+    guest_put16(gate->scratch_linear + WIN_NE_BOOT_PM_SP_OFFSET, (uint16_t)(sp - 2u * n));
+    cpu->gprx[regdx].r16 = WINX86_BRIDGE_PORT;
+    return 1;
+}
+
+static void put_low(uint32_t *reg, uint16_t v)
+{
+    *reg = (*reg & 0xffff0000u) | v;
+}
+
+/* ... and from there on: the registers from the ring 0 stack (services change
+ * them there), the result (the CPU's AX, DX), the return to the caller */
+static void gateway_leave(const win_ne_native_gate *gate, CPU *cpu, cpu_switch_t *pm)
+{
+    const uint16_t ax = cpu->gprx[regax].r16, dx = cpu->gprx[regdx].r16;
+    const uint16_t sp = (uint16_t)pm->gpr[regsp];
+    const uint8_t *p = (const uint8_t *)dos_guest_linear_ptr(gate->ring0_linear + sp - 2u * FRAME_WORDS);
+#define FRAME(i) ((uint16_t)(p[2 * (FRAME_WORDS - 1 - (i))] | p[2 * (FRAME_WORDS - 1 - (i)) + 1] << 8))
+#define STACK(i) ((uint32_t)(p[2 * (FRAME_WORDS + (i))] | p[2 * (FRAME_WORDS + (i)) + 1] << 8))
+#define STACK32(i) (STACK(i) | STACK((i) + 1) << 16)
+    static const uint8_t in_frame[4] = { WIN_DS, WIN_ES, WIN_FS, WIN_GS }, at[4] = { 8, 9, 11, 12 };
+    const int flat = gate->pe != NULL;
+    const uint32_t ip = flat ? STACK32(0) : STACK(0), cs = flat ? STACK(2) : STACK(1);
+    uint32_t base[4], cs_base = 0, cs_big = 0, ss_base = 0, ss_big = 0, big;
+    int ok = 1;
+    for (unsigned i = 0; ok && i < 4; i++)
+        ok = ring3_segment(gate, FRAME(at[i]), AS_DATA, &base[i], &big);
+    const int outer = (cs & 3u) == 3u;
+    const uint32_t ss = flat ? STACK(6) : STACK(3);
+    if (ok && outer)
+        ok = ring3_segment(gate, cs, AS_CODE, &cs_base, &cs_big) &&
+             ring3_segment(gate, ss, AS_STACK, &ss_base, &ss_big);
+    else if (cs != gate->pm_segment)
+        ok = 0;
+    if (!ok) {                          /* the gateway's code after its OUT */
+        guest_put16(gate->scratch_linear + WIN_NE_BOOT_RESULT_AX_OFFSET, ax);
+        guest_put16(gate->scratch_linear + WIN_NE_BOOT_RESULT_DX_OFFSET, dx);
+        put_low(&pm->gpr[regsp], guest_get16(gate->scratch_linear + WIN_NE_BOOT_PM_SP_OFFSET));
+        pm->flags &= ~0x200u;
+        gate->mode_switch(cpu, NULL, pm);
+        return;
+    }
+    put_low(&pm->gpr[regcx], FRAME(1));
+    put_low(&pm->gpr[regbx], FRAME(3));
+    put_low(&pm->gpr[regbp], FRAME(5));
+    put_low(&pm->gpr[regsi], FRAME(6));
+    put_low(&pm->gpr[regdi], FRAME(7));
+    if (flat) {
+        pm->gpr[regax] = (uint32_t)dx << 16 | ax;
+        put_low(&pm->gpr[regdx], FRAME(2));
+    } else {
+        put_low(&pm->gpr[regax], ax);
+        put_low(&pm->gpr[regdx], dx);
+    }
+    put_low(&pm->flags, FRAME(10));
+    for (unsigned i = 0; i < 4; i++) {
+        pm->seg[in_frame[i]] = FRAME(at[i]);
+        pm->base[in_frame[i]] = base[i];
+    }
+    pm->ip = ip;
+    if (outer) {
+        pm->level = 3;
+        pm->seg[WIN_CS] = cs;
+        pm->base[WIN_CS] = cs_base;
+        pm->cs32 = cs_big;
+        pm->seg[WIN_SS] = ss;
+        pm->base[WIN_SS] = ss_base;
+        pm->ss32 = ss_big;
+        if (ss_big)
+            pm->gpr[regsp] = flat ? STACK32(4) : STACK(2);
+        else
+            put_low(&pm->gpr[regsp], (uint16_t)STACK(flat ? 4 : 2));
+    } else {
+        put_low(&pm->gpr[regsp], (uint16_t)(sp + (flat ? 8u : 4u)));
+    }
+#undef FRAME
+#undef STACK
+#undef STACK32
+    gate->mode_switch(cpu, NULL, pm);
+}
+
+/* The CPU, in its DOS context, into a procedure in ring 3, its other
+ * registers as they are. 0: not a place to go to like this */
+static int enter_ring3(const win_ne_native_gate *gate, CPU *cpu, uint32_t cs, uint32_t ip,
+                       uint32_t ss, uint32_t sp, uint32_t ds, uint32_t fs)
+{
+    cpu_switch_t pm = dos_mode;
+    uint32_t big;
+    if (!gate->mode_switch || !ring3_segment(gate, cs, AS_CODE, &pm.base[WIN_CS], &pm.cs32) ||
+        !ring3_segment(gate, ss, AS_STACK, &pm.base[WIN_SS], &pm.ss32) ||
+        !ring3_segment(gate, ds, AS_DATA, &pm.base[WIN_DS], &big) ||
+        !ring3_segment(gate, fs, AS_DATA, &pm.base[WIN_FS], &big))
+        return 0;
+    for (unsigned i = 0; i < 8; i++)
+        pm.gpr[i] = cpu->gprx[i].r32;
+    pm.gpr[regsp] = sp;
+    pm.ip = ip;
+    pm.flags = cpu->ext_accessors->get_flags(cpu, 0xffffffffu) & ~(WIN_NE_RING3_CLEAR | 0x500u);
+    pm.cr0 |= 1u;
+    pm.level = 3;
+    pm.seg[WIN_CS] = cs;
+    pm.seg[WIN_SS] = ss;
+    pm.seg[WIN_DS] = pm.seg[WIN_ES] = ds;
+    pm.base[WIN_ES] = pm.base[WIN_DS];
+    pm.seg[WIN_FS] = fs;
+    pm.seg[WIN_GS] = pm.base[WIN_GS] = 0;
+    pm.gdt_base = gate->gdt_linear;
+    pm.gdt_limit = gate->gdt_limit;
+    pm.idt_base = gate->scratch_linear - WIN_NE_BOOT_OFFSET + WIN_NE_FAULT_IDT_OFFSET;
+    pm.idt_limit = WIN_NE_FAULT_IDT_BYTES - 1u;
+    pm.tr = gate->tss_access_linear - 5u - gate->gdt_linear;
+    pm.tr_base = gate->ring0_linear;
+    pm.tr_limit = WIN_NE_TSS_BYTES - 1u;
+    pm.tss32 = 0;
+    gate->mode_switch(cpu, NULL, &pm);
+    return 1;
+}
+
+/* A call's native part has the CPU in its DOS context, the way back kept */
+static void to_dos(const win_ne_native_gate *gate, CPU *cpu, win_cpu_snapshot *transient)
+{
+    if (!gate->at_once)                 /* (or gateway_enter() has all of it) */
+        save_cpu(cpu, transient);
+    restore_cpu(cpu, gate->dos_context);
+}
+
+static void from_dos(const win_ne_native_gate *gate, CPU *cpu, const win_cpu_snapshot *transient)
+{
+    if (gate->at_once)
+        cpu->ext_accessors->set_seg16(cpu, WIN_CS, gate->rm_segment);
+    else
+        restore_cpu(cpu, transient);
+}
+
 /* what a callback into the running program needs (win_ne_guest_api_context
  * exec) */
 typedef struct {
@@ -253,8 +476,7 @@ static int invoke_native(void *opaque, CPU *cpu, uint16_t service)
     guest.ds = guest_get16(guest.frame - 22u);          /* as the gateway saved it */
 
     win_cpu_snapshot transient;
-    save_cpu(cpu, &transient);
-    restore_cpu(cpu, gate->dos_context);
+    to_dos(gate, cpu, &transient);
     int bad_before = gate->api->invalid_args;
     uint16_t from_cs = 0, from_ip = 0;
     if (win_ne_trace_call)
@@ -283,7 +505,7 @@ static int invoke_native(void *opaque, CPU *cpu, uint16_t service)
     if (handled == 1 && (gate->api->dead || gate->api->exited || gate->api->stopped))
         handled = WINX86_SERVICE_EXIT;
     gate->api->service = outer;
-    restore_cpu(cpu, &transient);
+    from_dos(gate, cpu, &transient);
     cpu->gprx[regax].r16 = guest.gprx[regax].r16;
     cpu->gprx[regdx].r16 = guest.gprx[regdx].r16;
     return handled;
@@ -291,10 +513,33 @@ static int invoke_native(void *opaque, CPU *cpu, uint16_t service)
 
 static int resume_native(void *opaque, CPU *cpu, uint16_t service)
 {
+    win_ne_native_gate *gate = (win_ne_native_gate *)opaque;
+    cpu_switch_t pm;
+    gate->at_once = (uint8_t)from_pm(gate, cpu);
+    if (gate->at_once) {
+        if (!gateway_enter(gate, cpu, service, &pm))
+            return 0;
+        int handled = invoke_native(opaque, cpu, service);
+        if (handled == 1)
+            gateway_leave(gate, cpu, &pm);
+        return handled;
+    }
     int handled = invoke_native(opaque, cpu, service);
     if (handled == 1)
-        make_tss_available(opaque);
+        make_tss_available(gate);
     return handled;
+}
+
+/* winx86_run(); a callback that returned from protected mode in Real Mode, as
+ * the trampoline's code would have it */
+static int run_bursts(CPU *cpu, win_ne_native_gate *gate, unsigned bursts)
+{
+    int rc = winx86_run(cpu, resume_native, gate, bursts);
+    if (rc == WINX86_OK && from_pm(gate, cpu)) {
+        cpu_switch_t pm;
+        real_mode(gate, cpu, &pm);
+    }
+    return rc;
 }
 
 static int read_guest(void *opaque, uint32_t linear, void *dst, uint32_t bytes)
@@ -363,11 +608,11 @@ static int preempt(CPU *cpu, win_ne_native_gate *gate)
      * stubs, the gateway) runs on to a point where it can be */
     uint16_t cs = cpu->ext_accessors->get_seg16(cpu, WIN_CS);
     if (cs == gate->rm_segment || (cs & 3u) != 3u)
-        return winx86_run(cpu, resume_native, gate, 1u);
+        return run_bursts(cpu, gate, 1u);
     if (win_ne_trace_turn)
         win_ne_trace_turn(cs, (uint16_t)cpu->ip);
     raise_vector(cpu, (int)WIN_NE_YIELD_VECTOR);
-    int rc = winx86_run(cpu, resume_native, gate, WIN_NE_EXEC_SLICE);
+    int rc = run_bursts(cpu, gate, WIN_NE_EXEC_SLICE);
     raise_done(cpu);
     return rc;
 }
@@ -412,7 +657,7 @@ static int run_guest(CPU *cpu, win_ne_native_gate *gate)
     make_tss_available(gate);
     uint16_t cs0 = cpu->ext_accessors->get_seg16(cpu, WIN_CS);
     win_trace_event("guest-enter", cs0, (uint16_t)cpu->ip);
-    int rc = winx86_run(cpu, resume_native, gate, WIN_NE_EXEC_SLICE);
+    int rc = run_bursts(cpu, gate, WIN_NE_EXEC_SLICE);
     unsigned privileged_steps = 0;
     while (!back_in_rm(cpu, gate, rc) && rc != WINX86_BAD_CONTEXT) {
         uint16_t cs = cpu->ext_accessors->get_seg16(cpu, WIN_CS);
@@ -485,6 +730,17 @@ uint32_t win_ne_callback(win_ne_guest_api_context *ctx, uint32_t proc, uint16_t 
 {
     const uint16_t words[5] = { hwnd, msg, wp, (uint16_t)(lp >> 16), (uint16_t)lp };
     return win_ne_call(ctx, proc, words, 5, NULL, 0);
+}
+
+/* the CPU, in its DOS context, at the callback entry of the trampoline */
+static void callback_code(CPU *cpu, uint16_t rm_segment)
+{
+    cpu->ext_accessors->set_flags(cpu, 0, WIN_NE_RING3_CLEAR);
+    cpu->ext_accessors->set_seg16(cpu, WIN_FS, 0);  /* (the gateway keeps them) */
+    cpu->ext_accessors->set_seg16(cpu, WIN_GS, 0);
+    cpu->ext_accessors->set_seg16(cpu, WIN_CS, rm_segment);
+    cpu->ip = cpu->next_ip = WIN_NE_CALLBACK_OFFSET - WIN_NE_BOOT_OFFSET;
+    cpu->prefetch_base = (uint32_t)-1;
 }
 
 static uint32_t call_with(win_ne_guest_api_context *ctx, uint32_t proc, const uint16_t *words,
@@ -580,12 +836,13 @@ static uint32_t call_with(win_ne_guest_api_context *ctx, uint32_t proc, const ui
     save_cpu(cpu, &here);
     win_ne_native_gate gate = run->gate;
     gate.dos_context = &here;
-    cpu->ext_accessors->set_flags(cpu, 0, WIN_NE_RING3_CLEAR);
-    cpu->ext_accessors->set_seg16(cpu, WIN_FS, 0);  /* (the gateway keeps them) */
-    cpu->ext_accessors->set_seg16(cpu, WIN_GS, 0);
-    cpu->ext_accessors->set_seg16(cpu, WIN_CS, run->gate.rm_segment);
-    cpu->ip = cpu->next_ip = WIN_NE_CALLBACK_OFFSET - WIN_NE_BOOT_OFFSET;
-    cpu->prefetch_base = (uint32_t)-1;
+    const uint16_t data = guest_get16(thunks + WIN_NE_CB_DS_OFFSET);
+    cpu->gprx[regax].r32 = data;        /* (the prologue's DS) */
+    cpu->gprx[regsi].r32 = 0;
+    cpu->gprx[regdi].r32 = di;
+    cpu->gprx[regcx].r32 = cx;
+    if (!enter_ring3(&gate, cpu, proc >> 16, proc & 0xffffu, ss, sp, data, 0))
+        callback_code(cpu, gate.rm_segment);
     int rc = take_back(cpu, &gate, run_guest(cpu, &gate));
     uint32_t result = 0;
     if (rc == WINX86_BAD_CONTEXT) {
@@ -694,6 +951,8 @@ static ne_run enter(CPU *cpu, const win_ne_guest_image *g, const win_ne_boot_arg
                     win_ne_guest_api_context *api, win_cpu_snapshot *old)
 {
     save_cpu(cpu, old);
+    if (args->direct)
+        mode_switch(&g->io)(cpu, &dos_mode, NULL);
     /* No device ticks are needed during this tiny guest transaction.
      * Interrupts must not enter the PM guest without a protected-mode IDT. */
     cpu->ext_accessors->set_flags(cpu, 0, WIN_NE_RING3_CLEAR);
@@ -712,7 +971,10 @@ static ne_run enter(CPU *cpu, const win_ne_guest_image *g, const win_ne_boot_arg
                   .ring0_linear = g->thunk_linear + WIN_NE_RING0_OFFSET,
                   .tss_access_linear = g->gdt_linear + g->tss_selector + 5u,
                   .rm_segment = args->rm_segment,
-                  .ring0_selector = g->ring0_selector },
+                  .ring0_selector = g->ring0_selector,
+                  .mode_switch = args->direct ? mode_switch(&g->io) : NULL,
+                  .gdt_linear = g->gdt_linear, .gdt_limit = g->gdt_limit,
+                  .pm_segment = args->pm_segment },
         .g = g
     };
     return run;
@@ -755,7 +1017,8 @@ static int execute(win_ne_guest_image *gp, const char *path, const char *cmdline
         .ne_ss = self ? gp->loader_stack : gp->ss, .ne_sp = sp,
         .gdt_limit = gp->gdt_limit, .gdt_linear = gp->gdt_linear,
         .tss = gp->tss_selector, .ring0 = gp->ring0_selector,
-        .exit_gate = gp->exit_gate, .cbret_gate = gp->cbret_gate
+        .exit_gate = gp->exit_gate, .cbret_gate = gp->cbret_gate,
+        .direct = mode_switch(&gp->io) != NULL
     };
     if (!stage(gp, &args, self ? win_ne_guest_global(gp, gp->loader_stack) :
                                  &gp->segments[gp->info.ss_index], cmdline, self)) {
@@ -858,7 +1121,8 @@ win_ne_guest_api_context *win_ne_host_open(void)
         .ne_ss = g->ss, .ne_sp = (uint16_t)(g->sp - 4u),
         .gdt_limit = g->gdt_limit, .gdt_linear = g->gdt_linear,
         .tss = g->tss_selector, .ring0 = g->ring0_selector,
-        .exit_gate = g->exit_gate, .cbret_gate = g->cbret_gate
+        .exit_gate = g->exit_gate, .cbret_gate = g->cbret_gate,
+        .direct = mode_switch(&g->io) != NULL
     };
     if (entry && stage(g, &args, &g->segments[g->info.ss_index], "", 0)) {
         win_cpu_snapshot old;
@@ -986,12 +1250,11 @@ static int pe_exception(pe_run *run, CPU *cpu)
         r.eip--;                            /* INT 3 (a trap): its own address, as NT has it */
     win_trace_event("pe-exception", (uint32_t)vector, r.eip);
     win_cpu_snapshot transient;
-    save_cpu(cpu, &transient);
-    restore_cpu(cpu, gate->dos_context);
+    to_dos(gate, cpu, &transient);
     uint32_t params[2], n, eip, esp;
     uint32_t code = win_pe_fault_code(run->ctx, vector, r.eip, params, &n);
     int rc = win_pe_exception(run->ctx, &r, vector, code, 0, n, params, &eip, &esp);
-    restore_cpu(cpu, &transient);
+    from_dos(gate, cpu, &transient);
     if (rc != 1)
         return rc;
     guest_put32(at + 16u, eip);
@@ -1027,12 +1290,11 @@ static int pe_raise(pe_run *run, CPU *cpu, uint32_t esp3)
         params[i] = p ? pe_rd32(p + 4 * i) : 0;
     win_trace_event("pe-raise", pe_rd32(s + 4), r.eip);
     win_cpu_snapshot transient;
-    save_cpu(cpu, &transient);
-    restore_cpu(cpu, gate->dos_context);
+    to_dos(gate, cpu, &transient);
     uint32_t eip, esp;
     int rc = win_pe_exception(ctx, &r, -1, pe_rd32(s + 4), pe_rd32(s + 8) & 1u, n, params, &eip,
                               &esp);
-    restore_cpu(cpu, &transient);
+    from_dos(gate, cpu, &transient);
     if (rc != 1)
         return rc;
     guest_put32(at, eip);                   /* the gate's o32 RETF: EIP, CS, ESP, SS */
@@ -1064,10 +1326,9 @@ static int invoke_pe(win_ne_native_gate *gate, CPU *cpu, uint16_t service)
             return 0;
         guest_put16(flags, (uint16_t)(guest_get16(flags) & ~0x200u));
         win_cpu_snapshot transient;
-        save_cpu(cpu, &transient);
-        restore_cpu(cpu, gate->dos_context);
+        to_dos(gate, cpu, &transient);
         int stop = ctx->yield && ctx->yield();
-        restore_cpu(cpu, &transient);
+        from_dos(gate, cpu, &transient);
         if (stop) {
             ctx->stopped = 1;
             return WINX86_SERVICE_EXIT;
@@ -1077,8 +1338,7 @@ static int invoke_pe(win_ne_native_gate *gate, CPU *cpu, uint16_t service)
     if (flags)
         return 0;                       /* a call is no interrupt */
     win_cpu_snapshot transient;
-    save_cpu(cpu, &transient);
-    restore_cpu(cpu, gate->dos_context);
+    to_dos(gate, cpu, &transient);
     uint32_t eax = 0;
     int bad_before = ctx->invalid_args;
     int handled = win_pe_api(ctx, esp3, service, &eax);
@@ -1095,7 +1355,7 @@ static int invoke_pe(win_ne_native_gate *gate, CPU *cpu, uint16_t service)
     }
     if (handled == 1 && (ctx->dead || ctx->exited || ctx->stopped))
         handled = WINX86_SERVICE_EXIT;
-    restore_cpu(cpu, &transient);
+    from_dos(gate, cpu, &transient);
     cpu->gprx[regax].r16 = (uint16_t)eax;
     cpu->gprx[regdx].r16 = (uint16_t)(eax >> 16);
     return handled;
@@ -1178,12 +1438,9 @@ uint32_t win_pe_call(win_pe_ctx *ctx, uint32_t proc, const uint32_t *args, int n
     pe_run inner = *run;
     inner.gate.dos_context = &here;
     inner.gate.pe = &inner;
-    cpu->ext_accessors->set_flags(cpu, 0, WIN_NE_RING3_CLEAR);
-    cpu->ext_accessors->set_seg16(cpu, WIN_FS, 0);  /* (the gateway keeps them) */
-    cpu->ext_accessors->set_seg16(cpu, WIN_GS, 0);
-    cpu->ext_accessors->set_seg16(cpu, WIN_CS, run->gate.rm_segment);
-    cpu->ip = cpu->next_ip = WIN_NE_CALLBACK_OFFSET - WIN_NE_BOOT_OFFSET;
-    cpu->prefetch_base = (uint32_t)-1;
+    if (!enter_ring3(&inner.gate, cpu, img->code_selector, proc, img->data_selector, esp,
+                     img->data_selector, img->fs_selector))
+        callback_code(cpu, inner.gate.rm_segment);
     int rc = take_back(cpu, &inner.gate, run_guest(cpu, &inner.gate));
     uint32_t result = 0;
     if (rc == WINX86_BAD_CONTEXT) {
@@ -1245,7 +1502,7 @@ static int pe_execute(win_pe_image *img, const char *path, const char *cmdline, 
         .gdt_limit = img->gdt_limit, .gdt_linear = img->gdt_linear,
         .tss = img->tss_selector, .ring0 = img->ring0_selector,
         .exit_gate = img->exit_gate, .cbret_gate = img->cbret_gate,
-        .flat = 1, .fs = img->fs_selector, .flat_ip = start, .flat_sp = esp
+        .direct = mode_switch(&img->io) != NULL, .flat = 1, .fs = img->fs_selector, .flat_ip = start, .flat_sp = esp
     };
     uint8_t tss[WIN_NE_TSS_BYTES];
     memset(tss, 0, sizeof(tss));
@@ -1275,6 +1532,8 @@ static int pe_execute(win_pe_image *img, const char *path, const char *cmdline, 
 
     win_cpu_snapshot old;
     save_cpu(cpu, &old);
+    if (args.direct)
+        mode_switch(&img->io)(cpu, &dos_mode, NULL);
     cpu->ext_accessors->set_flags(cpu, 0, WIN_NE_RING3_CLEAR);
     cpu->ext_accessors->set_seg16(cpu, WIN_FS, 0);  /* (the gateway keeps them) */
     cpu->ext_accessors->set_seg16(cpu, WIN_GS, 0);
@@ -1295,7 +1554,10 @@ static int pe_execute(win_pe_image *img, const char *path, const char *cmdline, 
     pe_run run = {
         .gate = { .dos_context = &old, .scratch_linear = linear, .ring0_linear = ring0,
                   .tss_access_linear = img->gdt_linear + img->tss_selector + 5u,
-                  .rm_segment = args.rm_segment, .ring0_selector = img->ring0_selector },
+                  .rm_segment = args.rm_segment, .ring0_selector = img->ring0_selector,
+                  .mode_switch = args.direct ? mode_switch(&img->io) : NULL,
+                  .gdt_linear = img->gdt_linear, .gdt_limit = img->gdt_limit,
+                  .pm_segment = args.pm_segment },
         .img = img, .ctx = ctx
     };
     run.gate.pe = &run;

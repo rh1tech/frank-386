@@ -16,15 +16,31 @@ static uint8_t *paging_file;        /* EGA128_VIRTUAL_RAM_SIZE */
 static uint32_t cache_pages;
 static unsigned long page_reads, page_writes;
 uint32_t video_profile_page_cache_count(void) { return cache_pages; }
-FRESULT f_open(FIL *f, const char *name, int how) { (void)name; (void)how; f->at = 0; return FR_OK; }
+static FATFS card = { 1, 100 };     /* a sector to a cluster; the page file has PAGEFILE_AT on */
+#define PAGEFILE_AT 1000u
+FRESULT f_open(FIL *f, const char *name, int how) { (void)name; (void)how; f->obj.fs = &card; return FR_OK; }
 FRESULT f_expand(FIL *f, unsigned long size, int now) { (void)f; (void)now; return size == EGA128_VIRTUAL_RAM_SIZE ? FR_OK : FR_INVALID_PARAMETER; }
-FRESULT f_close(FIL *f) { (void)f; return FR_OK; }
-FRESULT f_lseek(FIL *f, unsigned long to) { f->at = to; return FR_OK; }
-FRESULT f_read(FIL *f, void *to, UINT n, UINT *got) { memcpy(to, paging_file + f->at, n); *got = n; ++page_reads; return FR_OK; }
-FRESULT f_write(FIL *f, const void *from, UINT n, UINT *put) { memcpy(paging_file + f->at, from, n); *put = n; ++page_writes; return FR_OK; }
-FRESULT f_sync(FIL *f) { (void)f; return FR_OK; }
+FRESULT f_close(FIL *f) { f->obj.fs = NULL; return FR_OK; }
+FRESULT f_lseek(FIL *f, unsigned long to)
+{
+    if (to != CREATE_LINKMAP || f->cltbl[0] < 4u) return FR_INVALID_PARAMETER;
+    f->cltbl[1] = EGA128_VIRTUAL_RAM_SIZE / 512u;
+    f->cltbl[2] = PAGEFILE_AT - card.database + 2u;
+    return FR_OK;
+}
+static uint8_t *paging_sectors(LBA_t at, UINT count)
+{
+    if (at < PAGEFILE_AT || at + count > PAGEFILE_AT + EGA128_VIRTUAL_RAM_SIZE / 512u) {
+        fprintf(stderr, "sectors %u + %u are not the page file's\n", at, count);
+        exit(1);
+    }
+    return paging_file + (at - PAGEFILE_AT) * 512u;
+}
+DRESULT disk_read(BYTE drive, BYTE *to, LBA_t at, UINT count) { (void)drive; memcpy(to, paging_sectors(at, count), count * 512u); ++page_reads; return RES_OK; }
+DRESULT disk_write(BYTE drive, const BYTE *from, LBA_t at, UINT count) { (void)drive; memcpy(paging_sectors(at, count), from, count * 512u); ++page_writes; return RES_OK; }
+DRESULT disk_ioctl(BYTE drive, BYTE command, void *data) { (void)drive; (void)command; (void)data; return RES_OK; }
 
-/* The table against the cache: exact for the low pages, no window in it */
+/* The table against the cache: exact for the low pages that are not cold, no window in it */
 static bool paging_table_right(void)
 {
     static uint8_t want[EGA128_LOW_PAGES];
@@ -37,9 +53,11 @@ static bool paging_table_right(void)
 #if EMULATE_LTEMS
         low = low && !EMS_WINDOW(at);
 #endif
-        if (low) want[page] = (uint8_t)(slot + 1u);
+        const bool cold = cache_state[slot] & SLOT_COLD;
+        if (cold && (page == INVALID_PAGE || (cache_state[slot] & SLOT_PINNED) || *page_entry(page) == slot + 1u)) return false;
+        if (low && !cold) want[page] = (uint8_t)(slot + 1u);
         /* what differs from the file is to be written */
-        if (page != INVALID_PAGE && !slot_dirty(slot) && !cache_pinned[slot] &&
+        if (page != INVALID_PAGE && !slot_dirty(slot) && !(cache_state[slot] & SLOT_PINNED) &&
             memcmp(ram_pages + slot * EGA128_PAGE_SIZE, paging_file + at, EGA128_PAGE_SIZE)) return false;
     }
     for (uint32_t page = 0; fast && page < EGA128_LOW_PAGES; ++page)
@@ -57,7 +75,11 @@ static void paging_start(uint32_t pages)
     memset(backing_valid, 0xFF, sizeof(backing_valid));
 }
 
-/* Any access to 8 MiB, pages pinned and released, against plain memory */
+static unsigned long block_moves;
+/* Not RAM, or the page frame of EMS, for the plain memory */
+static bool windowed(uint32_t at, uint32_t bytes) { return at < 0x100000u && at + bytes > 0xA0000u; }
+
+/* Any access to 8 MiB, blocks, pages pinned and released, against plain memory */
 static int paging_pages(unsigned steps, uint32_t (*rnd)(void))
 {
     uint8_t *const plain = malloc(EGA128_VIRTUAL_RAM_SIZE);
@@ -71,7 +93,7 @@ static int paging_pages(unsigned steps, uint32_t (*rnd)(void))
         if (!(rnd() % 6u)) near = rnd() % (rnd() & 1 ? EGA128_LOW_SIZE : EGA128_VIRTUAL_RAM_SIZE);
         const uint32_t at = (near + (rnd() % 0x1800u)) % (EGA128_VIRTUAL_RAM_SIZE - 4u), v = rnd();
         uint32_t got = 0, want = 0, size = 1u << rnd() % 3u;
-        switch (rnd() % 8u) {
+        switch (rnd() % 9u) {
             case 0: case 1: case 2:
                 got = size == 1u ? ega128_mem_read8(at) : size == 2u ? ega128_mem_read16(at) : ega128_mem_read32(at);
                 memcpy(&want, plain + at, size);
@@ -83,8 +105,9 @@ static int paging_pages(unsigned steps, uint32_t (*rnd)(void))
                 memcpy(plain + at, &v, size);
                 break;
             case 6:
-                if (rnd() % 40u) break;
+                if (rnd() % 10u) break;
                 if (pin) {
+                    if (memcmp(pin, plain + pin_at, pin_size)) got = 1;
                     pin[rnd() % pin_size] ^= 0x55;      /* (the native side writes) */
                     memcpy(plain + pin_at, pin, pin_size);
                     ega128_unpin_pages(pin, pin_size);
@@ -96,6 +119,46 @@ static int paging_pages(unsigned steps, uint32_t (*rnd)(void))
                     if (pin && memcmp(pin, plain + pin_at, pin_size)) got = 1;
                 }
                 break;
+            case 7: {   /* blocks */
+                if (rnd() % 4u) break;
+                const uint32_t bytes = rnd() % (rnd() & 1 ? 0x300u : 0x2800u), to = rnd() & 1 ? at & ~(EGA128_PAGE_SIZE - 1u) : at;
+                uint32_t from = rnd() & 1 ? to + rnd() % 0x4000u : rnd();
+                from %= EGA128_VIRTUAL_RAM_SIZE - bytes;
+                if (to > EGA128_VIRTUAL_RAM_SIZE - bytes - 0x400u || windowed(to, bytes) || windowed(from, bytes)) break;
+                if (pin && (to < pin_at + pin_size && pin_at < to + bytes + 0x400u)) break;
+                switch (rnd() % 4u) {
+                    case 0: {   /* a sector at a time: bios_13h.c */
+                        const uint32_t page = to & ~(EGA128_PAGE_SIZE - 1u);
+                        if (windowed(page, EGA128_PAGE_SIZE)) break;
+                        for (uint32_t i = 0; i < EGA128_PAGE_SIZE; ++i) plain[page + i] = (uint8_t)(v + i * 3u);
+                        ega128_page_overwritten(page);
+                        guest_write_block(page, plain + page, 512);
+                        if (rnd() & 1) (void)ega128_mem_read8(rnd() % EGA128_VIRTUAL_RAM_SIZE);
+                        guest_write_block(page + 512, plain + page + 512, 512);
+                        break;
+                    }
+                    case 1:
+                        for (uint32_t i = 0; i < bytes; ++i) plain[to + i] = (uint8_t)(v + i * 5u);
+                        guest_write_block(to, plain + to, bytes);
+                        break;
+                    case 2: {   /* rep_ram(): both pages in the cache at once */
+                        uint32_t span;
+                        (void)guest_span_ptr_read(from, &span);
+                        uint8_t *const d = guest_span_ptr(to, &span);
+                        if (*guest_span_ptr_read(from, &span) != plain[from]) got = 1;
+                        *d ^= 0x33;
+                        plain[to] ^= 0x33;
+                        break;
+                    }
+                    default: {
+                        const bool overlap = to - from < bytes || from - to < bytes;
+                        if (ega128_move(to, from, bytes) == overlap) got = 1;
+                        else if (!overlap) memmove(plain + to, plain + from, bytes);
+                        ++block_moves;
+                    }
+                }
+                break;
+            }
             default:
                 if (!(rnd() % 200u) && !ega128_paging_flush()) got = 1;
         }
@@ -106,7 +169,7 @@ static int paging_pages(unsigned steps, uint32_t (*rnd)(void))
     }
     if (pin) ega128_unpin_pages(pin, pin_size);
     const bool same = ega128_paging_flush() && !memcmp(plain, paging_file, EGA128_VIRTUAL_RAM_SIZE);
-    printf("pages: %u steps, %lu read, %lu written%s\n", steps, page_reads, page_writes, same ? "" : ", the memory differs");
+    printf("pages: %u steps, %lu moves, %lu read, %lu written%s\n", steps, block_moves, page_reads, page_writes, same ? "" : ", the memory differs");
     free(plain);
     active = false;
     return !same;

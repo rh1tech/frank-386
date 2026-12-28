@@ -23,6 +23,9 @@ extern ega128_write32_fn ega128_mem_write32;
 extern ega128_guest_ptr_fn ega128_guest_ptr;
 extern ega128_span_ptr_fn ega128_mem_span_ptr;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 void ega128_select_direct_backend(void);
 
 #define EGA128_VIRTUAL_RAM_SIZE (8u << 20)
@@ -80,6 +83,9 @@ static inline __attribute__((always_inline)) bool ega128_cached(uint32_t addr, u
 
 bool ega128_paging_init(void);
 bool ega128_paging_active(void);
+/* Card sectors that the page file has while paging runs. Nobody else may write
+ * them, also not when DOS deleted the file and takes them for free ones. */
+bool ega128_pagefile_overlaps(uint32_t lba, uint32_t count);
 void *ega128_pin_pages(uint32_t addr, uint32_t bytes);
 void ega128_unpin_pages(const void *ptr, uint32_t bytes);
 const char *ega128_paging_post_label(void);
@@ -90,7 +96,16 @@ void ega128_pstore8(uint32_t addr, uint8_t value);
 void ega128_pstore16(uint32_t addr, uint16_t value);
 void ega128_pstore32(uint32_t addr, uint32_t value);
 uint8_t *ega128_page_ptr(uint32_t addr, uint32_t *span, bool write_access);
+/* The page at addr is about to be overwritten as a whole: if it is not in the
+ * cache, it gets a slot, but nobody reads in what is lost anyway. */
+void ega128_page_overwritten(uint32_t addr);
+/* Copies guest RAM (video memory by bytes) from one linear address to another
+ * by blocks. False: nothing done, this is for a loop over the bytes. */
+bool ega128_move(uint32_t to, uint32_t from, uint32_t length);
 bool ega128_cache_ptr_to_linear(const void *ptr, uint32_t *linear);
+#ifdef __cplusplus
+}
+#endif
 #endif
 
 #endif

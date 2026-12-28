@@ -14,11 +14,13 @@
 #define F32_HOT(name) __attribute__((noinline, used, section(".fast32.both"))) name
 #define F32_FLAT(name) __attribute__((noinline, used, section(".fast32.text"))) name     /* only in this variant */
 #define F32_PAGED(name) __attribute__((noinline, used, section(".fast32p.text"))) name
+#define F32_SIXTEEN(name) __attribute__((noinline, used, section(".fast32s.text"))) name
 #define F32_PAGED_DATA __attribute__((section(".fast32p.data")))
 #else
 #define F32_HOT(name) F32_CODE(name)
 #define F32_FLAT(name) F32_CODE(name)
 #define F32_PAGED(name) F32_CODE(name)
+#define F32_SIXTEEN(name) F32_CODE(name)
 #define F32_PAGED_DATA
 #endif
 #if !(defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__))
@@ -91,13 +93,13 @@ static inline void f32_x87(uint32_t *tables, const uint32_t *handlers)
 }
 /* One that needs more than the host's single precision, by fpu.c: D8 to DF
  * less D8. False: XRIP does it (#UD, or it uses EFLAGS). */
-static inline __attribute__((always_inline)) uint32_t f32_fpu_body(uint32_t opcode, uint32_t modrm, uint32_t address)
+static inline __attribute__((always_inline)) uint32_t f32_fpu_body(uint32_t opcode, uint32_t modrm, uint32_t address, bool opsz16)
 {
     CPU *const c = active_cpu;
     const uint32_t group = modrm >> 3 & 7u, st = modrm & 7u;
     if (modrm < 0xC0u)
         return (opcode == 1u && group == 1u) || (opcode == 3u && (group == 4u || group == 6u)) || (opcode == 5u && group == 5u)
-                   ? false : LENT(fpu_exec2)(c->fpu, c, false, (int)opcode, (int)group, 0, address);
+                   ? false : LENT(fpu_exec2)(c->fpu, c, opsz16, (int)opcode, (int)group, 0, address);
     switch (opcode) {
     case 1: if (modrm == 0xEFu || (group == 4u && (st & 2u))) return false; break;
     case 2: if (modrm != 0xE9u) return false; break;
@@ -108,7 +110,16 @@ static inline __attribute__((always_inline)) uint32_t f32_fpu_body(uint32_t opco
     }
     return LENT(fpu_exec1)(c->fpu, c, (int)opcode, (int)group, st);
 }
-uint32_t F32_CODE(f32_fpu)(uint32_t opcode, uint32_t modrm, uint32_t address) { return f32_fpu_body(opcode, modrm, address); }
+uint32_t F32_CODE(f32_fpu)(uint32_t opcode, uint32_t modrm, uint32_t address) { return f32_fpu_body(opcode, modrm, address, false); }
+/* One in 16-bit protected mode, all of it by fpu.c, or WAIT. False: XRIP does it. */
+uint32_t F32_CODE(f16_x87)(uint32_t address, uint32_t modrm, uint32_t opcode)
+{
+    if (opcode == 0x9Bu) return (cr0 & 0x0Au) != 0x0Au;
+    if (cr0 & (CR0_PG | 0x0Cu) || !active_cpu->fpu) return false;
+    const uint32_t done = f32_fpu_body(opcode - 0xD8u, modrm, address, true);
+    F16_WRITTEN();
+    return done;
+}
 
 /* Another stack segment for fast32: with base 0 and ESP, or the handlers of
  * fast32_own_stack, and other traces. */
@@ -140,12 +151,19 @@ static __attribute__((noinline)) void f16_tables(uint8_t what)
 {
     extern const uint32_t fast16_protected[][3], fast16_io[][3], fast16_protected_end[][3];
     const uint32_t (*e)[3] = fast16_protected;
-    if ((what == F16_REAL) != (f16_tables_are == F16_REAL))
-        for (; e != fast16_io; ++e) fast16_tables[(*e)[0]] = (*e)[what == F16_REAL ? 1 : 2];
+    if ((what == F16_REAL) != (f16_tables_are == F16_REAL)) {
+        extern const uint32_t fast16_own[][3], fast16_own_end[][3];
+        const unsigned to = what == F16_REAL ? 1 : 2;
+        for (; e != fast16_io; ++e) fast16_tables[(*e)[0]] = (*e)[to];
+        if (to == 1 || fast32_16)               /* (what is only there with that variant) */
+            for (e = fast16_own; e != fast16_own_end; ++e) fast16_tables[(*e)[0]] = (*e)[to];
+    }
     if ((what == F16_NO_IO) != (f16_tables_are == F16_NO_IO))
         for (e = fast16_io; e != fast16_protected_end; ++e) fast16_tables[(*e)[0]] = (*e)[what == F16_NO_IO ? 2 : 1];
     f16_tables_are = what;
 }
+/* The other variant of fast32 comes: nothing may lead into this one. */
+void fast32_tables_away(void) { if (f16_tables_are != F16_REAL) f16_tables(F16_REAL); }
 
 /* With paging fast16 has conventional memory only (f32p_low_there()): nothing
  * it does may fault. 0: a segment here is all in it; more can be ORed. */
@@ -165,6 +183,28 @@ static __attribute__((always_inline)) inline bool f16_code(uint16_t selector, ui
 
 /* What the stack of fast16 counts from */
 static inline uint32_t f16_stack(void) { return SS_BASE + (stack32 ? dwordregs[regsp] & 0xFFFF0000u : 0u); }
+
+/* A far call through a gate to an inner level, 16-bit code (WINN: every call
+ * of a Windows function). XRIP's far_call() does it, if nothing can fault;
+ * else, or if it is something else, false. */
+static __attribute__((noinline)) bool f16_gate(uint16_t selector, uint32_t ip)
+{
+    descriptor_t gate, code, stack;
+    if (cr0 & CR0_PG || !read_descriptor(selector, &gate)) return false;
+    const uint32_t type = gate.high >> 8 & 0x1Fu;           /* 4 and Ch: a call gate of the 286, the 386 */
+    if ((type | 8u) != 0x0Cu || !is_present(gate) || descriptor_dpl(gate) < cpl || descriptor_dpl(gate) < (selector & 3u) ||
+        !read_descriptor((uint16_t)(gate.low >> 16), &code) || !is_code(code) || !is_present(code) || is_conforming(code) || is_big(code) ||
+        descriptor_dpl(code) >= cpl)
+        return false;
+    const uint32_t level = descriptor_dpl(code);            /* as load_inner_stack() */
+    if (!read_descriptor(system_read16(tr.base + 4u + level * (tss32 ? 8u : 4u) + (tss32 ? 4u : 0u)), &stack) ||
+        !is_segment(stack) || !is_present(stack))
+        return false;
+    XRIP_IP = ip;
+    far_call(selector, 0, false);
+    f16_tables(cpl <= iopl ? F16_PROTECTED : F16_NO_IO);
+    return true;
+}
 
 /* An instruction that loads a segment register; ip: after its ModR/M and
  * displacement. 0: nothing is done, XRIP runs it; 2: SP is not enough any
@@ -209,8 +249,13 @@ uint32_t F32_LENT(f16_protected)(uint32_t address, uint32_t modrm, uint32_t opco
             }
             {
                 const uint16_t cs = XRIP_CS;
-                if (!f16_code((uint16_t)(target >> 16), (uint16_t)target, false)) return false;
-                if (opcode == 0x9A || (opcode == 0xFF && field == 3u)) {
+                const bool call = opcode == 0x9A || (opcode == 0xFF && field == 3u);
+                if (!f16_code((uint16_t)(target >> 16), (uint16_t)target, false)) {
+                    if (!call || !AWAY(f16_gate)((uint16_t)(target >> 16), ip)) return false;
+                    cpu_state.f16.stack = f16_stack();
+                    return stack32 ? 2u : true;
+                }
+                if (call) {
                     const uint16_t sp = (uint16_t)(XRIP_SP - 2u);
                     lent_write16(stack + sp, cs);
                     XRIP_SP = (uint16_t)(sp - 2u);
