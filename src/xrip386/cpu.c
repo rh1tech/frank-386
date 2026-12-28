@@ -629,6 +629,8 @@ static void far_return(bool size32, uint16_t release);
 static void interrupt_return(bool size32);
 
 static bool bios_escape(uint8_t id);
+static bool native_interrupt(uint8_t vector);
+static bool v86_ran; // V86 mode was used: "real mode" may be a monitor's, with pages of its own
 static void reset86(void);
 
 static XRIP_RARE_FN void real_interrupt(uint8_t vector);

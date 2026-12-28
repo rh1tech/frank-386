@@ -528,6 +528,7 @@ static LENT_CODE void task_switch(uint16_t selector, uint8_t reason, int32_t err
     load_ldtr(ldt);
     protected_mode = !v86;
     if (v86) { // a V86 task: segments as in real mode
+        v86_ran = true;
         cpl = 3;
         stack32 = 0;
         set_code32(0);
@@ -667,6 +668,7 @@ static XRIP_RARE_FN void protected_interrupt(uint8_t vector, int32_t error_code,
 #if XLAT_WORKLOAD_PROFILE
     if (software) workload_int(vector, wl_mode());
 #endif
+    if (software && native_interrupt(vector)) return;
     const bool from_v86 = v86;
     if (from_v86 && software && iopl < 3) raise_fault(13, 0);
     const uint16_t idt_error = vector * 8 + 2 + !software; // bit 0 (EXT): not caused by INT n
@@ -719,6 +721,7 @@ static __time_critical_func() void enter_v86(uint32_t offset, uint16_t selector,
     const uint32_t esp = pop32();
     const uint16_t ss = pop32(), es = pop32(), ds = pop32(), fs = pop32(), gs = pop32();
     flags_now()->value = flags & 0x37FD5;
+    v86_ran = true;
     protected_mode = 0; // segment loads work as in real mode now
     cpl = 3;
     stack32 = 0;

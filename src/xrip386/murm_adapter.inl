@@ -90,6 +90,98 @@ static XRIP_RARE_FN void real_interrupt(uint8_t vector)
     ifl = tf = false;
 }
 
+/* ---- INTs of a protected mode program that a native handler can take ----
+ * A DPMI host (DOS/4GW, CWSDPMI) goes to real mode and back for them, 180
+ * thousand clocks of its code with DOS/4GW, and many games ask for the mouse,
+ * or change the bank of an SVGA mode, several times a frame. Only functions
+ * that look at nothing but registers and run no guest code. */
+static bool native_takes(uint8_t vector, uint32_t eax)
+{
+    const uint32_t ax = eax & 0xFFFFu;
+    if (vector == 0x33) return (ax >= 3u && ax <= 6u) || ax == 0x0Bu;   /* where, which buttons, how far */
+    return vector == 0x10 && ax == 0x4F05u;                             /* the bank */
+}
+/* Would it come to our stub in real mode? */
+static bool native_vector(uint8_t vector)
+{
+    uint32_t to = pload32(vector * 4u);
+    uint32_t at = (to >> 16 << 4) + (uint16_t)to;
+    if (pload8(at) == 0xEAu) {                          /* (where a PC has INT 10h: a JMP to it) */
+        to = pload32(at + 1u);
+        at = (to >> 16 << 4) + (uint16_t)to;
+    }
+    return at == NATIVE_BIOS_STUB_PHYS + vector * NATIVE_BIOS_STUB_SIZE && !active_cpu->int_hooks[vector];
+}
+/* The vector in protected mode is as the host set it: its entries follow each
+ * other at the same distance. */
+static bool native_not_hooked(uint8_t vector)
+{
+    if ((vector + 2u) * 8u + 7u > idtr.limit) return false;
+    uint32_t selector[5], offset[5];
+    for (unsigned k = 0; k < 5; ++k) {
+        const uint32_t at = idtr.base + (vector - 2u + k) * 8u, low = system_read32(at), high = system_read32(at + 4u);
+        selector[k] = low >> 16;
+        offset[k] = (low & 0xFFFFu) | (high & 0xFFFF0000u);
+    }
+    for (unsigned k = 0; k < 3; k += 2) {
+        const uint32_t step = offset[k + 1u] - offset[k];
+        if (step - 1u < 64u && offset[k + 2u] - offset[k + 1u] == step && selector[k] == selector[k + 1u] && selector[k] == selector[k + 2u])
+            return true;
+    }
+    return false;
+}
+static XRIP_RARE_FN bool native_interrupt(uint8_t vector)
+{
+    if (v86_ran || active_cpu->bios || !protected_mode) return false;
+    uint32_t call[8], own[8];                           /* DPMI's EDI ESI EBP - EBX EDX ECX EAX */
+    uint32_t at = 0;
+    const bool simulated = vector == 0x31;              /* AX=0300h: BL is the INT, ES:(E)DI its registers */
+    if (simulated) {
+        if ((uint16_t)dwordregs[regax] != 0x0300u || (!code32 && dwordregs[regdi] >> 16) || !(segregs[reges] & ~3u)) return false;
+        vector = (uint8_t)dwordregs[regbx];
+        if (vector != 0x33 && vector != 0x10) return false;
+        at = segment_base[reges] + dwordregs[regdi];
+        call[7] = mem_read32(at + 28u);
+        if (!native_takes(vector, call[7]) || !native_vector(vector)) return false;
+        for (unsigned k = 0; k < 7; ++k) call[k] = mem_read32(at + k * 4u);
+    } else if (!native_takes(vector, dwordregs[regax]) || !native_vector(vector) || !native_not_hooked(vector)) {
+        return false;
+    }
+    flags_now();
+    const uint32_t flags = x86_flags.value;
+    if (simulated)
+        for (unsigned k = 0; k < 8; ++k) {
+            own[k] = dwordregs[k];
+            if (k != regsp) dwordregs[k] = call[7u - k];
+        }
+    const uint32_t ip = XRIP_IP;
+    active_cpu->ip = active_cpu->next_ip = ip;
+#if FAST16_STATS
+    uint32_t stat_t0;
+    const uint64_t noted = f16_native_begin(&stat_t0);
+#endif
+    rp2350_bios_handler(active_cpu, vector);
+#if FAST16_STATS
+    f16_native_end(vector, 0, stat_t0, noted);
+#endif
+    XRIP_IP = ip;
+    x86_flags.value = flags;
+    if (simulated) {
+        uint32_t changed = 0;
+        for (unsigned k = 0; k < 8; ++k) {
+            const uint32_t now = dwordregs[k];
+            dwordregs[k] = own[k];
+            if (k == regsp || now == call[7u - k]) continue;
+            call[7u - k] = now;
+            changed |= 1u << (7u - k);
+        }
+        for (unsigned k = 0; k < 8; ++k)                /* (a page fault here: all of it again) */
+            if (changed >> k & 1u) mem_write32(at + k * 4u, call[k]);
+        x86_flags.bits.CF = 0;
+    }
+    return true;
+}
+
 static bool bios_escape_impl(uint8_t id, bool leaf)
 {
     (void)leaf;
