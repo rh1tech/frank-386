@@ -19,6 +19,17 @@
 #include "../hang_dump.h"
 #endif
 
+/* What XRIP still has to do when fast16, fast32 and their traces run nearly
+ * everything: far calls, interrupts of protected mode, 32-bit operands. In
+ * flash then, and the SRAM is the traces' (docs/FDOS-JIT-architecture.md, 79.29). */
+#if FAST32 && FAST16_JIT && defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
+#define XRIP_RARE_FN __attribute__((section(".xrip_cold")))
+#elif FAST32 && FAST16_JIT && defined(NO_PAGING)
+#define XRIP_RARE_FN
+#else
+#define XRIP_RARE_FN __time_critical_func()
+#endif
+
 static CPU *active_cpu;
 cpu_state_t cpu_state; // cpu.h
 #define useseg cpu_state.useseg
@@ -229,7 +240,7 @@ static inline void note_pm_vram_write(uint32_t address)
 #define note_pm_vram_write(address) ((void)0)
 #endif
 
-static __time_critical_func() __attribute__((noinline)) void mem_write8_far(uint32_t address, uint8_t value) {
+static XRIP_RARE_FN __attribute__((noinline)) void mem_write8_far(uint32_t address, uint8_t value) {
     note_pm_vram_write(address);
     uint8_t *direct;
     if (CACHED_AT(address, 1, true, &direct)) { *direct = value; return; }
@@ -543,7 +554,7 @@ static __time_critical_func() INLINE void xlat_call_seen(void) {
 #endif
 
 // Near relative jump; with a 16-bit operand size EIP wraps at 64K.
-static __time_critical_func() INLINE void jump_relative(int32_t displacement) {
+static XRIP_RARE_FN INLINE void jump_relative(int32_t displacement) {
     xrip_ip += displacement;
     if (!opsize32) xrip_ip &= 0xFFFF;
     XLAT_BRANCH_SEEN();
@@ -581,12 +592,12 @@ static __time_critical_func() INLINE void writerm8(uint8_t rmval, uint8_t value)
 
 /* RMW: the memory address was resolved by readrm8/readrm16. */
 /* Keep the writeback out of run_instructions (and MOV/POP unchanged). */
-static __time_critical_func() __attribute__((noinline)) void writerm8_rmw(uint8_t rmval, uint8_t value) {
+static XRIP_RARE_FN __attribute__((noinline)) void writerm8_rmw(uint8_t rmval, uint8_t value) {
     if (mode < 3) mem_write8(ea, value);
     else putreg8(rmval, value);
 }
 
-static __time_critical_func() __attribute__((noinline)) void writerm16_rmw(uint8_t rmval, uint16_t value) {
+static XRIP_RARE_FN __attribute__((noinline)) void writerm16_rmw(uint8_t rmval, uint16_t value) {
     if (mode < 3) mem_write16(ea, value);
     else putreg16(rmval, value);
 }
@@ -618,7 +629,7 @@ static void interrupt_return(bool size32);
 static bool bios_escape(uint8_t id);
 static void reset86(void);
 
-static __time_critical_func() void real_interrupt(uint8_t vector);
+static XRIP_RARE_FN void real_interrupt(uint8_t vector);
 
 static __time_critical_func() void intcall86(uint8_t vector) {
     if (unlikely(cr0 & CR0_PE))
@@ -716,7 +727,7 @@ static __time_critical_func() inline __attribute__((always_inline)) bool conditi
     return result != (code & 1); // odd codes are the negations
 }
 
-static __time_critical_func() inline void flag_adc8(uint8_t v1, uint8_t v2, uint8_t v3) {
+static XRIP_RARE_FN inline void flag_adc8(uint8_t v1, uint8_t v2, uint8_t v3) {
     /* v1 = destination operand, v2 = source operand, v3 = carry flag */
     uint32_t dst = (uint32_t) v1 + (uint32_t) v2 + (uint32_t) v3;
     flag_szp8((uint8_t) dst);
@@ -725,7 +736,7 @@ static __time_critical_func() inline void flag_adc8(uint8_t v1, uint8_t v2, uint
     af = (((uint32_t)v1 ^ (uint32_t)v2 ^ dst) & 0x10) != 0;
 }
 
-static __time_critical_func() inline void flag_adc16(uint16_t v1, uint16_t v2, uint16_t v3) {
+static XRIP_RARE_FN inline void flag_adc16(uint16_t v1, uint16_t v2, uint16_t v3) {
     register uint32_t dst = (uint32_t) v1 + (uint32_t) v2 + (uint32_t) v3;
     flag_szp16((uint16_t) dst);
     of = (((dst ^ (uint32_t)v1) & (dst ^ (uint32_t)v2)) & 0x8000) != 0;

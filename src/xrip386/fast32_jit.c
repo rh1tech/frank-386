@@ -385,7 +385,7 @@ static bool eip_behind(uint32_t to)
     for (unsigned k = 0; k < sizeof(f) / sizeof(f[0]); ++k) if ((to & ~1u) == helper(f[k])) return true;
     return false;
 }
-#define SKIP(hw2, to) ((to) - (uint32_t)(uintptr_t)arena < arena_size || eip_behind(to) ? 2u : 0u)
+#define SKIP(hw2, to) (word != NO_WORD || eip_behind(to) ? 2u : 0u)
 /* Of each stack segment only its own traces can be found: the others have
  * their key and that of now in the upper bits of the tag. */
 static uint32_t stack_key, stack_base;
@@ -539,7 +539,7 @@ static void put_exit(uint32_t at, uint32_t ip)
 static void kill(unsigned k)
 {
     trace_t *const t = TRACE_AT(k);
-    const uint32_t at = (uint32_t)(uintptr_t)arena + 4u * start[k] + HEAD;
+    const uint32_t at = host_at(start[k]) + HEAD;
     jit16_slot_t *const s = slot_of(t->base, t->ip);
     if (s && (s->code & ~1u) == at) s->tag = GONE;
     put_exit(at, t->ip);
@@ -662,7 +662,7 @@ uint32_t jit32_trap[2];             /* pc, address */
 bool f32p_traps;
 uint32_t f32p_trap(uint32_t pc, uint32_t address)
 {
-    if (!paged || !jit32_running || pc - (uint32_t)(uintptr_t)arena >= arena_size ||
+    if (!paged || !jit32_running || word_at(pc) == NO_WORD ||
         address - F32P_TRAP_FROM >= F32P_TRAP_TO - F32P_TRAP_FROM) return 0;
     jit32_stats.trapped++;
     jit32_trap[0] = pc;
@@ -3431,7 +3431,7 @@ bool jit32_record_end(bool stuck)
     t->n_outs = (uint8_t)T.n_outs;
     memcpy(SITES(t), T.site, T.n_sites * sizeof(site_t));
     memcpy(OUTS(t), T.out, T.n_outs * sizeof(x87_out_t));
-    const uint32_t at = (uint32_t)(uintptr_t)arena + 4u * start[n_traces] + HEAD;
+    const uint32_t at = host_at(start[n_traces]) + HEAD;
     put_code(at - 8u, id);
     put_code(at - 4u, rec.head);
     memcpy((void *)(uintptr_t)at, T.code, len);
@@ -3440,8 +3440,7 @@ bool jit32_record_end(bool stuck)
         put_code(at + T.call[k].pos, branch_bits(at + T.call[k].pos, T.call[k].to, T.call[k].link));
     xlat_sync_code((void *)(uintptr_t)(at - 8u), len + 8u);
     number[n_traces] = (uint16_t)id;
-    start[n_traces + 1u] = (uint16_t)(start[n_traces] + words);
-    n_traces++;
+    placed(words);
     const uint32_t heat = rec.jumps * T.n * JIT16_WORTH / 128u;
     HEATS[id] = (uint16_t)(heat < 0x9000u ? heat : 0x9000u);
     enter(rec.head_cs, rec.head, at | 1u);
@@ -3621,7 +3620,7 @@ void jit32_dump(const char *name)
     FILE *f = fopen(name, "w");
     for (unsigned k = 0; k < n_traces; ++k) {
         const trace_t *const t = TRACE_AT(k);
-        fprintf(f, "%x %x %08X %u insns heat %u%s", (unsigned)(uintptr_t)arena + 4u * start[k] + HEAD, t->len, t->ip, t->n,
+        fprintf(f, "%x %x %08X %u insns heat %u%s", (unsigned)host_at(start[k]) + HEAD, t->len, t->ip, t->n,
                 HEATS[number[k]], !t->live ? " dead" : t->base ? " stack" : "");
         for (unsigned r = 0; r < t->n_ranges; ++r) fprintf(f, " %X-%X", (unsigned)RANGE(t, r).lo, (unsigned)RANGE(t, r).hi);
         fputc('\n', f);
@@ -3630,7 +3629,7 @@ void jit32_dump(const char *name)
     char code[256];
     snprintf(code, sizeof(code), "%s.bin", name);
     if (!(f = fopen(code, "wb"))) return;
-    fwrite(arena, 1, arena_size, f);
+    for (unsigned i = 0; i < n_banks; ++i) fwrite((void *)(uintptr_t)(bank[i].host + 4u * bank[i].from), 4, bank[i].to - bank[i].from, f);
     fclose(f);
 }
 #endif

@@ -190,11 +190,11 @@ static LENT_CODE void paged_write_slow(uint32_t a, uint32_t v, uint32_t width) {
 #define TLB_ENTRY(a) (&tlb[((a) >> 12) & (TLB_SIZE - 1)])
 #define TLB_HOST(entry, a) ((void *) (uintptr_t) ((entry)->host + (a)))
 
-static __time_critical_func() uint8_t paged_read8(uint32_t a) {
+static XRIP_RARE_FN uint8_t paged_read8(uint32_t a) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
     return TLB_HIT(entry, read, a, 1) ? *(uint8_t *) TLB_HOST(entry, a) : (uint8_t) LENT(paged_read_slow)(a, 1);
 }
-static __time_critical_func() uint16_t paged_read16(uint32_t a) {
+static XRIP_RARE_FN uint16_t paged_read16(uint32_t a) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
     if (!TLB_HIT(entry, read, a, 2)) return (uint16_t) LENT(paged_read_slow)(a, 2);
     uint16_t value;
@@ -208,12 +208,12 @@ static __time_critical_func() uint32_t paged_read32(uint32_t a) {
     __builtin_memcpy(&value, TLB_HOST(entry, a), 4);
     return value;
 }
-static __time_critical_func() void paged_write8(uint32_t a, uint8_t v) {
+static XRIP_RARE_FN void paged_write8(uint32_t a, uint8_t v) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
     if (TLB_HIT(entry, write, a, 1)) *(uint8_t *) TLB_HOST(entry, a) = v;
     else LENT(paged_write_slow)(a, v, 1);
 }
-static __time_critical_func() void paged_write16(uint32_t a, uint16_t v) {
+static XRIP_RARE_FN void paged_write16(uint32_t a, uint16_t v) {
     const tlb_entry_t *const entry = TLB_ENTRY(a);
     if (TLB_HIT(entry, write, a, 2)) __builtin_memcpy(TLB_HOST(entry, a), &v, 2);
     else LENT(paged_write_slow)(a, v, 2);
@@ -395,7 +395,7 @@ static __time_critical_func() void set_code_segment(uint16_t selector, descripto
     xrip_ip = offset;
 }
 
-static __time_critical_func() void load_stack(uint16_t selector, uint32_t esp) {
+static XRIP_RARE_FN void load_stack(uint16_t selector, uint32_t esp) {
     descriptor_t d;
     if (!read_descriptor(selector, &d) || !is_segment(d)) raise_fault(10, selector & ~3u); // #TS
     if (!is_present(d)) raise_fault(12, selector & ~3u);
@@ -407,7 +407,7 @@ static __time_critical_func() void load_stack(uint16_t selector, uint32_t esp) {
 }
 
 // The stack for a more privileged level comes from the TSS: SS0:ESP0 and so on.
-static __time_critical_func() void load_inner_stack(uint8_t level) {
+static XRIP_RARE_FN void load_inner_stack(uint8_t level) {
     if (tss32) {
         const uint32_t esp = system_read32(tr.base + 4 + level * 8);
         load_stack(system_read16(tr.base + 8 + level * 8), esp);
@@ -548,7 +548,7 @@ static LENT_CODE void task_switch(uint16_t selector, uint8_t reason, int32_t err
     if (error_code != NO_ERROR_CODE) AWAY(push32)(error_code);
 }
 
-static __time_critical_func() void far_jump(uint16_t selector, uint32_t offset) {
+static XRIP_RARE_FN void far_jump(uint16_t selector, uint32_t offset) {
     if (!protected_mode) {
         xrip_ip = offset;
         load_segment(regcs, selector);
@@ -576,7 +576,7 @@ static __time_critical_func() void far_jump(uint16_t selector, uint32_t offset) 
     set_code_segment(selector, code, cpl, offset);
 }
 
-static __time_critical_func() void far_call(uint16_t selector, uint32_t offset, bool size32) {
+static XRIP_RARE_FN void far_call(uint16_t selector, uint32_t offset, bool size32) {
     if (!protected_mode) {
         push_sized(XRIP_CS, size32);
         push_sized(xrip_ip, size32);
@@ -626,7 +626,7 @@ static __time_critical_func() void far_call(uint16_t selector, uint32_t offset, 
 }
 
 // After a return to an outer level, ES, DS, FS and GS that the new level may not use become null.
-static __time_critical_func() void null_inner_segments(void) {
+static XRIP_RARE_FN void null_inner_segments(void) {
     static const uint8_t data_registers[4] = {reges, regds, regfs, reggs};
     for (int i = 0; i < 4; i++) {
         const uint8_t segment = data_registers[i];
@@ -638,7 +638,7 @@ static __time_critical_func() void null_inner_segments(void) {
     }
 }
 
-static __time_critical_func() void far_return(bool size32, uint16_t release) {
+static XRIP_RARE_FN void far_return(bool size32, uint16_t release) {
     const uint32_t offset = pop_sized(size32);
     const uint16_t selector = pop_sized(size32);
     stack_add(release);
@@ -665,7 +665,7 @@ static __time_critical_func() void far_return(bool size32, uint16_t release) {
 
 // ---- Interrupts and exceptions (chapter 9) ------------------------------------------------------
 
-static __time_critical_func() void protected_interrupt(uint8_t vector, int32_t error_code, bool software) {
+static XRIP_RARE_FN void protected_interrupt(uint8_t vector, int32_t error_code, bool software) {
 #if XLAT_STREAM_TRACE
     if (software) st_int(vector);
 #endif
@@ -738,7 +738,7 @@ static __time_critical_func() void enter_v86(uint32_t offset, uint16_t selector,
     xrip_ip = offset & 0xFFFF;
 }
 
-static __time_critical_func() void interrupt_return(bool size32) {
+static XRIP_RARE_FN void interrupt_return(bool size32) {
     if (v86) check_v86_iopl(); // with IOPL 3 it works as in real mode
 #if XLAT_STREAM_TRACE
     st_iret();
@@ -787,7 +787,7 @@ static __time_critical_func() void external_interrupt(uint8_t vector) {
 
 // exec86() comes here after raise_fault(): the instruction is undone (EIP, ESP) and the exception
 // goes through the IDT. A fault while delivering one is a double fault; one more resets the CPU.
-static __time_critical_func() void deliver_fault(void) {
+static XRIP_RARE_FN void deliver_fault(void) {
     static uint8_t depth;
     supervisor_access = 0;
     xrip_ip = firstip;
@@ -809,7 +809,7 @@ static __time_critical_func() void deliver_fault(void) {
 
 // IN, OUT, INS, OUTS: every port byte needs a 0 bit in the I/O permission bitmap of the 386 TSS
 // (its offset is at 66h); otherwise #GP(0).
-static __time_critical_func() void check_io_permission(uint16_t port, uint8_t size) {
+static XRIP_RARE_FN void check_io_permission(uint16_t port, uint8_t size) {
     if (!tss32) raise_fault(13, 0);
     const uint32_t byte = system_read16(tr.base + 0x66) + port / 8u;
     if (byte + 1 > tr.limit) raise_fault(13, 0);
@@ -942,7 +942,7 @@ static __attribute__((noinline)) bool move_special(uint8_t opcode) {
 }
 
 // 0F system instructions; false if the opcode is not one of them (or not valid here).
-static __time_critical_func() __attribute__((noinline)) bool op_0f_system(uint8_t opcode) {
+static XRIP_RARE_FN __attribute__((noinline)) bool op_0f_system(uint8_t opcode) {
     switch (opcode) {
         case 0x00: return protected_mode && group6();
         case 0x01: return group7();

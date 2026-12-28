@@ -261,8 +261,8 @@ struct translation {
 #define JIT16_BIG_TRACES 1300u
 #define JIT16_BIG_SLOTS 2048u
 #endif
-#define BIG_TRACES JIT16_BIG_TRACES
-#define BIG_SLOTS JIT16_BIG_SLOTS
+#define BIG_TRACES(size) JIT16_BIG_TRACES
+#define BIG_SLOTS(size) JIT16_BIG_SLOTS
 static struct jit16_memory {
     struct rec path;
     struct translation t;
@@ -341,7 +341,7 @@ static uint32_t movw_r0(uint32_t ip)
 static void kill(unsigned k)
 {
     trace_t *const t = TRACE_AT(k);
-    const uint32_t at = (uint32_t)(uintptr_t)arena + 4u * start[k] + 4u;
+    const uint32_t at = host_at(start[k]) + 4u;
     jit16_slot_t *const s = slot_of(t->base, t->ip);
     if (s && (s->code & ~1u) == at)
         s->tag = GONE;
@@ -2458,7 +2458,7 @@ bool jit16_record_end(bool stuck)
     t->live = 1;
     t->n_sites = (uint8_t)T.n_sites;
     memcpy(SITES(t), T.site, T.n_sites * sizeof(site_t));
-    const uint32_t at = (uint32_t)(uintptr_t)arena + 4u * start[n_traces] + 4u;
+    const uint32_t at = host_at(start[n_traces]) + 4u;
     put_code(at - 4u, id | rec.head << 16);
     memcpy((void *)(uintptr_t)at, T.code, len);
     memset((void *)(uintptr_t)(at + len), 0, 4u * words - 4u - len);    /* (compact() reads it) */
@@ -2466,8 +2466,7 @@ bool jit16_record_end(bool stuck)
         put_code(at + T.call[k].pos, branch_bits(at + T.call[k].pos, T.call[k].to, T.call[k].link));
     xlat_sync_code((void *)(uintptr_t)(at - 4u), len + 4u);
     number[n_traces] = (uint16_t)id;
-    start[n_traces + 1u] = (uint16_t)(start[n_traces] + words);
-    n_traces++;
+    placed(words);
     const uint32_t heat = rec.jumps * T.n * JIT16_WORTH / 128u;
     /* (a period adds up to JIT16_PERIOD * 8: it never becomes FREE) */
     HEATS[id] = (uint16_t)(heat < 0x9000u ? heat : 0x9000u);
@@ -2486,7 +2485,7 @@ void jit16_dump(const char *name)
     FILE *f = fopen(name, "w");
     for (unsigned k = 0; k < n_traces; ++k) {
         const trace_t *const t = TRACE_AT(k);
-        fprintf(f, "%x %x %05X:%04X %u insns%s", (uint32_t)(uintptr_t)arena + 4u * start[k] + 4u, t->len, LINEAR(t->base), t->ip, t->n, t->live ? "" : " dead");
+        fprintf(f, "%x %x %05X:%04X %u insns%s", host_at(start[k]) + 4u, t->len, LINEAR(t->base), t->ip, t->n, t->live ? "" : " dead");
         for (unsigned r = 0; r < t->n_ranges; ++r) fprintf(f, " %05X-%05X", t->range[r].lo, t->range[r].hi);
         fprintf(f, "\n");
     }
@@ -2495,7 +2494,7 @@ void jit16_dump(const char *name)
     char code[256];
     snprintf(code, sizeof(code), "%s.bin", name);
     if (!(f = fopen(code, "wb"))) return;
-    fwrite(arena, 1, arena_size, f);
+    for (unsigned i = 0; i < n_banks; ++i) fwrite((void *)(uintptr_t)(bank[i].host + 4u * bank[i].from), 4, bank[i].to - bank[i].from, f);
     fclose(f);
 }
 #endif
