@@ -31,6 +31,7 @@ static unsigned f_len;
 static bool reading;                    /* CMD18 */
 static uint32_t block;
 static int writing;                     /* 1 one block, 2 several; -1: none is expected */
+static unsigned long begun;             /* flips, when the transfer began */
 static unsigned w_len, w_at;
 static uint8_t w_data[515];
 static bool deaf;                       /* no CMD0 during a read */
@@ -103,7 +104,8 @@ static void command(void)
     ++commands;
     if (reading && c == 0 && deaf) return;      /* the host must stop the read first */
     if ((reading || writing) && c != 12 && c != 0) {
-        if (!noisy()) { fprintf(stderr, "CMD%u during a transfer\n", c); abort(); }
+        /* (its end can be lost, and the bus is a good one since then) */
+        if (!noisy() && flips == begun) { fprintf(stderr, "CMD%u during a transfer\n", c); abort(); }
         q_len = q_at = 0; answer(0xFF); answer(4);
         return;
     }
@@ -146,10 +148,10 @@ static void command(void)
         case 23: assert(was_app); answer(0); return;
         case 17: case 18: block = block_of(a); if (block >= SECTORS) { answer(0x40); return; }
             answer(0);
-            if (c == 18) reading = true;
+            if (c == 18) { reading = true; begun = flips; }
             data(card[block++], 512);
             return;
-        case 24: case 25: block = block_of(a); assert(block < SECTORS); answer(0); writing = c == 24 ? 1 : 2; w_len = 0; return;
+        case 24: case 25: block = block_of(a); assert(block < SECTORS); answer(0); writing = c == 24 ? 1 : 2; w_len = 0; begun = flips; return;
         default:                        /* (noise can be right by its CRC7) */
             if (!noisy()) { fprintf(stderr, "CMD%u?\n", c); abort(); }
             answer(4);
