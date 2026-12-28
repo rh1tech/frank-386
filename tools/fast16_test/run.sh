@@ -6,15 +6,31 @@
 #   tools/fast16_test/run.sh --32 [programs per CPU] [seed]      fast32 (fast32_m33.S), flat protected mode; and with paging (fast32p_m33.S)
 #   tools/fast16_test/run.sh --jit32 [programs per CPU] [seed]   and its traces (fast32_jit.c)
 #   tools/fast16_test/run.sh --protected [programs per CPU] [seed]      fast16 in 16-bit protected mode
+#   tools/fast16_test/run.sh --paging [programs per CPU] [seed]  the firmware with guest-RAM paging (paging_test.h)
 #   tools/fast16_test/run.sh --bench     ARM instructions per x86 instruction
 # With EMS=1 in the environment as in a build with EMM=ON: D0000-DFFFF is no RAM.
 set -euo pipefail
 cd "$(dirname "$0")"
 out="${TMPDIR:-/tmp}/fast16_test"
-flags=(-g -O2 -mthumb -march=armv7ve+fp -mtune=cortex-m33 -static -no-pie -fno-pie -fno-stack-protector -w
-    -DNO_PAGING -DFAST16=1 -DFAST32=1 -DFAST16_COUNT -Istub -I../../src)
-[[ -z "${EMS:-}" ]] || flags+=(-DEMULATE_LTEMS=1 -DEMS_START=0xD0000ul -DEMS_END=0xE0000ul)
+model=()
+[[ -z "${EMS:-}" ]] || model=(-DEMULATE_LTEMS=1 -DEMS_START=0xD0000ul -DEMS_END=0xE0000ul)
+build=(-g -O2 -mthumb -march=armv7ve+fp -mtune=cortex-m33 -static -no-pie -fno-pie -fno-stack-protector -w)
+flags=("${build[@]}" -DNO_PAGING -DFAST16=1 -DFAST32=1 -DFAST16_COUNT -Istub -I../../src "${model[@]}")
 sources=(fast16_test.c ../../src/xrip386/fast16_m33.S ../../src/xrip386/fast32_m33.S ../../src/xrip386/fast32p_m33.S ../../src/fpu.c)
+if [[ "${1:-}" == --paging ]]; then
+    flags=("${build[@]}" -Istub_paging -Istub -I../../src "${model[@]}")
+    pids=()
+    for mode in real protected; do
+        arm-linux-gnueabihf-gcc "${flags[@]}" $([[ $mode == real ]] || echo -DPROTECTED) fast16_test.c ../../src/fpu.c -lm \
+            -Wl,-z,noexecstack -o "$out-paging-$mode"
+        for k in $(seq "$(nproc)"); do
+            qemu-arm "$out-paging-$mode" "${2:-12000}" $((${3:-1} + k * 10000000)) | grep -v '^\[op_' & pids+=($!)
+        done
+    done
+    qemu-arm "$out-paging-real" --pages 3000000 "${3:-1}"
+    for p in "${pids[@]}"; do wait "$p"; done
+    exit
+fi
 if [[ "${1:-}" == --32 || "${1:-}" == --protected ]]; then
     test=fast32_test.c
     [[ "$1" == --32 ]] || { test=fast16_test.c; flags+=(-DPROTECTED); }

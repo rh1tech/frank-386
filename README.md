@@ -65,6 +65,8 @@ In the paging firmware, with a profile of 64/128 KiB VRAM, the unused tail of th
 
 The paging implementation lives in `src/ega128_paging.c`. SD-backed paging uses `tmp/pagefile.sys`; supported hardware can use its PSRAM paging backend when available.
 
+Without PSRAM the CPU finds a cached page of the first megabyte and the HMA in a table (`src/ega128_paging.h`), and the interpreter does `REP MOVS` and `REP STOS` by blocks (`src/xrip386/rep_string.inl`). The blocks also work when this firmware has found QSPI PSRAM. `tools/fast16_test/run.sh --paging` compares both with the interpreter that takes one element at a time.
+
 ## EMM (for -emm.uf2 only)
 
 EMM (Expanded Memory Manager) is the software driver used to manage EMS (Expanded Memory Specification) in DOS.
@@ -192,6 +194,13 @@ Ctrl+Alt+Del - soft reset
 
 In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager highlights its row. It is the first there is of: the SD card if the **SD-CARD** row says `First`, FDD-0, FDD-1, the hard disk images ATA0-0 to ATA1-1, the SD card if the row says `Last`. CD-ROM drives and their images are never shown. If nothing is left to show, the SD card is switched on as `Last`.
 
+
+## TODO: guest-RAM paging speed
+
+- [x] Table of cached pages for the CPU, `REP MOVS` and `REP STOS` by blocks.
+- [ ] Time both on a board, without and with PSRAM: so far only ARM instructions are counted.
+- [ ] `fast16` for the paging firmware, with the same table (now it needs `NO_PAGING=ON`).
+- [ ] A better page to replace than the next in turn, which may be one in use.
 
 ## Source layout
 
