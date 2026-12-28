@@ -814,6 +814,14 @@ static void run(bool fast, unsigned steps, uint32_t from)
     }
 }
 
+static void other_stack(struct state *t)            /* another stack segment */
+{
+    static const uint8_t selector[] = { 0x18, 0x18, 0x20, 0x20, 0x28, 0x30 };
+    t->seg[regss] = selector[below(6)];
+    t->gpr[4] = below(8) ? 0x800u + below(0x800u) * 4u : below(2) ? below(0x40u) : 0xFFC0u + below(0x40u);
+    if (!below(8) && t->seg[regss] != 0x20) t->gpr[4] |= rnd() << 16;
+    else if (t->seg[regss] == 0x20) t->gpr[4] += 0x4000u;
+}
 static int program(uint32_t seed)
 {
     now = seed;
@@ -829,12 +837,8 @@ static int program(uint32_t seed)
     paging = false;
     base = level = 0;
     for (int k = 0; k < 6; ++k) t.seg[k] = k == regcs ? 8 : 0x10;
-    if (!paged && !below(3)) {                                /* another stack segment */
-        static const uint8_t selector[] = { 0x18, 0x18, 0x20, 0x20, 0x28, 0x30 };
-        t.seg[regss] = selector[below(6)];
-        t.gpr[4] = below(8) ? 0x800u + below(0x800u) * 4u : below(2) ? below(0x40u) : 0xFFC0u + below(0x40u);
-        if (!below(8) && t.seg[regss] != 0x20) t.gpr[4] |= rnd() << 16;
-        else if (t.seg[regss] == 0x20) t.gpr[4] += 0x4000u;
+    if (!paged && !below(3)) {
+        other_stack(&t);
         if (rnd() & 1) t.gpr[5] = t.gpr[4] + below(0x100u);
     }
     if (!paged && !below(4)) t.seg[reges] = (uint16_t)ANY(0x18, 0x20, 0x28, 0x30);      /* what an interrupt handler gets */
@@ -981,6 +985,7 @@ static int program(uint32_t seed)
         for (int k = 0; k < 8; ++k) if (k != 4) t.gpr[k] = below(4) ? place() : value32();
         t.flags = (rnd() & 0x0CD5u) | 0x0202u;
     }
+    if (!paged && r % 4u == 2u && !(mix >> 22 & 3u)) other_stack(&t);     /* the traces are for that of t0 */
 
     set(&t);
     stray = false;

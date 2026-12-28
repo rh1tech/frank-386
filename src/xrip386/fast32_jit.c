@@ -390,9 +390,10 @@ static bool eip_behind(uint32_t to)
 /* Of each stack segment only its own traces can be found: the others have
  * their key and that of now in the upper bits of the tag. */
 static uint32_t stack_key, stack_base;
+static uint32_t slots_key;      /* the tags are for the traces of this one (jit32_stack_stays()) */
 static bool stack_narrow;       /* SP, not ESP */
 #define NO_KEY (STACKS << 28)   /* one too many: no traces */
-static uint32_t tag_of(uint32_t base, uint32_t ip) { return ip ^ base ^ stack_key; }
+static uint32_t tag_of(uint32_t base, uint32_t ip) { return ip ^ base ^ slots_key; }
 static uint32_t branch_bits(uint32_t at, uint32_t to, bool link);
 
 #include "jit_traces.inl"
@@ -3500,7 +3501,7 @@ void jit32_start(uint8_t *where, uint32_t size, bool with_paging)
     code_host = (uint32_t)(uintptr_t)fast_memory;
     piece_size = 0;
     J = size >= 2048u ? jit16_memory(JIT32_MEMORY) : NULL;
-    stack_key = stack_base = 0;
+    stack_key = slots_key = stack_base = 0;
     stack_narrow = false;
     if (!J) return;
     memset(J, 0, sizeof(*J));
@@ -3612,8 +3613,11 @@ void *jit32_piece(uint32_t host, uint32_t offset, uint32_t size, uint32_t epoch)
     piece_size = size;
     return J->same ? SLOTS : NULL;
 }
-/* fast32 has another stack segment from here on (often twice for each
- * interrupt: the traces stay). */
+/* fast32 has another stack segment from here on. Often twice for each
+ * interrupt (a DOS extender's handlers), and for some ten instructions: the
+ * traces stay, and so do the tags of their slots. There are no traces for
+ * the new one (jit32_traces()) until it has run JIT32_STAYS instructions:
+ * then jit32_stack_stays() gives all tags its key. */
 void jit32_stack(uint32_t base, uint32_t mask)
 {
     if (!J) return;
@@ -3628,14 +3632,19 @@ void jit32_stack(uint32_t base, uint32_t mask)
         }
         key = (k + 1u) << 28;
     }
-    const uint32_t change = key ^ stack_key;
-    for (jit16_slot_t *s = SLOTS; s != SLOTS + N_SLOTS + JIT16_PROBES - 1u; ++s)
-        if (s->tag < GONE) s->tag ^= change;
     stack_key = key;
     stack_base = base;
     stack_narrow = mask + 1u != 0u;
 }
-bool JIT32_SRAM(jit32_traces)(void) { return stack_key != NO_KEY; }
+void jit32_stack_stays(void)
+{
+    const uint32_t change = stack_key ^ slots_key;
+    if (!J || !change || stack_key == NO_KEY) return;
+    for (jit16_slot_t *s = SLOTS; s != SLOTS + N_SLOTS + JIT16_PROBES - 1u; ++s)
+        if (s->tag < GONE) s->tag ^= change;
+    slots_key = stack_key;
+}
+bool JIT32_SRAM(jit32_traces)(void) { return stack_key == slots_key; }
 
 #if defined(XLAT_HOST_TEST)
 #include <stdio.h>

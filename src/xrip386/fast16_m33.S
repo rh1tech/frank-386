@@ -4670,10 +4670,12 @@ fast16p_pages:
     .space  4 * PAGES
 #endif
 #if FAST32
-/* What f16_tables() changes for protected mode: { entry, real, protected };
- * from fast16_io on: without the I/O privilege there */
-.macro P at, real, protected
-    .word   \at, .L\real + 1, \protected
+/* What f16_tables() changes for protected mode: { real, protected }. The bits
+ * 22 to 31, which all these addresses have in common, have the entry, and how
+ * many more there are like it. From fast16_io on: without the I/O privilege
+ * there */
+.macro P at, real, protected, more=0
+    .word   .L\real + 1 + ((\at) << 22), \protected + (\more << 22)
 .endm
     .section .rodata.fast16_protected, "a", %progbits
     .balign 4
@@ -4731,11 +4733,9 @@ fast16_own:
     P       0x9B, F, f16_fast_wait
     P       0x9E, F, f16_fast_ahf
     P       0x9F, F, f16_fast_ahf
-.irp n, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF
-    P       \n, F, .Lo_modrm + 1
-    P       T_REG / 4 + \n, F, f16_fast_x87_r
-    P       T_MEM / 4 + \n, F, f16_fast_x87_m
-.endr
+    P       0xD8, F, .Lo_modrm + 1, 7
+    P       T_REG / 4 + 0xD8, F, f16_fast_x87_r, 7
+    P       T_MEM / 4 + 0xD8, F, f16_fast_x87_m, 7
 fast16_own_end:
     .size fast16_own, . - fast16_own
 #endif

@@ -172,7 +172,11 @@ extern uint32_t jit32_range[2];         /* from where, how much */
 /* Where a store needs no such look */
 extern uint32_t jit32_window, jit32_window_size, jit32_extended;
 static inline void *jit32_slots(void) { return jit32_place.slot; }
-void jit32_stack(uint32_t base, uint32_t mask);         /* another stack segment for fast32 */
+void jit32_stack(uint32_t base, uint32_t mask);         /* another stack segment for fast32: without traces */
+#ifndef JIT32_STAYS             /* until it has run so many instructions: */
+#define JIT32_STAYS 1024u
+#endif
+void jit32_stack_stays(void);
 bool jit32_traces(void);                /* does it have traces? */
 /* A write by anyone but fast32 */
 static inline void jit32_note_write(uint32_t address, uint32_t size)

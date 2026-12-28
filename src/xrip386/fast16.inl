@@ -789,7 +789,10 @@ static uint32_t F32_FLAT(f32_run)(uint32_t count, CPU *c, bool traces)
     F32_ES_PREFIX = ES_BASE ? F32_NOT_HERE : F32_DS_PREFIX;
 #if FAST16_JIT
     const bool within = jit32_running;          /* guest code of a port handler */
-    traces = traces && jit32_traces();
+    if (traces && !jit32_traces()) {            /* (f32_traces()) */
+        traces = false;
+        if (count > JIT32_STAYS) count = JIT32_STAYS;
+    }
     F32_TABLE = traces ? (uint32_t)(uintptr_t)jit32_slots() : 0u;
     F32_WINDOW = jit32_window;
     F32_WINDOW_SIZE = jit32_window_size;
@@ -802,7 +805,11 @@ static uint32_t F32_FLAT(f32_run)(uint32_t count, CPU *c, bool traces)
     const uint32_t ran = fast32_run(count, c, extended_memory_size, cpl <= iopl);
 #if FAST16_JIT
     jit32_running = within;
-    if (within && (ss != base || sm != mask)) f32_stack(ss, sm);
+    if (within && (ss != base || sm != mask)) { /* (a trace of that stack may wait for it) */
+        f32_stack(ss, sm);
+        jit32_stack_stays();
+        if (!jit32_traces()) F32_TABLE = 0u;
+    }
 #endif
     F32_ES_PREFIX = es_prefix;
     retired += ran;
@@ -840,6 +847,12 @@ static uint32_t F32_FLAT(f32_traces)(CPU *c, uint32_t count, bool *again)
 {
     const bool traces = jit32_ready(extended_memory_size);
     uint32_t ran = f32_run(count, c, traces);
+    if (traces && !jit32_traces()) {
+        f32_stack_ran += ran;
+        if (f32_stack_ran >= JIT32_STAYS) jit32_stack_stays();
+        *again = ran >= JIT32_STAYS;
+        return ran;
+    }
     if (traces && F32_CUT && ran < count && !(c->intr && ifl)) {
         ran += jit32_record(c, count - ran, false);
         *again = true;

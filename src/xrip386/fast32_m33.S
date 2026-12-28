@@ -4298,13 +4298,10 @@ fast32_x87:
          T o_d8, o_d9, o_da, o_db, o_dc, o_dd, o_de, o_df
     .size fast32_x87, . - fast32_x87
 #ifndef F32_PAGED
-/* What f32_stack() changes for another stack segment: { entry, flat, own } */
+/* What f32_stack() changes for another stack segment: { entry, flat, own },
+ * the entry + 65536 * n for every eighth from there on */
 .macro OWN at, n, flat, own
-    .set    own_k, 0
-    .rept   \n
-    .word   \at + 8 * own_k, .L\flat + 1, .L\own + 1
-    .set    own_k, own_k + 1
-    .endr
+    .word   (\at) + (\n << 16), .L\flat + 1, .L\own + 1
 .endm
     .section .rodata.fast32_own_stack, "a", %progbits
     .balign 4

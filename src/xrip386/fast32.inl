@@ -123,13 +123,14 @@ uint32_t F32_CODE(f16_x87)(uint32_t address, uint32_t modrm, uint32_t opcode)
 
 /* Another stack segment for fast32: with base 0 and ESP, or the handlers of
  * fast32_own_stack, and other traces. */
+F16_JIT(static uint32_t f32_stack_ran;)          /* with it, without traces (f32_traces()) */
 static __attribute__((noinline)) void f32_stack(uint32_t base, uint32_t mask)
 {
     extern const uint32_t fast32_own_stack[][3], fast32_own_stack_end[][3];
     const bool own = base || !(mask + 1u == 0u), was = F32_SS || F32_SM + 1u != 0u;
     if (own != was)
         for (const uint32_t (*e)[3] = fast32_own_stack; e != fast32_own_stack_end; ++e)
-            fast32_tables[(*e)[0]] = (*e)[own ? 2 : 1];
+            for (uint32_t at = (*e)[0]; at >> 16; at += 8u - 0x10000u) fast32_tables[(uint16_t)at] = (*e)[own ? 2 : 1];
     F32_SS = base;
     F32_SM = mask;
 #if FAST16_STATS
@@ -137,6 +138,7 @@ static __attribute__((noinline)) void f32_stack(uint32_t base, uint32_t mask)
 #endif
 #if FAST16_JIT
     jit32_stack(base, mask);
+    f32_stack_ran = 0;
 #endif
 }
 
@@ -147,19 +149,25 @@ static __attribute__((noinline)) void f32_stack(uint32_t base, uint32_t mask)
 extern uint32_t fast16_tables[1024];
 enum { F16_REAL, F16_PROTECTED, F16_NO_IO };    /* what they are for */
 static uint8_t f16_tables_are;
+typedef struct { uint32_t real, own; } f16_entry_t;
+static __attribute__((always_inline)) inline void f16_entries(const f16_entry_t *e, const f16_entry_t *end, bool own)
+{
+    const uint32_t from = (uint32_t)(uintptr_t)fast16_tables & ~0x3FFFFFu;      /* (the place of the entry is above that) */
+    for (; e != end; ++e) {
+        const uint32_t real = e->real - from, other = e->own - from;
+        for (uint32_t n = 0; n <= other >> 22; ++n) fast16_tables[(real >> 22) + n] = from + ((own ? other : real) & 0x3FFFFFu);
+    }
+}
 static __attribute__((noinline)) void f16_tables(uint8_t what)
 {
-    extern const uint32_t fast16_protected[][3], fast16_io[][3], fast16_protected_end[][3];
-    const uint32_t (*e)[3] = fast16_protected;
-    if ((what == F16_REAL) != (f16_tables_are == F16_REAL)) {
-        extern const uint32_t fast16_own[][3], fast16_own_end[][3];
-        const unsigned to = what == F16_REAL ? 1 : 2;
-        for (; e != fast16_io; ++e) fast16_tables[(*e)[0]] = (*e)[to];
-        if (to == 1 || fast32_16)               /* (what is only there with that variant) */
-            for (e = fast16_own; e != fast16_own_end; ++e) fast16_tables[(*e)[0]] = (*e)[to];
+    extern const f16_entry_t fast16_protected[], fast16_io[], fast16_protected_end[];
+    const bool real = what == F16_REAL;
+    if (real != (f16_tables_are == F16_REAL)) {
+        extern const f16_entry_t fast16_own[], fast16_own_end[];
+        f16_entries(fast16_protected, fast16_io, !real);
+        if (real || fast32_16) f16_entries(fast16_own, fast16_own_end, !real);  /* (what is only there with that variant) */
     }
-    if ((what == F16_NO_IO) != (f16_tables_are == F16_NO_IO))
-        for (e = fast16_io; e != fast16_protected_end; ++e) fast16_tables[(*e)[0]] = (*e)[what == F16_NO_IO ? 2 : 1];
+    if ((what == F16_NO_IO) != (f16_tables_are == F16_NO_IO)) f16_entries(fast16_io, fast16_protected_end, what == F16_NO_IO);
     f16_tables_are = what;
 }
 /* The other variant of fast32 comes: nothing may lead into this one. */
