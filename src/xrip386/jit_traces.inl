@@ -58,7 +58,7 @@ static uint32_t home_size, arena_size;          /* that of all banks */
 #define BANKS 2u
 #define NO_WORD UINT32_MAX
 static struct bank { uint32_t host, from, to, used; } bank[BANKS]      /* host: of word 0, if it were there */
-#if !defined(XLAT_HOST_TEST)
+#if !defined(XLAT_HOST_TEST) && !FAST32
     __attribute__((section(".bss.ram_4_ext.traces")))
 #endif
 ;

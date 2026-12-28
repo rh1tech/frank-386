@@ -703,12 +703,16 @@ endif()
 # fast32 leaves the rare instructions of fast16 and the rare functions of XRIP
 # in flash (COLD in fast16_m33.S, XRIP_RARE_FN). The SRAM they would take is the
 # traces', besides XLAT_SRAM_ARENA_KB: RAM_4_EXT begins so many bytes earlier.
+# Whole pages of 4 KB: malloc() of newlib does not take a part of one at the
+# end of the heap (memmap.ld.in checks it).
 set(WITH_FAST32 OFF)
 set(RAM_4_EXT_MORE 0)
+set(XLAT_SRAM_ARENA_MORE 0)     # with what RAM_4_EXT has free, and the tables of the traces in .bss
 if(XLAT AND FAST16 AND FAST16_JIT AND FAST32 AND NO_PAGING AND NOT HOST
    AND NOT XLAT_L1_MAIN_RAM AND XLAT_SRAM_ARENA_KB GREATER_EQUAL 32)
     set(WITH_FAST32 ON)
-    set(RAM_4_EXT_MORE 18048)
+    set(RAM_4_EXT_MORE 16384)
+    set(XLAT_SRAM_ARENA_MORE 17408)
 endif()
 configure_file(memmap.ld.in memmap.ld @ONLY)
 pico_set_linker_script(${BUILD_NAME} ${CMAKE_CURRENT_BINARY_DIR}/memmap.ld)
@@ -922,7 +926,7 @@ if(XLAT)
             elseif(XLAT_SRAM_ARENA_BYTES LESS 0 OR XLAT_SRAM_ARENA_BYTES GREATER 40960)
                 message(FATAL_ERROR "Invalid XLAT_SRAM_ARENA_KB for RAM_4_EXT")
             endif()
-            math(EXPR XLAT_SRAM_ARENA_BYTES "${XLAT_SRAM_ARENA_BYTES} + ${RAM_4_EXT_MORE}")
+            math(EXPR XLAT_SRAM_ARENA_BYTES "${XLAT_SRAM_ARENA_BYTES} + ${XLAT_SRAM_ARENA_MORE}")
         endif()
     endif()
     target_sources(${BUILD_NAME} PRIVATE

@@ -168,7 +168,7 @@ jit16_tables_t jit16_tables;
 _Static_assert(sizeof(table.count) == XLAT_MAP_BITS / 8u && __builtin_offsetof(__typeof__(table), count) == 2 * JIT16_TRACES, "");
 __asm__(".global xlat_entry_map\n.set xlat_entry_map, jit16_tables + 2 * " STR(JIT16_TRACES) "\n");
 #endif
-#if defined(XLAT_HOST_TEST)
+#if defined(XLAT_HOST_TEST) || FAST32          /* (with FAST32 the arena takes all of that) */
 #define IN_RAM_4_EXT
 #else
 #define IN_RAM_4_EXT __attribute__((section(".bss.ram_4_ext.fast16_jit")))

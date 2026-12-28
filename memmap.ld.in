@@ -635,6 +635,10 @@ SECTIONS
     PROVIDE (_end = __end__);
     PROVIDE (__llvm_libc_heap_limit = __HeapLimit);
 
+    /* The malloc() of newlib asks for memory up to the end of a 4-KB page, and
+       has nothing of the last one if the heap ends before that. */
+    ASSERT((__StackLimit & 4095) == 0, "the end of the heap is not the end of a page")
+
     /* Check if data + heap + stack exceeds RAM limit */
     ASSERT(__StackLimit >= __HeapLimit, "region RAM overflowed")
 
