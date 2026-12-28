@@ -189,6 +189,7 @@ typedef struct {
     int depth;                          /* DLLs loading DLLs */
     int again;                          /* a segment loaded again: its imports had
                                          * their uses counted at the load */
+    int no_memory;                      /* there was none for a segment */
 } load_ctx;
 
 /* a code segment loaded when it is used (no PRELOAD), or one that may be
@@ -225,8 +226,12 @@ static int assign_selector(void *opaque, uint16_t index, uint16_t flags,
         unsigned k = d->first + index - 1u;
         win_ne_guest_segment *s = &g->dll_segments[k];
         uint8_t vm = vm_kind(g, lc->dll, index, flags);
-        if (s->linear || (!(vm & WIN_NE_VM_ABSENT) && !guest_alloc(g, bytes, &s->linear)))
+        if (s->linear)
             return 0;
+        if (!(vm & WIN_NE_VM_ABSENT) && !guest_alloc(g, bytes, &s->linear)) {
+            lc->no_memory = 1;
+            return 0;
+        }
         s->size = bytes;
         s->flags = flags;
         s->vm = vm;
@@ -1214,6 +1219,22 @@ static int dll_export(win_ne_guest_image *g, int dll, uint16_t ordinal, const ch
 
 static int thunk_slot(win_ne_guest_image *g, uint16_t id, uint16_t *selector, uint16_t *offset);
 
+/* A loaded segment's data into the guest's memory; one that is loaded when
+ * it is used (or went again as memory ran out) has no place there now */
+static int store_segment(void *opaque, uint16_t index, uint16_t flags,
+                         uint8_t *data, uint32_t size)
+{
+    load_ctx *lc = (load_ctx *)opaque;
+    win_ne_guest_image *g = lc->g;
+    const win_ne_guest_segment *s = lc->dll < 0 ? &g->segments[index] :
+                                    &g->dll_segments[g->dlls[lc->dll].first + index - 1u];
+    if (!s->linear)
+        return 1;
+    if (lc->dll >= 0)
+        patch_exports(g, lc->dll, index, data, size, flags);
+    return g->io.write(g->opaque, s->linear, data, size);
+}
+
 static int resolve_import(void *opaque, const win_ne_import *imp,
                           uint16_t *selector, uint16_t *offset)
 {
@@ -1451,21 +1472,16 @@ int win_ne_guest_module(const char *name)
 #define HOST_STACK 24576u
 #define HOST_HEAP  1024u
 
-static int host_image(win_ne_image *image, const win_ne_info *info, load_ctx *lc)
+static int host_segment(load_ctx *lc)
 {
-    memset(image, 0, sizeof(*image));
-    image->info = *info;
-    image->segments = (win_ne_segment_image *)calloc(2, sizeof(*image->segments));
-    if (!image->segments)
-        return WIN_NE_NO_MEMORY;
-    win_ne_segment_image *s = &image->segments[1];
-    s->size = 16u + HOST_STACK + HOST_HEAP;
-    s->flags = 1u | WIN_NE_SEG_PRELOAD;
-    s->data = (uint8_t *)calloc(s->size, 1);
-    if (s->data && assign_selector(lc, 1, s->flags, s->size, &s->selector))
-        return WIN_NE_OK;
-    win_ne_free_image(image);
-    return WIN_NE_NO_MEMORY;
+    const uint32_t size = 16u + HOST_STACK + HOST_HEAP;
+    const uint16_t flags = 1u | WIN_NE_SEG_PRELOAD;
+    uint16_t selector;
+    uint8_t *data = (uint8_t *)calloc(size, 1);
+    int rc = !data || !assign_selector(lc, 1, flags, size, &selector) ? WIN_NE_NO_MEMORY :
+             store_segment(lc, 1, flags, data, size) ? WIN_NE_OK : WIN_NE_IO_ERROR;
+    free(data);
+    return rc;
 }
 
 int win_ne_guest_load(const char *path, win_ne_guest_image *out,
@@ -1533,21 +1549,15 @@ int win_ne_guest_load(const char *path, win_ne_guest_image *out,
     descriptor(out->gdt + (out->psp.selector & ~7u), out->psp.linear, WIN_NE_GUEST_PSP_BYTES, 0);
 
     lstrcpy_n(out->path, path ? path : "", sizeof(out->path));
-    win_ne_image image;
-    load_ctx lc = { out, -1, 0, 0 };
-    rc = path ? win_ne_load_image(path, &image, assign_selector, resolve_import, &lc)
-              : host_image(&image, &info, &lc);
-    if (rc)
-        goto fail;
-
     /* Code segments, stack, and thunks must be visible to x86 before
      * loading GDTR. A failed guest write leaves no partially-owned blocks. */
+    load_ctx lc = { out, -1, 0, 0, 0 };
+    win_ne_make_room = vm_discard_one;
+    rc = path ? win_ne_load_segments(path, assign_selector, resolve_import, store_segment, &lc)
+              : host_segment(&lc);
+    if (rc)
+        goto fail;
     rc = WIN_NE_IO_ERROR;
-    for (uint16_t i = 1; i <= info.segment_count; i++) {
-        const win_ne_guest_segment *s = &out->segments[i];
-        if (s->linear && !io->write(opaque, s->linear, image.segments[i].data, s->size))
-            goto loaded_fail;
-    }
     /* Every unused byte of the thunk segment INT3, so an unallocated
      * offset never executes stale DOS heap contents (ne_exec writes the
      * trampoline, the stubs, the IDT and the TSS over it). */
@@ -1563,13 +1573,13 @@ int win_ne_guest_load(const char *path, win_ne_guest_image *out,
             thunk_bytes(out, id, (uint16_t)(i * THUNK_BYTES), p);
         }
         if (!io->write(opaque, out->thunk_linear + i * THUNK_BYTES, p, sizeof(p)))
-            goto loaded_fail;
+            goto fail;
     }
     if (!io->write(opaque, out->thunk_linear + WIN_NE_FPMATH_OFFSET, fpmath_code,
                    sizeof(fpmath_code)))
-        goto loaded_fail;
+        goto fail;
     if (!io->write(opaque, out->gdt_linear, out->gdt, gdtsize))
-        goto loaded_fail;
+        goto fail;
 
     out->cs = out->segments[info.cs_index].selector;
     out->ip = info.ip;
@@ -1582,13 +1592,8 @@ int win_ne_guest_load(const char *path, win_ne_guest_image *out,
         out->ss = ss->selector;
         out->sp = info.sp ? info.sp : win_ne_guest_stack_top(out, ss->size);
     }
-    rc = WIN_NE_OK;
-loaded_fail:
-    win_ne_free_image(&image);
-    if (!rc) {
-        vm_note(out);
-        return WIN_NE_OK;
-    }
+    vm_note(out);
+    return WIN_NE_OK;
 fail:
     win_ne_guest_release(out);
     return rc;
@@ -1738,7 +1743,10 @@ int win_ne_guest_present(win_ne_guest_image *g, uint16_t sel)
         first = &g->dll_segments[g->dlls[dll].first];
     }
     win_ne_segment_image *segs = (win_ne_segment_image *)calloc(count + 1u, sizeof(*segs));
-    uint8_t *data = (uint8_t *)calloc(s->size, 1);
+    uint8_t *data;
+    while (!(data = (uint8_t *)calloc(s->size, 1)))     /* (for a while: other code goes) */
+        if (!vm_discard_one())
+            break;
     int ok = 0;
     if (segs && data) {
         for (unsigned i = 0; i < count; i++) {
@@ -1746,7 +1754,7 @@ int win_ne_guest_present(win_ne_guest_image *g, uint16_t sel)
             segs[i + 1].size = first[i].size;
             segs[i + 1].flags = first[i].flags;
         }
-        load_ctx lc = { g, dll, 0, 1 };
+        load_ctx lc = { g, dll, 0, 1, 0 };
         uint32_t linear;
         if (win_ne_load_segment(path, &info, segno, segs, data, s->size, resolve_import, &lc) ==
                 WIN_NE_OK &&
@@ -2347,8 +2355,11 @@ static int load_dll(win_ne_guest_image *g, const char *module, int depth)
         if (!strcmp(g->dlls[i].name, base))
             return g->dlls[i].count ? i : -1;
     win_ne_info info;
-    if (depth > 8 || g->dll_count >= WIN_NE_GUEST_DLLS || strlen(base) > 8 ||
-        !locate_dll(g->path, module, path, sizeof(path)) ||
+    g->dll_error = 2;                   /* file not found */
+    if (strlen(base) > 8 || !locate_dll(g->path, module, path, sizeof(path)))
+        return -1;
+    g->dll_error = 11;                  /* not a library WINN can load */
+    if (depth > 8 || g->dll_count >= WIN_NE_GUEST_DLLS ||
         win_ne_scan(path, &info, NULL, NULL) || !(info.module_flags & 0x8000u) ||
         (info.module_flags & WIN_NE_SELF_LOADING) ||   /* a self-loading DLL: not WINN's */
         info.target_os != 2u ||
@@ -2364,27 +2375,20 @@ static int load_dll(win_ne_guest_image *g, const char *module, int depth)
     d->auto_data = info.auto_data;
     d->heap_size = info.heap_size;
     g->dll_segment_count = (uint16_t)(g->dll_segment_count + info.segment_count);
-    win_ne_image image;
-    load_ctx lc = { g, i, depth + 1, 0 };
-    int rc = win_ne_load_image(path, &image, assign_selector, resolve_import, &lc);
-    if (!rc) {
-        for (uint16_t k = 1; !rc && k <= d->count; k++) {
-            const win_ne_guest_segment *s = &g->dll_segments[d->first + k - 1u];
-            if (s->linear)
-                patch_exports(g, i, k, image.segments[k].data, s->size, image.segments[k].flags);
-            if (s->linear && !g->io.write(g->opaque, s->linear, image.segments[k].data, s->size))
-                rc = WIN_NE_IO_ERROR;
-        }
-        win_ne_free_image(&image);
-    }
+    load_ctx lc = { g, i, depth + 1, 0, 0 };
+    int rc = win_ne_load_segments(path, assign_selector, resolve_import, store_segment, &lc);
     if (rc) {                           /* its slots stay, unused */
         for (uint16_t k = 0; k < d->count; k++) {
             win_ne_guest_segment *s = &g->dll_segments[d->first + k];
             if (s->linear)
                 g->io.free(g->opaque, s->linear);
+            memset(g->gdt + (GDT_DLL(g) + d->first + k) * GDT_ENTRY_BYTES, 0, GDT_ENTRY_BYTES);
             memset(s, 0, sizeof(*s));
         }
         d->count = 0;
+        if (lc.no_memory || rc == WIN_NE_NO_MEMORY)
+            g->dll_error = 8;           /* not enough memory */
+        win_trace_event("dll-load-failed", (uint32_t)-rc, g->dll_error);
         return -1;
     }
     if (info.cs_index) {
@@ -2402,8 +2406,16 @@ int win_ne_guest_find_library(const char *name, char *path, size_t cap)
 
 int win_ne_guest_load_library(win_ne_guest_image *g, const char *name)
 {
+    /* those that failed before (no memory then) may be tried again; the
+     * slots of one that fails now are kept for an importer's other imports
+     * of it only as long as this takes */
+    for (int i = 0; i < g->dll_count; i++)
+        if (!g->dlls[i].count)
+            g->dlls[i].name[0] = 0;
     uint16_t before = g->dll_count;
     int d = load_dll(g, name, 0);
+    while (d < 0 && g->dll_count > before && !g->dlls[g->dll_count - 1u].count)
+        g->dll_segment_count = g->dlls[--g->dll_count].first;
     /* new descriptors: into the guest's GDT (and new thunks, made as the
      * DLLs were resolved) */
     if (d >= 0 && g->dll_count != before) {
@@ -2489,9 +2501,10 @@ static uint16_t get16(const uint8_t *p)
     return (uint16_t)(p[0] | p[1] << 8);
 }
 
-/* The module database, as Windows 3.x keeps one (its loader reads the
- * segment table, the module references, the imported names through
- * hModule): the NE header, its offsets near pointers into the database;
+/* The module database, as Windows 3.x keeps one (a self-loading module's
+ * loader reads the segment table, the module references, the imported names
+ * through hModule; Myst's timer finds its code's entry, GetModuleHandle's
+ * answer for its instance): the NE header, its offsets near pointers into the database;
  * the segment table of 10-byte entries (sector, length, flags, minimum
  * size, handle); the resource, resident-name, module-reference (the
  * modules' handles), imported-name and entry tables as on disk; the file's
@@ -2553,9 +2566,10 @@ uint16_t win_ne_guest_module_db(win_ne_guest_image *g,
             goto out;
         uint8_t *d = db + seg_at + i * DB_SEGMENT_BYTES;
         memcpy(d, e, sizeof(e));
-        if (i == 0) {                                   /* the loader's: loaded */
+        /* loaded: a self-loading module's first, the loader's; else all */
+        if (i == 0 || !(g->info.module_flags & WIN_NE_SELF_LOADING)) {
             put16(d + 4, (uint16_t)(get16(e + 4) | 0x0006u));
-            put16(d + 8, g->segments[1].selector);
+            put16(d + 8, g->segments[i + 1].selector);
         }
     }
     if (fseek(f, base + rsrc, SEEK_SET) ||

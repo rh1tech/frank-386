@@ -144,6 +144,22 @@ static int resolve_fail(void *opaque, const win_ne_import *imp,
     (void)opaque; (void)imp; (void)selector; (void)offset;
     return 0;
 }
+/* win_ne_load_segments' data as win_ne_load_image has it, one after the other */
+static const win_ne_image *stored_as;
+static int stored;
+static int store_ok(void *opaque, uint16_t index, uint16_t flags, uint8_t *data, uint32_t size)
+{
+    assert(*(const int *)opaque == 2);      /* all have their selectors */
+    assert(index == ++stored);
+    assert(flags == stored_as->segments[index].flags && size == stored_as->segments[index].size);
+    assert(!memcmp(data, stored_as->segments[index].data, size));
+    return 1;
+}
+static int store_fail(void *opaque, uint16_t index, uint16_t flags, uint8_t *data, uint32_t size)
+{
+    (void)opaque; (void)flags; (void)data; (void)size;
+    return index == 1;
+}
 static void save(const char *path, const uint8_t *bytes)
 {
     FILE *f = fopen(path, "wb");
@@ -185,6 +201,13 @@ int main(void)
         assert(img.segments[1].data[i] == 0);
     for (unsigned i = 0x20; i < 0x80; i++)
         assert(img.segments[2].data[i] == 0);
+    assigned = 0;
+    stored_as = &img;
+    assert(win_ne_load_segments(path, assign_ok, resolve_ok, store_ok, &assigned) == WIN_NE_OK);
+    assert(stored == 2);
+    assert(win_ne_load_segments(path, assign_ok, resolve_ok, store_fail, &assigned) ==
+           WIN_NE_IO_ERROR);
+    assert(win_ne_load_segments(path, assign_ok, resolve_ok, NULL, &assigned) == WIN_NE_BAD_IMAGE);
     win_ne_free_image(&img);
     assert(!img.segments && !img.info.segment_count);
 

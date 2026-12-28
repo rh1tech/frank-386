@@ -915,9 +915,16 @@ was reported in the captured benchmark round.
   scripts, then without style sheets, and the status line says so.
 - [ ] Verify on hardware: Google's search and murmulator.ru after it.
 - [ ] Verify on hardware: frames, how much memory is left with several of them.
-- [ ] reCAPTCHA (two frames) in WinWeb has not been tried: whether it fits into
-  the memory, and whether Google accepts it. Google Search asks for it after its
-  own check of the browser.
+- [x] WinWeb says "Done." when the scripts of the page have run, not before
+  them; the text of a script or style sheet is there once while it is read, not
+  twice, and one without room for it is told of.
+- [ ] reCAPTCHA in WinWeb: tried on the bench with Google's scripts and its public
+  test key. The box is drawn, but that takes 11.3 MB, WINN included (the
+  compiler of the engine has 6.6 MB at its peak for the script of 890 KB; 3 MB
+  stay, 1 MB of them the text of each function, kept with each function around
+  it once more), more than the PSRAM has. The box does not answer either: the
+  script wants a `Worker`, and starts over if it is not ready in 20 seconds.
+  Google's version of it without scripts is no longer there.
 - [ ] WinWeb has no canvas, no WebP, no fonts of the network, no shadows;
   `localStorage` is forgotten when it ends. A page's files come one after
   another.
@@ -960,17 +967,24 @@ was reported in the captured benchmark round.
   Computer, no letters without a drive (needs the firmware's DOS of the same
   version).
 - [ ] Try the same setup program under the Program Manager on a board.
-- [ ] Try Delphi 1.0 on a board: its installation (SETUP.EXE: the script
-  found, all pages, the files unpacked, the program group), DELPHI.EXE, a
-  project compiled and run, BDECFG.EXE. In the host test all of it works.
+- [ ] Delphi 1.0 on a board: it installs and starts, but one library did not
+  load ("Could not find Expert, C:\DELPHI\BIN\EXPTDEMO.DLL"). The host test
+  says the same with a heap of 4.4 to 4.6 MB: no memory as it loads; loading
+  takes 0.4 MB less at its peak now (4.2 MB is enough). To try: this start
+  again, a project compiled and run (it needs some 0.7 MB more), BDECFG.EXE.
 - [ ] Delphi's own debugger (Options, Environment, Integrated debugging: on
   by default): TOOLHELP tells no task's start, modules or end
   (NotifyRegister), no breakpoints (InterruptRegister), no stack
   (TaskSetCSIP, StackTraceFirst ...). Run says "Error creating process", the
   program runs all the same; with the debugging switched off it does not.
-- [ ] Try Myst's installer on a board: "You need rights to create this
-  directory" (INT 21h 39h told "access denied" also where only the directory
-  above was missing). If it still says so, its files are needed.
+- [ ] Try Myst's installer on a board once more: "You need rights to create
+  this directory" came of its trial file, which it reads back through the
+  handle that made it; on a board that handle was for writing only. In the
+  host test it now runs to its end, the group and both icons there.
+- [ ] Myst itself does not start: its memory manager takes only selectors of
+  an LDT (bit 2 set, as all of a program's are in Windows 3.1), WINN's are
+  the GDT's ("Error 154 initializing memory manager"). It wants 4 MB free by
+  GetFreeSpace as well, and QuickTime for Windows (QTIM.DLL) comes after.
 - [ ] A busy program's menu bar, scroll bars and MDI child windows still
   wait until it looks at its messages.
 - [ ] A click on a minimized program's icon does not open its system menu

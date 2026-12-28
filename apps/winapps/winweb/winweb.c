@@ -2351,14 +2351,14 @@ static int net_begin(void *context, const dos_net_answer *answer)
     /* All of it must fit, better now than after minutes */
     if (line.length && in.put == collect) {
         uint8_t *room = NULL;
-        while (line.length <= in.limit && !(room = (uint8_t *)malloc(line.length)) && make_room()) {}
+        while (line.length <= in.limit && !(room = (uint8_t *)malloc(line.length + 1)) && make_room()) {}
         if (!room) {
             too_large();
             return 0;
         }
         free(in.data);
         in.data = room;
-        in.room = line.length;
+        in.room = line.length + 1;      /* see in_text() */
     }
     if (answer->gzip && !packed_begin())
         return 0;
@@ -2445,6 +2445,8 @@ static bool memory_short(void)
 }
 
 static bool said_blank;                 /* that there is nothing to see */
+static uint8_t unsaid;                  /* 1: how it has ended, nothing is left to do then;
+                                           2: that the scripts run, too */
 
 static void say_done(void)
 {
@@ -2665,36 +2667,37 @@ static bool data_read(const char *url)
 static void pictures_want(void);
 static void pictures_tell(void);
 
-/* What has been collected, as UTF-8 with a 0 at the end */
+/* What has been collected, as UTF-8 with a 0 at the end. It is no copy if that is
+ * what it was: of a large script there is no room for two. */
 static char *in_text(uint32_t *len)
 {
-    const uint8_t *from = in.data;
-    uint32_t n = in.len, used = 0;
-    int charset = in.charset >= 0 ? in.charset : now ? page_charset(now) : DOS_NET_UTF8;
-    if (n >= 3 && from[0] == 0xEF && from[1] == 0xBB && from[2] == 0xBF) {
-        from += 3;
-        n -= 3;
-        charset = DOS_NET_UTF8;
-    }
-    if (charset != DOS_NET_UTF8)
+    const uint32_t n = in.len;
+    const bool marked = n >= 3 && in.data[0] == 0xEF && in.data[1] == 0xBB && in.data[2] == 0xBF;
+    const int charset = marked ? DOS_NET_UTF8 : in.charset >= 0 ? in.charset : now ? page_charset(now) : DOS_NET_UTF8;
+    uint32_t used = 0;
+    char *to;
+    if (charset != DOS_NET_UTF8) {
         for (uint32_t i = 0; i < n; i++)
-            used += from[i] < 0x80 ? 0 : 2;
-    char *to = (char *)malloc(n + used + 1);
-    while (!to && make_room())
-        to = (char *)malloc(n + used + 1);
-    if (!to)
-        return NULL;
-    if (charset == DOS_NET_UTF8) {
-        memcpy(to, from, n);
-        *len = n;
-    } else {
+            used += in.data[i] < 0x80 ? 0 : 2;
+        while (!(to = (char *)malloc(n + used + 1)) && make_room()) {}
+        if (!to)
+            return NULL;
         char *at = to;
         for (uint32_t i = 0; i < n; i++)
-            if (from[i] < 0x80)
-                *at++ = (char)from[i];
+            if (in.data[i] < 0x80)
+                *at++ = (char)in.data[i];
             else
-                at = net->utf8_put(at, net->to_unicode(charset, from[i]));
+                at = net->utf8_put(at, net->to_unicode(charset, in.data[i]));
         *len = (uint32_t)(at - to);
+    } else {
+        while (!(to = (char *)realloc(in.data, n + 1)) && make_room()) {}
+        if (!to)
+            return NULL;
+        in.data = NULL;
+        in.len = in.room = 0;
+        *len = marked ? n - 3 : n;
+        if (marked)
+            memmove(to, to + 3, *len);
     }
     to[*len] = 0;
     return to;
@@ -2776,6 +2779,7 @@ static text *text_load(const char *link, const char *base, const char *accept, i
     t->used = work_count;
     in_clear();
     if (!t->data || !t->from) {
+        pool_short++;                   /* "Done." alone would not be true */
         text_free(t);
         *result = DOS_NET_FAILED;
         return NULL;
@@ -3920,7 +3924,7 @@ static void load(void)                  /* what is wanted */
                 else if (stop)
                     say("Stopped.");
                 else
-                    say_done();
+                    unsaid = 2;         /* its scripts, pictures ... come first */
                 /* What the user has stopped stays so */
                 rest_stopped = stop && !wanted.url;
             }
@@ -3976,6 +3980,7 @@ int host_goes_on(void)
     last = t;
     if (t - since > 1500) {
         work(true);
+        unsaid = 1;
         char told[60];
         wsprintf(told, "A script is running [%lus]. ESC stops it.", (unsigned long)((t - since) / 1000));
         say(told);
@@ -4698,6 +4703,10 @@ static bool script_next(page *p)
     if (rest_stopped)
         return false;
     stop = false;
+    if (unsaid > 1 && !js_complete(p)) {
+        unsaid = 1;
+        say("Running the scripts of the page...");
+    }
     if (!o->script) {
         if (!js_next(p, &url))
             return false;
@@ -5020,8 +5029,9 @@ static void run(void)
             show_due();
         if (!rest_stopped && plainer(loaded || came_more))
             continue;
-        if (came_more && !rest_stopped)
+        if ((came_more || unsaid) && !rest_stopped)
             say_done();
+        unsaid = 0;
         if (loaded && now && at_y == placed && how != SAVE && how != CONNECT) {
             show_due();
             page_place(how);            /* it may be elsewhere now */

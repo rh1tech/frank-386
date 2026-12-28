@@ -1471,7 +1471,8 @@ static __time_critical_func() uint32_t xlat_enter(CPU *cpu, uint32_t count, uint
 static __force_inline void xrip_bind_memory(void)
 {
 #if !defined(NO_PAGING)
-    const bool direct = !ega128_paging_active() && PC_RAM == (uint8_t *)0x11000000u;
+    const bool paged = ega128_paging_active();
+    const bool direct = !paged && PC_RAM == (uint8_t *)0x11000000u;
 #else
     const bool direct = true;
 #endif
@@ -1489,6 +1490,9 @@ static __force_inline void xrip_bind_memory(void)
     extended_memory = PC_RAM + HMA_START;
     extended_memory_size = direct && phys_mem_size > HMA_START
                            ? phys_mem_size - HMA_START : 0;
+#if !defined(NO_PAGING)
+    ega128_map.cpu_limit = paged && phys_mem_size >= EGA128_LOW_SIZE ? EGA128_LOW_SIZE : 0;
+#endif
 }
 
 #if XLAT && XLAT_PRECOMPILE

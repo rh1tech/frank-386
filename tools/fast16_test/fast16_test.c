@@ -6,6 +6,7 @@
  * With FAST16_JIT (run.sh --jit) every jump makes a trace: each program runs
  * four times, twice from other registers, through the traces of the runs
  * before.
+ * Without NO_PAGING (run.sh --paging) it is the other firmware: paging_test.h.
  *
  *   fast16_test [programs] [seed]
  *   fast16_test --irq            interrupts between batches
@@ -20,6 +21,9 @@ void pstore8(uint32_t a, uint8_t v);
 void pstore32(uint32_t a, uint32_t v);
 #endif
 #include "../../src/xrip386/cpu.c"
+#ifndef NO_PAGING
+#include "paging_test.h"
+#endif
 
 /* ---- the machine around the CPU ---- */
 #define RAM_SIZE 0x200000u
@@ -32,8 +36,15 @@ void *g_pc = pc_block;
 static unsigned now;            /* the program */
 void panic(const char *format, ...) { fprintf(stderr, "panic: %s (program %u)\n", format, now); exit(2); }
 void *nf_memset(void *p, int v, size_t n) { return memset(p, v, n); }
+#ifdef NO_PAGING
 uint32_t pc_guest_video_copy(uint32_t s, uint32_t d, uint32_t n) { (void)s; (void)d; (void)n; return 0; }
 uint32_t pc_guest_video_write(uint32_t s, const uint8_t *p, uint32_t d, uint32_t n) { (void)s; (void)p; (void)d; (void)n; return 0; }
+#else
+void *dos_api_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
+const void *dos_api_memchr(const void *s, int v, size_t n) { return memchr(s, v, n); }
+bool iomem_write_string(void *o, uint32_t a, uint32_t b, int n) { (void)o; (void)a; (void)b; (void)n; return false; }
+bool iomem_write_string_ptr(void *o, uint32_t a, const uint8_t *b, int n) { (void)o; (void)a; (void)b; (void)n; return false; }
+#endif
 bool rp2350_bios_handler(CPU *cpu, uint8_t id) { (void)cpu; (void)id; return false; }
 #if FAST16_JIT
 timer_hw_t stub_timer;
@@ -55,8 +66,10 @@ void *xlat_test_near(size_t size)
 }
 #endif
 
+#ifdef NO_PAGING
 #include "vga_lend.h"
 vga_direct_t vga_direct;      /* (vga.c: no direct writes) */
+#endif
 /* VGA memory and ports: a hash of every access in order */
 static uint32_t bus_hash;
 static bool bus_trace;
@@ -66,11 +79,18 @@ static void bus_note(uint32_t v) { if (bus_trace) printf("  bus %08x\n", v); bus
  * it again). */
 static uint32_t last_read;
 static void bus_read_note(uint32_t v) { last_read = v; }
+#ifndef NO_PAGING
+#define VIDEO_READ(a, type) if (video_linear && (a) - 0xA0000u <= 0x10000u - sizeof(type)) { type v; memcpy(&v, a000 + ((a) - 0xA0000u), sizeof(v)); return v; }
+#define VIDEO_WRITE(a, v) if (video_linear && (a) - 0xA0000u <= 0x10000u - sizeof(v)) { memcpy(a000 + ((a) - 0xA0000u), &(v), sizeof(v)); return; }
+#else
+#define VIDEO_READ(a, type)
+#define VIDEO_WRITE(a, v)
+#endif
 #define IOMEM(bits, type) \
-    type iomem_read##bits(void *o, uint32_t a) { (void)o; bus_read_note(a ^ (bits) << 24); return (type)(a * 0x9e3779b1u >> 7); } \
-    void iomem_write##bits(void *o, uint32_t a, type v) { (void)o; bus_note(last_read); bus_note(a ^ (bits) << 26); bus_note(v); }
+    type iomem_read##bits(void *o, uint32_t a) { (void)o; VIDEO_READ(a, type) bus_read_note(a ^ (bits) << 24); return (type)(a * 0x9e3779b1u >> 7); } \
+    void iomem_write##bits(void *o, uint32_t a, type v) { (void)o; VIDEO_WRITE(a, v) bus_note(last_read); bus_note(a ^ (bits) << 26); bus_note(v); }
 IOMEM(8, uint8_t) IOMEM(16, uint16_t) IOMEM(32, uint32_t)
-#if EMULATE_LTEMS       /* the page frame of EMS: as the VGA, not RAM */
+#if EMULATE_LTEMS && defined(NO_PAGING)       /* the page frame of EMS: as the VGA, not RAM */
 #define EMS_BYTES(bits, type) \
     static type ems_r##bits(uint32_t a) { return iomem_read##bits(NULL, a); } \
     static void ems_w##bits(uint32_t a, type v) { iomem_write##bits(NULL, a, v); } \
@@ -219,10 +239,12 @@ static void descriptors(void)
  * Then fast16 runs them, else f32_step() and XRIP. */
 #define DIRECTORY (TABLES + 0x18000u)   /* and its page table */
 static bool paging;
+static uint32_t changed_pages[8];     /* linear, of the last page_tables(); 0: none */
 static void page_tables(uint32_t code)
 {
     uint32_t *const directory = (uint32_t *)(ram + DIRECTORY), *const table = directory + 1024;
     memset(directory, 0, 0x2000);
+    memset(changed_pages, 0, sizeof(changed_pages));
     directory[0] = (DIRECTORY + 0x1000u) | 7u | (rnd() & 0x20u);
     for (uint32_t k = 0; k < RAM_SIZE >> 12; ++k) table[k] = k << 12 | 7u | (rnd() & 0x60u);
     if (below(3)) return;
@@ -230,6 +252,7 @@ static void page_tables(uint32_t code)
         const uint32_t k = below(0x1C0);
         if (k - (code >> 12) + 1u < 4u || k - (TABLES >> 12) < 0x20u) continue;     /* (the program is compared where it was put) */
         const unsigned kind = below(4);
+        changed_pages[n] = k << 12;
         table[k] = kind == 0 ? table[k] & ~1u : kind == 1 ? table[k] & ~2u : kind == 2 ? table[k] & ~4u
                  : (table[k] & 0xFFFu) | (code < 0x100000u ? 0x110u + below(0xA0) : below(0xA0)) << 12;
     }
@@ -383,8 +406,31 @@ static void wide_instruction(void)
 }
 #endif
 
+#ifndef NO_PAGING
+/* REP MOVS, STOS for rep_string.inl: blocks that overlap or end a page or a segment */
+static void rep_instruction(void)
+{
+    const uint16_t di = below(3) ? (uint16_t)rnd() : (uint16_t)((below(3) ? below(32) * 0x800u : 0u) - below(24));
+    if (!shifts || below(6)) put(below(5) ? 0xFC : 0xFD);
+    if (below(4)) { put(0xBF); put16(di); }
+    if (below(4)) { put(0xBE); put16(below(2) ? di + below(12) - 6u : rnd()); }
+    if (!below(4)) { put(0x1E); put(0x07); }        /* ES = DS */
+    const bool wide = !below(3);
+    if (wide) put(0x66);
+    put(0xB9); put16(below(4) ? below(90) : below(3000)); if (wide) put16(0);
+    if (!below(5)) put((uint8_t[]){ 0x26, 0x2E, 0x36, 0x3E }[below(4)]);
+    if (!below(5) && wide) put(0x67);
+    if (wide) put(0x66);
+    put(rnd() & 1 ? 0xF2 : 0xF3);
+    put((uint8_t[]){ 0xA4, 0xA5, 0xAA, 0xAB }[below(4)]);
+}
+#endif
+
 static void instruction(uint16_t cs)
 {
+#ifndef NO_PAGING
+    if (!below(8)) { rep_instruction(); return; }
+#endif
 #if FAST16_JIT
     if (own_code()) return;
 #endif
@@ -485,10 +531,38 @@ static void instruction(uint16_t cs)
 
 /* ---- one program on both ---- */
 static unsigned long fast_ran, slow_ran;    /* instructions of run_guest(): in the loop, left to XRIP */
-struct state { uint32_t gpr[8]; uint32_t flags, ip; uint16_t seg[6]; uint32_t base[6]; uint32_t hash; };
+struct state { uint32_t gpr[8]; uint32_t flags, ip; uint16_t seg[6]; uint32_t base[6]; uint32_t hash; unsigned long steps; };
 static CPU *cpu;
 static uint8_t *before, *after;
 static uint32_t used;
+#ifndef NO_PAGING
+#define run_guest(n) run_instructions(n)
+static unsigned long fast16_retired;    /* (no fast16 here) */
+static uint8_t a000_after[sizeof(a000)];
+/* The memory of the next run: direct, or in pages cached pages */
+static void on_memory(uint32_t pages)
+{
+    set_cr0(cr0 & ~CR0_PG);
+    active = pages != 0;
+    if (pages) {
+        static bool filled;
+        paging_start(pages);
+        memcpy(paging_file, ram, filled ? used : RAM_SIZE);
+        filled = true;
+        guest_ram_base = ram_pages;
+    } else {
+        guest_ram_base = ram;
+        ega128_select_direct_backend();
+    }
+    xrip_bind_memory();
+}
+static void off_memory(void)
+{
+    if (!active) return;
+    if (!paging_table_right() || !ega128_paging_flush()) panic("pages");
+    memcpy(ram, paging_file, used);
+}
+#endif
 
 static void set(const struct state *t)
 {
@@ -602,6 +676,14 @@ static int program(uint32_t seed)
     if (t0.seg[regss] >= 0xC000u) t0.seg[regss] |= 0x2000u;
 #endif
 #endif
+#ifndef NO_PAGING
+    video_linear = below(3) != 0;
+    if (!below(6)) t0.gpr[regdi] = 0xFFF0u + below(32);     /* (the end of a segment or of a page) */
+    if (!below(6)) t0.gpr[regsi] = 0x7F0u + below(32);
+#if EMULATE_LTEMS
+    for (int k = 0; k < 4; ++k) ems_pages[k] = (uint8_t)below(4);
+#endif
+#endif
     for (int k = 0; k < 6; ++k) t0.base[k] = (uint32_t)t0.seg[k] << 4;
 #ifdef PROTECTED
     set_level(rnd() & 1 ? 3 : 0);
@@ -646,6 +728,9 @@ static int program(uint32_t seed)
     used = RAM_SIZE;
 #else
     used = upper ? UPPER_USED : t0.seg[regcs] >= 0x7000 ? ALL_USED : LOW_USED;
+#if !defined(NO_PAGING) && EMULATE_LTEMS
+    if (upper) used = RAM_SIZE;
+#endif
 #endif
     code_len = n_jumps = n_insns = 0;
     const unsigned count = 1 + below(24);
@@ -716,6 +801,8 @@ static int program(uint32_t seed)
 #endif
     bool written = true;
     const unsigned runs = 4;
+#elif !defined(NO_PAGING)
+    const unsigned runs = 2;        /* on pages and on direct memory */
 #else
     const unsigned runs = 1;
 #endif
@@ -731,6 +818,11 @@ static int program(uint32_t seed)
         if (rnd() & 1) { t.gpr[regsp] &= ~1u; t.gpr[regbp] = t.gpr[regsp] + 2u * below(64); }
         strayed = false;
 #endif
+#ifndef NO_PAGING
+        on_memory(0);
+        memset(a000, 0, sizeof(a000));
+        const unsigned long retired0 = retired;
+#endif
         set(&t);
         run_program(false, 20000);
         /* A program that changed its own code is not compared: XRIP fetches a
@@ -742,6 +834,10 @@ static int program(uint32_t seed)
         ended &= !strayed;
 #endif
         get(&x);
+#ifndef NO_PAGING
+        x.steps = retired - retired0;
+        memcpy(a000_after, a000, sizeof(a000));
+#endif
         memcpy(after, ram, used);
         memcpy(ram, before, used);
         if (ended) {
@@ -749,12 +845,26 @@ static int program(uint32_t seed)
 #if FAST16_JIT
             if (written) xlat_note_host_write(at, code_len);
 #endif
+#ifndef NO_PAGING
+            on_memory(run & 1 ? 0 : 5u + below(28));
+            arm_native_app_depth = !below(4);
+#ifdef PROTECTED    /* physical pages in the cache, where the linear ones are others */
+            for (unsigned k = 0; k < 8u; ++k)
+                if (changed_pages[k] && !VGA_WINDOW(changed_pages[k])) (void)ega128_mem_read8(changed_pages[k]);
+#endif
+            memset(a000, 0, sizeof(a000));
+#endif
             set(&t);
             const unsigned long r0 = retired, f0 = fast16_retired;
             run_program(true, 5000);
             fast_ran += fast16_retired - f0;
             slow_ran += retired - r0 - (fast16_retired - f0);
             get(&f);
+#ifndef NO_PAGING
+            f.steps = retired - r0;
+            off_memory();
+            if (memcmp(a000, a000_after, sizeof(a000))) f.hash = ~x.hash;
+#endif
 #if FAST16_JIT
             written = memcmp(ram + at, code, code_len) != 0;
 #endif
@@ -846,6 +956,12 @@ int main(int argc, char **argv)
     cpu->cb.pic_read_irq = read_irq;
     active_cpu = cpu;
     xrip_bind_memory();
+#ifndef NO_PAGING
+    if (argc > 1 && !strcmp(argv[1], "--pages")) {
+        rng = argc > 3 ? (unsigned)atoi(argv[3]) : 1;
+        return paging_pages(argc > 2 ? (unsigned)atoi(argv[2]) : 1000000, rnd);
+    }
+#endif
 #if FAST16_JIT
     xlat_policy = XLAT_POLICY_FASTER;
     if (!jit16_ready()) return 2;
@@ -875,6 +991,9 @@ int main(int argc, char **argv)
     }
     printf("fast16: %u programs, %u compared, %u differ; %lu instructions in the loop, %lu left to XRIP\n",
            n, ran, failed, fast_ran, slow_ran);
+#ifndef NO_PAGING
+    printf("paging: %lu pages read, %lu written, %lu blocks to the display\n", page_reads, page_writes, video_blocks);
+#endif
 #if FAST16_JIT
     printf("%u flushes by a port\n", n_flushes);
 #if VGA_LENDS

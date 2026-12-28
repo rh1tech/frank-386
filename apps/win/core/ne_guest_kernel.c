@@ -149,10 +149,22 @@ static int own_module(args *a, const char *name)
     return mine[0] && !lstrcmpi(mine, theirs);
 }
 
+static uint16_t selfload_modref(void *opaque, const char *module);
 static uint16_t module_handle(args *a, uint32_t far)
 {
     char name[64];
-    if (!(far >> 16) || !str_(a, far, name, sizeof(name)))
+    if (!(far >> 16)) {                 /* of an instance (or a module), as Windows 3.1 */
+        const uint16_t h = (uint16_t)far;
+        win_ne_guest_image *g = (win_ne_guest_image *)a->ctx->image;
+        if (h && (h & ~3u) == (dgroup(a->ctx) & ~3u)) {
+            const uint16_t db = win_ne_guest_module_db(g, selfload_modref, a);
+            return db ? db : h;
+        }
+        return h && ((h & ~3u) == (g->module_db & ~3u) || win_ne_guest_dll_of(g, h) >= 0 ||
+                     win_dll_of(h) >= 0 || win_ne_guest_module_name((uint16_t)(h - 0xf000u))) ?
+               h : 0;
+    }
+    if (!str_(a, far, name, sizeof(name)))
         return 0;
     int m = win_ne_guest_module(name);
     if (m >= 0)
@@ -1584,6 +1596,7 @@ static __attribute__((noinline)) int kernel_misc(args *a, uint16_t service, uint
                 return 1;
             }
             int d = win_ne_guest_load_library(g, cmd);
+            *v = g->dll_error;
             if (d >= 0) {
                 win_ne_dll_init(c);
                 *v = win_ne_guest_dll_instance(g, d);
@@ -1709,14 +1722,17 @@ static __attribute__((noinline)) int kernel_strings(args *a, ne_user *u, uint16_
         char name[64] = "";
         int s = str_(a, dw(a, 4), name, sizeof(name)) && name[0] ? win_dll_load(name) : -1;
         uint16_t h = s >= 0 ? win_dll_handle(s) : module_handle(a, dw(a, 4));
+        *v = 2;                         /* file not found */
         if (!h && name[0] && !a->bad) {
             int d = win_ne_guest_load_library(g, name);
+            *v = g->dll_error;
             if (d >= 0) {
                 win_ne_dll_init(c);     /* its entry, and theirs it needs */
                 h = win_ne_guest_dll_instance(g, d);
             }
         }
-        *v = h ? h : 2;                 /* file not found */
+        if (h)
+            *v = h;
         return 1;
     }
     case 137: {                         /* FatalAppExit(UINT, LPCSTR): a message, the end */

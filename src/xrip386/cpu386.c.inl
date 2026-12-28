@@ -537,6 +537,10 @@ static __time_critical_func() uint32_t rep_movsd_to_video(uint32_t dst, uint32_t
     return count;
 }
 
+#if !defined(NO_PAGING)
+#include "rep_string.inl"
+#endif
+
 static __time_critical_func() uint32_t exec386(uint8_t opcode, uint32_t budget) {
     const uint8_t size = opsize32 ? 4 : 2; // operand size of a word instruction
 
@@ -550,6 +554,12 @@ static __time_critical_func() uint32_t exec386(uint8_t opcode, uint32_t budget) 
                     return copied;
             }
         }
+#if !defined(NO_PAGING)
+        if (reptype && ((opcode & 0xFE) == 0xA4 || (opcode & 0xFE) == 0xAA)) {
+            const uint32_t steps = rep_string(opcode, opcode & 1 ? size : 1, budget);
+            if (steps) return steps;
+        }
+#endif
         string_step(opcode, opcode & 1 ? size : 1);
         return true;
     }

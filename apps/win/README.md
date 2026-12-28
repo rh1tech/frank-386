@@ -105,7 +105,9 @@ gets its local heap and stack added); then it switches to the program's
 stack and enters it as any other program. Its `ExitProc` is not called.
 `host/mkne_selfload.py` makes `SELFLOAD.EXE` of `OWSEGS.EXE` (201
 segments, the program's scrambled on disk, its loader in the script;
-`scripts/selfload.txt`).
+`scripts/selfload.txt`). Any other program gets such a database, all its
+segments' handles in it, once it asks GetModuleHandle for the module of its
+instance (the name's selector 0, its offset the instance).
 
 DOS MZ and COM executables and native FDOS EZ executables can also be launched
 through WinExec. They run full screen through FDOS EXEC. A launch from a
@@ -183,7 +185,8 @@ free, a real mode segment's, base, limit, access rights, an alias, get and
 set the descriptor, 16- or 32-bit; DOS memory; linear memory; the version, the free memory, the virtual
 interrupt flag, locking; the vectors taken and kept by nobody; real mode
 calls and callbacks fail with DPMI's error), the mouse's INT 33h (no DOS
-driver: the program has its messages). INT 21h 66h gives or sets DOS's
+driver: the program has its messages). One above 33h, which nobody
+answers, returns with the registers as they were. INT 21h 66h gives or sets DOS's
 code page (DOS's own; 866 on the host). A call WINN has not, or refuses, in a
 procedure WINN called (a window's, a dialog's) is named as one in the
 program's own code is, not a fault.
@@ -1279,9 +1282,9 @@ The status line tells what goes on: `Asking for <file>: <server> [waiting 5s]`
 until the answer comes, then `Loading <file>: 45% of 120 KB, 17.8 KB/s - style
 sheet 2 of 5` (without the percent if the server does not tell the length),
 and `DOM rendering 15%...` or `Drawing the picture 40%...` if that takes longer
-than 0.4 s. A file of the page is given up if its server does not answer in 30
-seconds, or sends nothing more for 20; the page goes on without it. After two
-such files in a row the server is not asked for 5 minutes, or until F5. A page,
+than 0.4 s. "Done." comes when its scripts have run, too. A file of the page is
+given up if its server does not answer in 30 seconds, or sends nothing more for
+20; the page goes on without it. After two such files in a row the server is not asked for 5 minutes, or until F5. A page,
 a file to save and the data of a script have 60 seconds. A file that is larger
 than its limit (a picture: 4 MB, a style sheet or script: 2 MB) or than the
 free memory is refused as soon as the server has told its length.
@@ -1608,6 +1611,14 @@ gateway loads (DS, ES, an interrupt's CS) and a callback's procedure are
 in memory. GetFreeSpace and DPMI 0500h count the discardable code as free,
 GlobalCompact discards until a block of its size is free. (Paging, a swap
 file: none. Data and resources stay where they are.)
+
+A module is loaded a segment at a time: all its segments get their
+selectors (and those that stay, their memory) first, then each is read into
+a buffer, relocated and written to its place. When there is no memory for
+the buffer, discardable code goes, too. LoadLibrary answers why a DLL did
+not load: 2 no file, 8 no memory, 11 not one WINN can load; it can be tried
+again. (Delphi 1.0 calls each of them "Could not find Expert": its
+EXPTDEMO.DLL is what it loads last, when most of the memory is in use.)
 
 ## Keyboard
 

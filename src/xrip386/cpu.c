@@ -164,23 +164,37 @@ static __time_critical_func() inline uint8_t *far_direct_at(uint32_t address, ui
     return NULL;
 }
 
+#if !defined(NO_PAGING)
+/* Without PSRAM all the guest's memory is looked up here first (ega128_paging.h). */
+#define CACHED_AT(address, width, write, at) \
+    likely((address) < ega128_map.cpu_limit && ega128_cached(address, width, write, at))
+#else
+#define CACHED_AT(address, width, write, at) false
+#endif
+
 static __time_critical_func() __attribute__((noinline)) uint8_t mem_read8_far(uint32_t address) {
-    const uint8_t *direct = far_direct_at(address, 0);
+    uint8_t *direct;
+    if (CACHED_AT(address, 1, false, &direct)) return *direct;
+    direct = far_direct_at(address, 0);
     return direct ? *direct : read86(address);
 }
 
 static __time_critical_func() __attribute__((noinline)) uint16_t mem_read16_far(uint32_t address) {
-    const uint8_t *direct = far_direct_at(address, 1);
-    if (!direct) return readw86(address);
+    uint8_t *direct;
     uint16_t value;
+    if (CACHED_AT(address, 2, false, &direct)) { __builtin_memcpy(&value, direct, 2); return value; }
+    direct = far_direct_at(address, 1);
+    if (!direct) return readw86(address);
     __builtin_memcpy(&value, direct, 2);
     return value;
 }
 
 static __time_critical_func() __attribute__((noinline)) uint32_t mem_read32_far(uint32_t address) {
-    const uint8_t *direct = far_direct_at(address, 3);
-    if (!direct) return readdw86(address);
+    uint8_t *direct;
     uint32_t value;
+    if (CACHED_AT(address, 4, false, &direct)) { __builtin_memcpy(&value, direct, 4); return value; }
+    direct = far_direct_at(address, 3);
+    if (!direct) return readdw86(address);
     __builtin_memcpy(&value, direct, 4);
     return value;
 }
@@ -217,7 +231,9 @@ static inline void note_pm_vram_write(uint32_t address)
 
 static __time_critical_func() __attribute__((noinline)) void mem_write8_far(uint32_t address, uint8_t value) {
     note_pm_vram_write(address);
-    uint8_t *direct = far_direct_at(address, 0);
+    uint8_t *direct;
+    if (CACHED_AT(address, 1, true, &direct)) { *direct = value; return; }
+    direct = far_direct_at(address, 0);
     XLAT_NOTE_FAR(address, 1u);
     if (direct) *direct = value;
     else write86(address, value);
@@ -225,7 +241,9 @@ static __time_critical_func() __attribute__((noinline)) void mem_write8_far(uint
 
 static __time_critical_func() __attribute__((noinline)) void mem_write16_far(uint32_t address, uint16_t value) {
     note_pm_vram_write(address);
-    uint8_t *direct = far_direct_at(address, 1);
+    uint8_t *direct;
+    if (CACHED_AT(address, 2, true, &direct)) { __builtin_memcpy(direct, &value, 2); return; }
+    direct = far_direct_at(address, 1);
     XLAT_NOTE_FAR(address, 2u);
     if (direct) __builtin_memcpy(direct, &value, 2);
     else writew86(address, value);
@@ -233,7 +251,9 @@ static __time_critical_func() __attribute__((noinline)) void mem_write16_far(uin
 
 static __time_critical_func() __attribute__((noinline)) void mem_write32_far(uint32_t address, uint32_t value) {
     note_pm_vram_write(address);
-    uint8_t *direct = far_direct_at(address, 3);
+    uint8_t *direct;
+    if (CACHED_AT(address, 4, true, &direct)) { __builtin_memcpy(direct, &value, 4); return; }
+    direct = far_direct_at(address, 3);
     XLAT_NOTE_FAR(address, 4u);
     if (direct) __builtin_memcpy(direct, &value, 4);
     else writedw86(address, value);
@@ -1324,6 +1344,17 @@ static inline void xrip_irq_boundary(CPU *cpu, bool bridge)
 #endif
 #if XRIP_OP_HIST_ON
 uint32_t xrip_op_hist[XRIP_OP_HIST];
+#endif
+#if !defined(NO_PAGING)
+/* REP MOVS, REP STOS: all elements the burst has room for (rep_string.inl) */
+#define REP_STRING(size) \
+    if (reptype && (steps386 = rep_string(opcode, size, execloops - loopcount)) != 0) { \
+        loopcount += steps386 - 1; \
+        retired += steps386 - 1; \
+        break; \
+    }
+#else
+#define REP_STRING(size) ((void)0)
 #endif
 static XRIP_INTERPRETER_CODE __attribute__((noinline)) void run_instructions(uint32_t execloops) {
     /* step_cpu() fixes active_cpu for this entire interpreter burst.
@@ -2471,6 +2502,7 @@ static XRIP_INTERPRETER_CODE __attribute__((noinline)) void run_instructions(uin
                 break;
 
             case 0xA4: /* A4 MOVSB */
+                REP_STRING(1);
                 if (
                     reptype && (XRIP_CX
                                 == 0)) {
@@ -2500,6 +2532,7 @@ static XRIP_INTERPRETER_CODE __attribute__((noinline)) void run_instructions(uin
                 break;
 
             case 0xA5: /* A5 MOVSW */
+                REP_STRING(2);
                 if (
                     reptype && (XRIP_CX
                                 == 0)) {
@@ -2621,6 +2654,7 @@ static XRIP_INTERPRETER_CODE __attribute__((noinline)) void run_instructions(uin
                 break;
 
             case 0xAA: /* AA STOSB */
+                REP_STRING(1);
                 if (
                     reptype && (XRIP_CX
                                 == 0)) {
@@ -2648,6 +2682,7 @@ static XRIP_INTERPRETER_CODE __attribute__((noinline)) void run_instructions(uin
                 break;
 
             case 0xAB: /* AB STOSW */
+                REP_STRING(2);
                 if (
                     reptype && (XRIP_CX
                                 == 0)) {

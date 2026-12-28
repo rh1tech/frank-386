@@ -793,6 +793,17 @@ int win_ne_guest_api(void *opaque, win_ne_regs *cpu, uint16_t service)
             dword = 1;
             break;
         }
+        /* INT n above DOS's (the IDT has those up to 33h): nobody answers
+         * it, as in DOS without its driver: back behind it, the registers as
+         * they were (Myst asks INT 4Bh, the DMA services, for a version). */
+        uint8_t in[2];
+        if (valid && (err & 7u) == 2u && (err >> 3) > 0x33u && (cs & 3u) == 3u &&
+            read_segment(ctx, cs, ip, in, 2) && in[0] == 0xcdu && in[1] == err >> 3 &&
+            frame_set(ctx, cpu, 6, (uint16_t)(ip + 2u))) {
+            value = 0;
+            dword = 1;
+            break;
+        }
         /* All other general-protection faults still terminate the guest. */
         memset(&ctx->fault, 0, sizeof(ctx->fault));
         ctx->fault.vector = 13;
@@ -838,7 +849,8 @@ int win_ne_guest_api(void *opaque, win_ne_regs *cpu, uint16_t service)
             uint16_t len = 0;
             if (!read_stack_word(ctx, cpu, 4, &arg) ||
                 !read_stack_word(ctx, cpu, 6, &ptr_seg) ||
-                !guest_strlen(ctx, ptr_seg, arg, &len)) {
+                /* NULL's is 0, no error (Broderbund's installer asks it) */
+                ((ptr_seg || arg) && !guest_strlen(ctx, ptr_seg, arg, &len))) {
                 if (ctx) ctx->invalid_args = 1;
             }
             value = len;

@@ -43,6 +43,9 @@ typedef struct {
 static tlb_entry_t tlb[TLB_SIZE];
 static device_tlb_entry_t device_tlb[DEVICE_TLB_SIZE];
 static uint32_t fast_size, extended_size; // what is direct memory without paging
+#if !defined(NO_PAGING)
+static uint32_t cached_limit; // the same for the page cache: ega128_map.cpu_limit
+#endif
 static read86_t physical_read8;
 static read86w_t physical_read16;
 static read86dw_t physical_read32;
@@ -233,6 +236,10 @@ static void set_paging(bool on) {
         fast_size = fast_memory_size;
         extended_size = extended_memory_size;
         fast_memory_size = extended_memory_size = 0;
+#if !defined(NO_PAGING)
+        cached_limit = ega128_map.cpu_limit;
+        ega128_map.cpu_limit = 0;
+#endif
         physical_read8 = read86, physical_read16 = readw86, physical_read32 = readdw86;
         physical_write8 = write86, physical_write16 = writew86, physical_write32 = writedw86;
         read86 = paged_read8, readw86 = paged_read16, readdw86 = paged_read32;
@@ -240,6 +247,9 @@ static void set_paging(bool on) {
     } else {
         fast_memory_size = fast_size;
         extended_memory_size = extended_size;
+#if !defined(NO_PAGING)
+        ega128_map.cpu_limit = cached_limit;
+#endif
         read86 = physical_read8, readw86 = physical_read16, readdw86 = physical_read32;
         write86 = physical_write8, writew86 = physical_write16, writedw86 = physical_write32;
     }
