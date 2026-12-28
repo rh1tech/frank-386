@@ -21,7 +21,7 @@ Counters and `/M` are in firmware built with `cmake -DFAST16_STATS=ON` (the defa
 then). There `JITMODE n` also starts them. They are those of the last program that ran for 3 seconds or more,
 so the time at the prompt does not count and `JITMODE` can be run any time later; without such a program they
 run since the start or `JITMODE n`. The programs that run in WINN count as one, WINN, from the first Windows
-program it starts.
+program it starts. `JITMODE` in a console of WINN shows them, too.
 
 On the left who ran the guest: time, share, instructions and clocks per instruction. On the right parts of
 that: a stack segment that is not flat, protected-mode code left to XRIP because neither interpreter takes it,
