@@ -16,8 +16,22 @@
 #include "x86bridge.h"
 
 #define GDT_ENTRY_BYTES 8u
+/* The GDT: the null descriptor, the thunks, their ring 3 alias, three call
+ * gates, the TSS, the ring 0 area, the BIOS data; from GDT_SEGMENT_INDEX(1)
+ * the program's segments, its PSP, its global blocks, the first megabyte's
+ * segments KERNEL has selectors of (low_segments[]), the DLLs' segments.
+ * The BIOS data is selector 40h, as Windows keeps it: a program may just
+ * take it (Borland's libraries stop the diskette motor through 0040:0040,
+ * others read the keys' flags at 0040:0017) */
 #define GDT_THUNK_INDEX 1u
-#define GDT_SEGMENT_INDEX(i) ((i) + 1u)
+#define GDT_THUNK3_INDEX 2u
+#define GDT_API_INDEX 3u
+#define GDT_EXIT_INDEX 4u
+#define GDT_CBRET_INDEX 5u
+#define GDT_TSS_INDEX 6u
+#define GDT_RING0_INDEX 7u
+#define GDT_BIOS_INDEX 8u
+#define GDT_SEGMENT_INDEX(i) ((i) + GDT_BIOS_INDEX)
 #define THUNK_BYTES WIN_NE_THUNK_BYTES
 
 /* Never allow allocated API slots or the PM bootstrap to overlap. */
@@ -36,13 +50,6 @@ _Static_assert(WIN_NE_FPMATH_OFFSET + WIN_NE_FPMATH_BYTES <= WIN_NE_RING0_OFFSET
 _Static_assert(WIN_NE_RING0_OFFSET + WIN_NE_RING0_BYTES <= WIN_NE_THUNK_SEGMENT_BYTES,
                "NE ring 0 area exceeds the thunk segment");
 
-/* the GDT after the globals: the ring 3 alias of the thunks, three call
- * gates, the TSS, the ring 0 area, the BIOS data (KERNEL's __0040H), the
- * first megabyte's segments KERNEL has selectors of (low_segments[]) */
-#define GDT_EXTRA(g) ((uint32_t)(g)->info.segment_count + 3u + WIN_NE_GUEST_GLOBALS)
-#define GDT_LOW 7u
-#define GDT_EXTRAS (GDT_LOW + 9u)
-
 /* KERNEL's __0000H, __A000H ...: 64K of the first megabyte each, read
  * only (a program writes to the screen through GDI) */
 static const struct { uint16_t ordinal; const char *name; uint32_t base; } low_segments[9] = {
@@ -50,8 +57,9 @@ static const struct { uint16_t ordinal; const char *name; uint32_t base; } low_s
     { 182, "__B800H", 0xb8000u }, { 195, "__C000H", 0xc0000u }, { 179, "__D000H", 0xd0000u },
     { 190, "__E000H", 0xe0000u }, { 194, "__F000H", 0xf0000u }, { 173, "__ROMBIOS", 0xf0000u },
 };
-/* then the DLLs' segments */
-#define GDT_DLL(g) (GDT_EXTRA(g) + GDT_EXTRAS)
+/* after the segments, the PSP and the globals; then the DLLs' segments */
+#define GDT_LOW(g) (GDT_SEGMENT_INDEX((uint32_t)(g)->info.segment_count + 2u) + WIN_NE_GUEST_GLOBALS)
+#define GDT_DLL(g) (GDT_LOW(g) + 9u)
 
 static void put16(uint8_t *p, uint16_t v)
 {
@@ -364,7 +372,7 @@ static const struct {
     { M_KERNEL, 92, "GetTempDrive", 2 },
     { M_KERNEL, 95, "LoadLibrary", 4 },
     { M_KERNEL, 96, "FreeLibrary", 2 },
-    { M_KERNEL, 97, "GetTempFileName", 10 },
+    { M_KERNEL, 97, "GetTempFileName", 12 },
     { M_KERNEL, 107, "SetErrorMode", 2 },
     { M_KERNEL, 132, "GetWinFlags", 0 },
     { M_KERNEL, 133, "GetExePtr", 2 },
@@ -1132,7 +1140,7 @@ static int constant_of(const win_ne_guest_image *g, const win_ne_import *imp, ui
     for (unsigned i = 0; i < sizeof(low_segments) / sizeof(low_segments[0]); i++)
         if (imp->ordinal ? imp->ordinal == low_segments[i].ordinal && !imp->procedure[0]
                          : name_eq(imp->procedure, low_segments[i].name)) {
-            *value = g ? (uint16_t)((GDT_EXTRA(g) + GDT_LOW + i) * GDT_ENTRY_BYTES | 3u) : 1;
+            *value = g ? (uint16_t)((GDT_LOW(g) + i) * GDT_ENTRY_BYTES | 3u) : 1;
             return 1;
         }
     return 0;
@@ -1486,9 +1494,7 @@ int win_ne_guest_load(const char *path, win_ne_guest_image *out,
     out->info = info;
     out->segments = (win_ne_guest_segment *)calloc((size_t)info.segment_count + 1u,
                                                     sizeof(*out->segments));
-    /* null, thunks, the segments, the PSP, the global blocks, the extras */
-    uint32_t gdtsize = ((uint32_t)info.segment_count + 3u + WIN_NE_GUEST_GLOBALS + GDT_EXTRAS +
-                        WIN_NE_GUEST_DLL_SEGMENTS) * GDT_ENTRY_BYTES;
+    uint32_t gdtsize = (GDT_DLL(out) + WIN_NE_GUEST_DLL_SEGMENTS) * GDT_ENTRY_BYTES;
     out->gdt = (uint8_t *)calloc(gdtsize, 1);
     rc = WIN_NE_NO_MEMORY;
     if (!out->segments || !out->gdt)
@@ -1496,14 +1502,13 @@ int win_ne_guest_load(const char *path, win_ne_guest_image *out,
     out->gdt_limit = (uint16_t)(gdtsize - 1u);
     out->thunk_selector = GDT_THUNK_INDEX * GDT_ENTRY_BYTES;
     out->psp.selector = (uint16_t)(GDT_SEGMENT_INDEX(info.segment_count + 1u) * GDT_ENTRY_BYTES | 3u);
-    uint32_t x = GDT_EXTRA(out);
-    out->thunk3_selector = (uint16_t)(x * GDT_ENTRY_BYTES | 3u);
-    out->api_gate = (uint16_t)((x + 1u) * GDT_ENTRY_BYTES | 3u);
-    out->exit_gate = (uint16_t)((x + 2u) * GDT_ENTRY_BYTES | 3u);
-    out->cbret_gate = (uint16_t)((x + 3u) * GDT_ENTRY_BYTES | 3u);
-    out->tss_selector = (uint16_t)((x + 4u) * GDT_ENTRY_BYTES);
-    out->ring0_selector = (uint16_t)((x + 5u) * GDT_ENTRY_BYTES);
-    out->bios_selector = (uint16_t)((x + 6u) * GDT_ENTRY_BYTES | 3u);
+    out->thunk3_selector = GDT_THUNK3_INDEX * GDT_ENTRY_BYTES | 3u;
+    out->api_gate = GDT_API_INDEX * GDT_ENTRY_BYTES | 3u;
+    out->exit_gate = GDT_EXIT_INDEX * GDT_ENTRY_BYTES | 3u;
+    out->cbret_gate = GDT_CBRET_INDEX * GDT_ENTRY_BYTES | 3u;
+    out->tss_selector = GDT_TSS_INDEX * GDT_ENTRY_BYTES;
+    out->ring0_selector = GDT_RING0_INDEX * GDT_ENTRY_BYTES;
+    out->bios_selector = GDT_BIOS_INDEX * GDT_ENTRY_BYTES;      /* 40h, as Windows' */
     if (!guest_alloc_in(out, gdtsize, &out->gdt_linear, 1) ||
         !guest_alloc_in(out, WIN_NE_THUNK_SEGMENT_BYTES, &out->thunk_linear, 1) ||
         !guest_alloc_in(out, WIN_NE_GUEST_PSP_BYTES, &out->psp.linear, 1))
@@ -1519,9 +1524,9 @@ int win_ne_guest_load(const char *path, win_ne_guest_image *out,
                    WIN_NE_TSS_BYTES, 0x81);         /* 16-bit TSS, available */
     seg_descriptor(out->gdt + out->ring0_selector, out->thunk_linear + WIN_NE_RING0_OFFSET,
                    WIN_NE_RING0_BYTES, 0x92);
-    seg_descriptor(out->gdt + (out->bios_selector & ~7u), 0x400u, 0x300u, 0xf0);  /* read-only */
+    seg_descriptor(out->gdt + (out->bios_selector & ~7u), 0x400u, 0x300u, 0xf2);
     for (uint32_t i = 0; i < sizeof(low_segments) / sizeof(low_segments[0]); i++)
-        seg_descriptor(out->gdt + (x + GDT_LOW + i) * GDT_ENTRY_BYTES, low_segments[i].base,
+        seg_descriptor(out->gdt + (GDT_LOW(out) + i) * GDT_ENTRY_BYTES, low_segments[i].base,
                        0x10000u, 0xf0);
     out->psp.size = WIN_NE_GUEST_PSP_BYTES;
     out->psp.flags = 1;                 /* data */
@@ -2342,7 +2347,7 @@ static int load_dll(win_ne_guest_image *g, const char *module, int depth)
         if (!strcmp(g->dlls[i].name, base))
             return g->dlls[i].count ? i : -1;
     win_ne_info info;
-    if (depth > 4 || g->dll_count >= WIN_NE_GUEST_DLLS || strlen(base) > 8 ||
+    if (depth > 8 || g->dll_count >= WIN_NE_GUEST_DLLS || strlen(base) > 8 ||
         !locate_dll(g->path, module, path, sizeof(path)) ||
         win_ne_scan(path, &info, NULL, NULL) || !(info.module_flags & 0x8000u) ||
         (info.module_flags & WIN_NE_SELF_LOADING) ||   /* a self-loading DLL: not WINN's */

@@ -676,8 +676,10 @@ static __attribute__((noinline)) int kernel_more(args *a, ne_user *u, uint16_t s
         int ok = str_in(a, dw(a, service == 144 ? 8 : 4), path, sizeof(path)) &&
                  (service == 144 ? CreateDirectoryN(path) :
                   service == 145 ? RemoveDirectoryN(path) : DeleteFileN(path));
-        if (!ok)
-            SetLastError(service == 146 ? 2 : 5);   /* not found, access denied */
+        if (!ok) {                      /* DOS's; there already: ERROR_ALREADY_EXISTS */
+            UINT e = win_file_error();
+            SetLastError(service == 144 && win_file_attr(path, 0, 0) >= 0 ? 183 : e);
+        }
         *v = (uint16_t)ok;
         return 1;
     }

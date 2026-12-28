@@ -48,9 +48,10 @@ void win_ne_user_end(win_ne_guest_api_context *ctx)
             for (int i = 0; i < NE_ACCELS; i++)
                 if (u->accel[i])
                     DestroyAcceleratorTableN(u->accel[i]);
-            for (int i = 0; i < NE_IMAGES; i++)
+            for (int i = 0; i < u->nimages; i++)
                 if (u->image[i].h)
                     DestroyIcon(u->image[i].h);
+            win_free(u->image);
             /* Even a guest that exited during WM_PAINT must release its DCs. */
             while (u->paints) {
                 ne_paint *p = u->paints;
@@ -63,6 +64,10 @@ void win_ne_user_end(win_ne_guest_api_context *ctx)
             ne_shell_task_end(u->task);
             ne_more_end(ctx);
             win_free(u->local);
+            win_free(u->res);
+            win_free(u->cls);
+            win_free(u->sub);
+            win_free(u->heap);
             win_free(u);
             break;
         }
@@ -83,7 +88,7 @@ int ne_own_window(ne_user *u, HWND h)
     char name[32];
     if (GetWindowTask(h) != u->task || !GetClassName(h, name, sizeof(name)))
         return 0;
-    for (int i = 0; i < NE_CLASSES; i++)
+    for (int i = 0; i < u->ncls; i++)
         if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, name))
             return 1;
     return 0;
@@ -102,7 +107,7 @@ static LRESULT CALLBACK ne_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         win_ne_guest_api_context *c = u->ctx;
         if (c->dead || c->exited || c->stopped)
             break;
-        for (int i = 0; i < NE_CLASSES; i++)
+        for (int i = 0; i < u->ncls; i++)
             if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, name))
                 return ne_message(u, u->cls[i].proc, h, msg, wp, lp);
         break;
@@ -313,7 +318,7 @@ static __attribute__((noinline)) uint32_t ne_createwindow(args *a, ne_user *u, i
     if (a->bad)
         return 0;
     /* a top-level window without a menu of its own gets its class's */
-    for (int i = 0; !menu && !(style & WS_CHILD) && c == cls && i < NE_CLASSES; i++)
+    for (int i = 0; !menu && !(style & WS_CHILD) && c == cls && i < u->ncls; i++)
         if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, cls)) {
             if (u->cls[i].menu_id)
                 menu = load_menu(a, u->cls[i].menu_id);
@@ -575,7 +580,7 @@ static __attribute__((noinline)) int dialog_make(args *a, ne_user *u, uint8_t *d
             hmenu = load_menu(a, menu_id);
         else if (menu && *menu)
             hmenu = load_menu_named(a, menu);
-        for (int i = 0; !hmenu && t.klass && i < NE_CLASSES; i++)
+        for (int i = 0; !hmenu && t.klass && i < u->ncls; i++)
             if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, t.klass)) {
                 if (u->cls[i].menu_id)
                     hmenu = load_menu(a, u->cls[i].menu_id);
@@ -696,6 +701,16 @@ int ne_dialog_native(ne_user *u, uint16_t inst, uint32_t tpl, int global, HWND o
 
 /* RegisterClass's WNDCLASS (26 bytes at p; RegisterClassEx's past its
  * size): its procedure and menu kept, the class WINN's with ne_wndproc */
+void *ne_grow(void *table, int *n, uint32_t size, int max)
+{
+    uint8_t *more = *n < max ? (uint8_t *)win_realloc(table, size * (size_t)(*n + 16)) : NULL;
+    if (more) {
+        memset(more + size * (size_t)*n, 0, size * 16u);
+        *n += 16;
+    }
+    return more;
+}
+
 uint16_t ne_register_class(args *a, ne_user *u, uint32_t p)
 {
     uint8_t g[26];
@@ -704,15 +719,24 @@ uint16_t ne_register_class(args *a, ne_user *u, uint32_t p)
         a->bad = 1;
         return 0;
     }
-    int i = 0;
-    while (i < NE_CLASSES && u->cls[i].proc)
-        i++;
+    char nm[sizeof(u->cls[0].name)];
     uint32_t name = rd32(g + 22);       /* a name, or an atom's (MAKEINTATOM) */
-    if (i == NE_CLASSES ||
-        ((name >> 16) ? !win_ne_string(a->ctx, (uint16_t)(name >> 16), (uint16_t)name,
-                                       u->cls[i].name, sizeof(u->cls[i].name))
-                      : !GetAtomName((ATOM)name, u->cls[i].name, sizeof(u->cls[i].name))))
+    if ((name >> 16) ? !win_ne_string(a->ctx, (uint16_t)(name >> 16), (uint16_t)name, nm, sizeof(nm))
+                     : !GetAtomName((ATOM)name, nm, sizeof(nm)))
         return 0;
+    /* one of that name it registered before (and unregistered since, or
+     * RegisterClass fails), else a free place */
+    int i = 0, k = 0;
+    while (i < u->ncls && lstrcmpi(u->cls[i].name, nm))
+        i++;
+    while (i == u->ncls && k < u->ncls && u->cls[k].proc)
+        k++;
+    if (i == u->ncls && (i = k) == u->ncls) {
+        void *more = ne_grow(u->cls, &u->ncls, sizeof(u->cls[0]), NE_CLASSES);
+        if (!more)
+            return 0;
+        u->cls = more;
+    }
     WNDCLASS wc;
     memset(&wc, 0, sizeof(wc));
     wc.style = rd16(g);
@@ -723,9 +747,10 @@ uint16_t ne_register_class(args *a, ne_user *u, uint32_t p)
     wc.hIcon = rd16(g + 12);
     wc.hCursor = rd16(g + 14);
     wc.hbrBackground = rd16(g + 16);
-    wc.lpszClassName = u->cls[i].name;
+    wc.lpszClassName = nm;
     v = RegisterClass(&wc);
     if (v) {
+        lstrcpyn(u->cls[i].name, nm, sizeof(u->cls[i].name));
         uint32_t proc = rd32(g + 2);
         /* Some Win16 applications (including Microsoft RusLat) put
          * FFFF:offset in WNDCLASS.lpfnWndProc to denote a procedure in
@@ -747,6 +772,75 @@ uint16_t ne_register_class(args *a, ne_user *u, uint32_t p)
 }
 
 /* ---------------------------------------------------------------- services */
+
+int ne_own_handle(uint16_t h)
+{
+    int t = win_handle_type(h);
+    return t == WOBJ_CURSOR || t == WOBJ_BITMAP || t == WOBJ_MENU || t == WOBJ_ACCEL;
+}
+
+/* An icon's (a cursor's) block as Windows 3.1 has it: the hot spot, the
+ * size, the mask's bytes a row, the image's planes and bits a pixel; the AND
+ * mask, the image as the screen has it (a cursor's XOR mask) */
+uint16_t ne_icon_lock(args *a, ne_user *u, uint16_t icon)
+{
+    int i = 0, k = 0;
+    while (i < NE_LOCKED_ICONS && !(u->locked[i].sel && u->locked[i].icon == icon))
+        i++;
+    if (i < NE_LOCKED_ICONS) {
+        u->locked[i].locks++;
+        return u->locked[i].sel;
+    }
+    while (k < NE_LOCKED_ICONS && u->locked[k].sel)
+        k++;
+    ICONINFO info;
+    if (k == NE_LOCKED_ICONS || !GetIconInfo(icon, &info))
+        return 0;
+    BITMAP b;
+    memset(&b, 0, sizeof(b));
+    if (info.hbmColor)
+        GetObject(info.hbmColor, sizeof(b), &b);
+    const uint32_t image = info.hbmColor ? (uint32_t)b.bmWidthBytes * b.bmPlanes * 32u : 128u;
+    uint8_t *p = (uint8_t *)win_alloc(12u + 128u + image);
+    if (p) {
+        wr16(p, (uint16_t)info.xHotspot);
+        wr16(p + 2, (uint16_t)info.yHotspot);
+        wr16(p + 4, 32);
+        wr16(p + 6, 32);
+        wr16(p + 8, 4);
+        p[10] = (uint8_t)(info.hbmColor ? b.bmPlanes : 1);
+        p[11] = (uint8_t)(info.hbmColor ? b.bmBitsPixel : 1);
+        GetBitmapBits(info.hbmMask, (LONG)(info.hbmColor ? 128u : 256u), p + 12);
+        if (info.hbmColor)
+            GetBitmapBits(info.hbmColor, (LONG)image, p + 140);
+        win_ne_guest_image *g = (win_ne_guest_image *)a->ctx->image;
+        uint16_t sel = win_ne_guest_global_alloc(g, 12u + 128u + image);
+        if (sel && win_ne_write(a->ctx, sel, 0, p, 12u + 128u + image)) {
+            u->locked[k].icon = icon;
+            u->locked[k].sel = sel;
+            u->locked[k].locks = 1;
+        }
+        win_free(p);
+    }
+    DeleteObject(info.hbmMask);
+    if (info.hbmColor)
+        DeleteObject(info.hbmColor);
+    return u->locked[k].sel;
+}
+
+int ne_icon_unlock(args *a, ne_user *u, uint16_t icon)
+{
+    for (int i = 0; i < NE_LOCKED_ICONS; i++)
+        if (u->locked[i].sel && u->locked[i].icon == icon) {
+            if (!--u->locked[i].locks) {
+                win_ne_guest_global_free((win_ne_guest_image *)a->ctx->image, u->locked[i].sel);
+                win_ne_forget_selector(a->ctx, a->cpu, u->locked[i].sel);
+                u->locked[i].sel = 0;
+            }
+            return 1;
+        }
+    return 0;
+}
 
 /* LoadCursor, LoadIcon, LoadBitmap: the system's (instance 0, a number),
  * or the program's resources (ne_res.c); its icons and cursors once each,
@@ -781,7 +875,7 @@ static uint16_t load_shape(args *a, ne_user *u, uint16_t service, uint16_t inst,
     if (service == 0x10af)
         return win_ne_bitmap(path, id, nm);
     int kind = service == 0x10ad ? 1 : 2, free_slot = -1;
-    for (int i = 0; i < NE_IMAGES; i++) {
+    for (int i = 0; i < u->nimages; i++) {
         if (!u->image[i].h) {
             if (free_slot < 0)
                 free_slot = i;
@@ -794,6 +888,13 @@ static uint16_t load_shape(args *a, ne_user *u, uint16_t service, uint16_t inst,
             return u->image[i].h;
     }
     HANDLE h = kind == 1 ? win_ne_cursor(path, id, nm) : win_ne_icon(path, id, nm);
+    if (h && free_slot < 0) {
+        void *more = ne_grow(u->image, &u->nimages, sizeof(u->image[0]), NE_IMAGES);
+        if (more) {
+            u->image = more;
+            free_slot = u->nimages - 16;
+        }
+    }
     if (h && free_slot >= 0) {
         u->image[free_slot].h = h;
         u->image[free_slot].kind = (uint8_t)kind;

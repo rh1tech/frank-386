@@ -18,7 +18,7 @@
 #define WIN_NE_GUEST_MAX_SEGMENTS 1024u
 #define WIN_NE_THUNK_BYTES 16u /* includes FAR return + Pascal stack adjustment */
 /* the thunk segment (ne_boot.h) up to its boot code: the API thunks */
-#define WIN_NE_GUEST_ACTIVE_THUNKS 384u
+#define WIN_NE_GUEST_ACTIVE_THUNKS 640u   /* Delphi with its libraries: 490 */
 /* The program's PSP (its own selector, ES after InitTask): the command line
  * at 81h, as DOS has it, but ending with a NUL (Windows). */
 #define WIN_NE_GUEST_PSP_BYTES 256u
@@ -119,8 +119,8 @@ typedef struct {
  * offset; cs 0 none) and local heap's size; when it was loaded completely
  * (its dependencies first: the order its entries are called in), whether
  * that has been done. */
-#define WIN_NE_GUEST_DLLS 8u
-#define WIN_NE_GUEST_DLL_SEGMENTS 48u
+#define WIN_NE_GUEST_DLLS 32u
+#define WIN_NE_GUEST_DLL_SEGMENTS 256u   /* Delphi with OLE 2: 190 in 14 DLLs */
 typedef struct {
     char name[9];
     char path[160];
@@ -142,7 +142,7 @@ typedef struct {
      * ring 0 area's data */
     uint16_t thunk_selector, thunk3_selector;
     uint16_t api_gate, exit_gate, cbret_gate, tss_selector, ring0_selector;
-    uint16_t bios_selector;        /* the BIOS data area (__0040H), read only */
+    uint16_t bios_selector;        /* the BIOS data area (__0040H): 40h */
     win_ne_guest_segment psp;       /* a data segment of its own */
     /* its global memory blocks, a selector each (0: a free entry) */
     win_ne_guest_segment globals[WIN_NE_GUEST_GLOBALS];

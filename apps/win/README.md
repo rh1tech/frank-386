@@ -67,14 +67,22 @@ and ring 3 and back, nesting as the procedure calls the API in turn), and its
 messages, painting and drawing are converted between the Win16 structures
 in the guest and the native ones; a message's `lParam` reaches the window
 procedure as it is (a native pointer, for the program to hand on to
-`DefWindowProc`). Its resources are read from its file as it asks for them:
+`DefWindowProc`), but WM_SETTEXT's text and WM_GETTEXT's buffer are lent it
+in its own memory. `CallWindowProc` of a native control's procedure (a
+subclassed or superclassed list box, say) takes the program's own far
+pointers as `SendMessage` does. The title of another program's window
+(`GetWindowText`: the taskbar) is read without a message, as in Windows 95.
+The tables of its classes, subclassed windows, resources, icons and local
+heaps grow as needed. Its resources are read from its file as it asks for them:
 menus (`LoadMenu`, the menu of a class), accelerators, strings, dialogs
 (made native templates, their dialog procedures its own code as well),
 icons and cursors (`LoadIcon`, `LoadCursor`: WINN's 32x32 16-colour icons,
 the group's entry closest to that, scaled; 32x32 cursors with their hot
 spot), bitmaps (`LoadBitmap`: DIBs of 1, 4, 8 and 24 bits, monochrome or of
 the screen's palette); names RC numbered in its RT_NAMETABLE (Windows 3.0),
-resources' and types' (Taipei finds its "LAYOUT" so). Its icons and the description in its file are those
+resources' and types' (Taipei finds its "LAYOUT" so), also where only the
+type is given by name (Borland's installer: its script is "INSTALL" of
+type "SCR", both numbers in the file). Its icons and the description in its file are those
 the Program Manager, Alt+Tab and the Task List show, as an EZ
 application's. A class it registers with a native class's procedure
 (`GetClassInfo`: a superclass) works as that class.
@@ -135,10 +143,14 @@ their DGROUP (`MOV AX,DGROUP`, as Windows patches it), and their entries
 (`LibEntry`: DS their DGROUP, DI their instance, CX their heap's size) are
 called before the program's `InitTask` returns, those they need first.
 `LocalAlloc` and the rest work in the caller's DS's heap (the program's
-DGROUP, or a DLL's, as `LocalInit` makes it); a DLL's instance handle
+DGROUP, a DLL's, or a global block's, as `LocalInit` makes it: OLE 2's
+libraries keep theirs in blocks); a DLL's instance handle
 finds its resources (strings, menus, dialogs, icons, bitmaps). A DLL
 stays until its program ends (`FreeLibrary` frees nothing); `WEP` is not
-called. A program that needs a DLL which is not there, or a function one
+called. A program can have 32 DLLs, with 256 segments together (Delphi 1.0:
+14 DLLs, 190 segments), and import 640 different functions with them. A
+data segment can be an iterated one (flag 0008h: runs of
+repeated bytes). A program that needs a DLL which is not there, or a function one
 has not, is named in the message.
 
 A function of Windows' WINN does not have (of KERNEL, USER, GDI and the
@@ -351,11 +363,14 @@ GetTextFace, CreateBitmap(Indirect), Get/SetBitmapBits, GetClassInfo,
 _hread/_hwrite (a huge block's selectors each reach to its end, as
 Windows' tiled ones: a read crossing 64K goes on into the next); KERNEL's GetModuleHandle, LoadLibrary and GetProcAddress for the
 modules WINN has (KERNEL, USER, GDI, KEYBOARD, SHELL, WIN87EM) and its own
-DLLs (below), FindResource, LoadResource, LockResource, SizeofResource,
+DLLs (below), FindResource, LoadResource, LockResource (and GlobalLock) of
+a resource's block or of an icon or a cursor (its size, its AND mask and
+image, as Windows 3.1 keeps them: Delphi reads its icons so), SizeofResource,
 AccessResource (the module's file opened at the resource),
 Catch and Throw, GetTempFileName, GetWinFlags, WinExec, SetErrorMode,
 FatalAppExit and the constants __AHINCR, __AHSHIFT, __WINFLAGS, __0040H
-(the BIOS data, read only), __0000H, __A000H, __B000H, __B800H, __C000H,
+(the BIOS data, to write as well: selector 0040h itself, as Windows has
+it; Borland's run-time library writes there without __0040H), __0000H, __A000H, __B000H, __B800H, __C000H,
 __D000H, __E000H, __F000H and __ROMBIOS (the first megabyte's segments,
 read only); the rest of Windows 3.1's (`core/ne_guest_more.c`):
 installable drivers (OpenDriver: a key of SYSTEM.INI's [drivers], or of
@@ -537,15 +552,25 @@ gone. The journals' are taken and never called. Freeing a selector
 Windows does. A
 window procedure gets WM_CREATE's CREATESTRUCT, WM_GETMINMAXINFO's,
 WM_WINDOWPOSCHANGING's and WM_NCCALCSIZE's structures as copies of its
-own, which its DefWindowProc gives back. DOS, as its C library (Open
+own, which its DefWindowProc gives back. SM_CYCAPTION and SM_CYMENU are
+Windows 3.1's for it (20 and 18: Delphi sums them up for its main window's
+height). DOS, as its C library (Open
 Watcom's) calls it, by INT 21h or DOS3Call: files (3Ch, 3Dh, 3Eh, 3Fh, 40h,
-42h, 5Bh, 57h, 68h; IOCTL 4400h), names (41h, 43h, 56h; find 4Eh/4Fh with
-the DTA, 1Ah/2Fh), directories and drives (39h, 3Ah, 3Bh, 47h, 0Eh, 19h,
-36h), the date and time (2Ah, 2Ch), its PSP (51h/62h), the version (30h),
-exit (4Ch, INT 20h), and a few that need nothing (25h/35h: no handlers of
-its own, 33h, 59h, 67h): done with WINN's own file functions, its files
+42h, 45h, 46h, 5Ah, 5Bh, 57h, 68h, 6Ch), IOCTL (44h: what a handle is, its
+position at the end or not, a drive fixed, removable, a network's or not),
+names (41h, 43h, 56h, 60h; find 4Eh/4Fh with the DTA, 1Ah/2Fh), directories
+and drives (39h, 3Ah, 3Bh, 47h, 0Eh, 19h, 1Bh, 1Ch, 36h), the date and time
+(2Ah, 2Ch; 2Bh and 2Dh refused), its PSP (51h/62h), the version (30h), the
+country and its tables (38h, 65h), the drive DOS started from (3305h),
+locks (5Ch: a file's bytes, among WINN's programs), exit (4Ch, INT 20h),
+and a few that need nothing (25h/35h: no handlers of its own, 33h, 50h, 54h,
+59h, 67h); memory (48h to 4Ah), a network's (5Dh to 5Fh) and long names
+(71h) fail as where there are none: done with WINN's own file functions, its files
 closed when its task ends; the standard handles 0-4 are no console (a
-write goes nowhere, a read gets nothing). Its FAR ANSI strings are copied into bounded native buffers. A program
+write goes nowhere, a read gets nothing). A call that fails gives DOS's own
+error (39h: 3 without the directory above, 5 for one that is there), a
+search has "." and "..", one with attribute 08h the volume's label only:
+installers tell by them which directories to make. Its FAR ANSI strings are copied into bounded native buffers. A program
 importing a DLL that is not there is refused before protected mode, the
 DLL named; a function WINN does not have, or an INT 21h one, ends it as it
 is called, that function named. Several NE programs can run at once, each as a
@@ -553,7 +578,9 @@ WINN task: while one waits in a native call (a modal MessageBox), another
 starts or goes on.
 
 `host/mkne_winexec.py`, `host/mkne_dialog.py`, `host/mkne_loop.py`,
-`host/mkne_fault.py` (`--hang` for `NEHANG.EXE`), `host/mkne_fpu.py` and
+`host/mkne_fault.py` (`--hang` for `NEHANG.EXE`), `host/mkne_fpu.py`,
+`host/mkne_installer.py` (`NEINST.EXE`: what installers take for granted
+of Windows and DOS, `scripts/neinst.txt`) and
 `host/mkne_watcom.py` generate `NEAPP.EXE`, `NEDIALOG.EXE`, `NELOOP.EXE`,
 `NEFAULT.EXE`, `NEHANG.EXE`, `NEFPU.EXE` (the emulator's interrupts with
 their OS fixups, `__FPMATH`) and the `OW*.EXE`, built by Open Watcom, their sources in the
@@ -1516,6 +1543,7 @@ list the links.
     ./winhost scripts/winhelp.txt PROGMAN    # Windows Help on WINNTEST.HLP (mkhlp.py)
     ./winhost scripts/winweb.txt 'WINWEB http://test/'   # the browser on mkweb.py's pages (host_net.c: the network)
     ./winhost scripts/owhelp.txt PROGMAN     # WinHelp from a Win16 program: context, keyword, quit
+    ./winhost scripts/neinst.txt PROGMAN     # INT 21h's errors, "." and "..", locks, 0040h, named resources, icons, heaps
     ./winhost scripts/owdlg.txt PROGMAN      # COMMDLG: Color (full), Font, Print (no printer), GetFileTitle
     ./winhost scripts/owhook.txt PROGMAN     # COMMDLG's hooks and templates: Open, Color, Font, Find, Print
     ./winhost scripts/owdde.txt PROGMAN      # DDEML: a server and a client of its own, DdeAccessData

@@ -2109,16 +2109,33 @@ WORD WINAPI SetWindowWord(HWND h, int index, WORD value)
 
 int WINAPI GetDlgCtrlID(HWND h) { wwnd *w = user_wnd(h); return w ? (int)w->id : 0; }
 
+/* Another program's window (not a control): its title as it is kept, no
+ * message, as Windows 95 does. The taskbar asks for it when the window has
+ * just been made, and its procedure may not be ready (Delphi's programs) */
+static const wwnd *others_window(HWND h)
+{
+    const wwnd *w = user_wnd(h);
+    return w && !(w->style & WS_CHILD) && w->task != GetCurrentTask() ? w : NULL;
+}
+
 int WINAPI GetWindowText(HWND h, LPSTR buf, int max)
 {
     if (!buf || max <= 0)
         return 0;
     buf[0] = 0;
+    const wwnd *w = others_window(h);
+    if (w) {
+        lstrcpyn(buf, w->text ? w->text : "", max);
+        return lstrlen(buf);
+    }
     return (int)SendMessage(h, WM_GETTEXT, (WPARAM)max, (LPARAM)(intptr_t)buf);
 }
 
 int WINAPI GetWindowTextLength(HWND h)
 {
+    const wwnd *w = others_window(h);
+    if (w)
+        return w->text ? lstrlen(w->text) : 0;
     return (int)SendMessage(h, WM_GETTEXTLENGTH, 0, 0);
 }
 
@@ -2164,7 +2181,9 @@ BOOL WINAPI SetProp(HWND h, LPCSTR name, HANDLE data)
     if (!p)
         return FALSE;
     p->atom = a;
-    p->data = data;
+    if (IS_INTRESOURCE(name))
+        win_atom_keep(a);               /* RemoveProp takes one off (Delphi's programs */
+    p->data = data;                     /* set all theirs by the atom) */
     p->next = w->props;
     w->props = p;
     return TRUE;

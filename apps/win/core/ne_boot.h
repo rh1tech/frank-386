@@ -8,10 +8,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The thunk segment (4 KiB, one DOS block, aliased by several
- * descriptors): 128 API thunks of 16 bytes, the trampoline, the DOS and
- * callback stubs, the private IDT and its fault stubs, and the ring 0 area
- * (the TSS and the stack WINN's code runs on).
+/* The thunk segment (one DOS block, aliased by several descriptors): the
+ * API thunks (WIN_NE_GUEST_ACTIVE_THUNKS) of 16 bytes, the trampoline, the
+ * DOS and callback stubs, the private IDT and its fault stubs, and the ring
+ * 0 area (the TSS and the stack WINN's code runs on).
  *
  * The program runs in ring 3 (CPL 3, IOPL 0): its segments are DPL 3, and
  * it cannot switch modes, load descriptor tables, CLI or OUT. What it
@@ -20,8 +20,8 @@
  * vector) and exceptions; the CPU then switches to the TSS's SS0:SP0, a
  * stack it cannot reach, so even a guest with a broken SS:SP faults in
  * good order. */
-#define WIN_NE_THUNK_SEGMENT_BYTES 8448u
-#define WIN_NE_BOOT_OFFSET 6144u
+#define WIN_NE_THUNK_SEGMENT_BYTES 12544u
+#define WIN_NE_BOOT_OFFSET 10240u
 #define WIN_NE_BOOT_CAPACITY 384u
 /* Offsets in the thunk segment, from WIN_NE_BOOT_OFFSET on: the boot entry
  * (Real Mode, at RM_SEG:0000), the exit (ring 0, the target of the exit

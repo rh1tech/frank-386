@@ -56,7 +56,7 @@ int main(int argc, char **argv)
     assert(g.thunk_services[0] == 36);
     assert(g.thunk_services[1] == 152);
     assert(g.thunk_services[2] == 3);
-    assert(g.cs == (16 | 3) && g.ss == (24 | 3));   /* ring 3 */
+    assert(g.cs == (72 | 3) && g.ss == (80 | 3));   /* ring 3, after 0040h */
     const uint8_t *code = mem + g.segments[1].linear;
     for (unsigned i = 0; i < 3; i++) {
         unsigned off = i * 5;

@@ -151,13 +151,15 @@ int main(void)
     reset_guest();
     assert(win_ne_guest_load(path, &img, &io, NULL) == WIN_NE_OK);
     assert(img.info.segment_count == 1 && img.thunk_count == 1);
-    /* null, thunks, the segment, the PSP, the globals, then the ring 3
-     * alias of the thunks, three call gates, the TSS, the ring 0 area */
-    assert(img.gdt_limit == 8 * (4 + WIN_NE_GUEST_GLOBALS + 16 + WIN_NE_GUEST_DLL_SEGMENTS) - 1 && img.cs == 0x13 && img.ss == 0x13);
+    /* null, thunks, their ring 3 alias, three call gates, the TSS, the ring
+     * 0 area, the BIOS data (40h, as Windows'), the segment, the PSP, the
+     * globals, the low segments' selectors, the DLLs' */
+    assert(img.gdt_limit == 8 * (11 + WIN_NE_GUEST_GLOBALS + 9 + WIN_NE_GUEST_DLL_SEGMENTS) - 1);
+    assert(img.cs == 0x4b && img.ss == 0x4b && img.bios_selector == 0x40);
     assert(img.ip == 0 && img.sp == 0x40 && img.thunk_selector == 0x08);
     assert(nactive == 4 && img.gdt_linear && img.thunk_linear && img.psp.linear);
-    assert(img.psp.selector == 0x1b);
-    const unsigned x = 8 * (4 + WIN_NE_GUEST_GLOBALS);
+    assert(img.psp.selector == 0x53);
+    const unsigned x = 0x10;
     assert(img.thunk3_selector == (x | 3) && img.api_gate == ((x + 8) | 3));
     assert(img.exit_gate == ((x + 16) | 3) && img.cbret_gate == ((x + 24) | 3));
     assert(img.tss_selector == x + 32 && img.ring0_selector == x + 40);
@@ -165,8 +167,9 @@ int main(void)
     const uint8_t *gdt = guest + img.gdt_linear;
     assert(!r32(gdt) && !r32(gdt + 4));
     check_desc(gdt + 8, img.thunk_linear, WIN_NE_THUNK_SEGMENT_BYTES, 0x9a);
-    check_desc(gdt + 16, img.segments[1].linear, 0x80u, 0xfa);
-    check_desc(gdt + 24, img.psp.linear, WIN_NE_GUEST_PSP_BYTES, 0xf2);
+    check_desc(gdt + 0x48, img.segments[1].linear, 0x80u, 0xfa);
+    check_desc(gdt + 0x40, 0x400u, 0x300u, 0xf2);    /* a program writes there */
+    check_desc(gdt + 0x50, img.psp.linear, WIN_NE_GUEST_PSP_BYTES, 0xf2);
     check_desc(gdt + x, img.thunk_linear, WIN_NE_THUNK_SEGMENT_BYTES, 0xfa);
     check_desc(gdt + x + 32, img.thunk_linear + WIN_NE_RING0_OFFSET, WIN_NE_TSS_BYTES, 0x81);
     check_desc(gdt + x + 40, img.thunk_linear + WIN_NE_RING0_OFFSET, WIN_NE_RING0_BYTES, 0x92);

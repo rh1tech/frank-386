@@ -30,15 +30,43 @@
 #include <stdio.h>
 #include <sys/statvfs.h>
 #include <time.h>
+#include <errno.h>
 #define O_BINARY 0
 #define F_RDWR O_RDWR
 #endif
 
 #define NFILES 16
 
-static struct { int fd; HTASK task; } files[NFILES];
+/* DOS's error of the last directory, search, attribute, rename or delete
+ * call that failed (2 no such file, 3 no such path, 5 access denied, 12h no
+ * more files ...): programs act on it, an installer makes the directories
+ * above only after a 3 */
+static uint16_t last_error;
+uint16_t win_file_error(void) { return last_error; }
+enum { E_NO_FILE = 2, E_NO_PATH = 3, E_ACCESS = 5, E_NO_MEMORY = 8, E_NO_MORE = 18 };
 
-static HFILE track(int fd)
+static struct { int fd; HTASK task; uint32_t name; } files[NFILES];
+
+/* INT 21h 5Ch: the bytes of a file one of its handles has for itself */
+typedef struct file_lock {
+    struct file_lock *next;
+    uint32_t name, at, n;
+    int fd;
+} file_lock;
+static file_lock *locks;
+
+/* a file's full name as a number (two handles on one file: the same) */
+static uint32_t name_hash(const char *p)
+{
+    uint32_t h = 2166136261u;
+    for (; *p; p++) {
+        char c = *p == '/' ? '\\' : *p >= 'a' && *p <= 'z' ? (char)(*p - 32) : *p;
+        h = (h ^ (uint8_t)c) * 16777619u;
+    }
+    return h;
+}
+
+static HFILE track(int fd, uint32_t name)
 {
     if (fd < 0)
         return HFILE_ERROR;
@@ -57,6 +85,7 @@ static HFILE track(int fd)
         if (!files[i].task) {
             files[i].fd = fd;
             files[i].task = GetCurrentTask();
+            files[i].name = name;
             return (HFILE)fd;
         }
     close(fd);                      /* no slot: too many open files */
@@ -69,6 +98,56 @@ static int tracked(HFILE f)
         if (files[i].task && files[i].fd == (int)f)
             return i;
     return -1;
+}
+
+static void unlock_all(int fd)
+{
+    for (file_lock **p = &locks; *p;) {
+        file_lock *l = *p;
+        if (l->fd == fd) {
+            *p = l->next;
+            win_free(l);
+        } else {
+            p = &l->next;
+        }
+    }
+}
+
+/* n bytes at at of an open file locked (unlock: given back, just as they
+ * were locked). 0, or DOS's error: 6 no such handle, 8 no memory, 21h some
+ * of them are locked already. Among WINN's programs, as SHARE has it; it
+ * does not keep a program that does not ask from reading or writing them. */
+int win_file_lock(HFILE f, int unlock, uint32_t at, uint32_t n)
+{
+    int i = tracked(f);
+    if (i < 0)
+        return 6;
+    for (file_lock **p = &locks; *p; p = &(*p)->next) {
+        file_lock *l = *p;
+        if (l->name != files[i].name)
+            continue;
+        if (unlock) {
+            if (l->fd == files[i].fd && l->at == at && l->n == n) {
+                *p = l->next;
+                win_free(l);
+                return 0;
+            }
+        } else if (n && l->n && at <= l->at + (l->n - 1u) && l->at <= at + (n - 1u)) {
+            return 0x21;
+        }
+    }
+    if (unlock)
+        return 0x21;
+    file_lock *l = (file_lock *)win_alloc(sizeof(*l));
+    if (!l)
+        return 8;
+    l->name = files[i].name;
+    l->fd = files[i].fd;
+    l->at = at;
+    l->n = n;
+    l->next = locks;
+    locks = l;
+    return 0;
 }
 
 #ifdef FILE_HOST
@@ -96,6 +175,25 @@ static const char *host_path(const char *p)
     return host_path_to(p, buf, sizeof(buf));
 }
 #define open(p, ...) open(host_path(p), __VA_ARGS__)
+
+/* a POSIX call on the path failed: DOS's error for it, FALSE */
+static BOOL host_fail(const char *path)
+{
+    char dir[256];
+    struct stat st;
+    int e = errno;
+    last_error = E_ACCESS;
+    if (e == ENOTDIR || !path) {
+        last_error = E_NO_PATH;
+    } else if (e == ENOENT) {
+        lstrcpyn(dir, path, sizeof(dir));
+        char *slash = strrchr(dir, '/');
+        if (slash)
+            *slash = 0;
+        last_error = slash && stat(dir, &st) ? E_NO_PATH : E_NO_FILE;
+    }
+    return FALSE;
+}
 #endif
 
 HFILE WINAPI _lopen(LPCSTR path, int mode)
@@ -103,7 +201,7 @@ HFILE WINAPI _lopen(LPCSTR path, int mode)
     char absolute[256];
     int flags = (mode & 3) == OF_WRITE ? O_WRONLY : (mode & 3) == OF_READWRITE ? F_RDWR : O_RDONLY;
     return win_file_resolve(path, absolute, sizeof(absolute)) ?
-           track(open(absolute, flags | O_BINARY)) : HFILE_ERROR;
+           track(open(absolute, flags | O_BINARY), name_hash(absolute)) : HFILE_ERROR;
 }
 
 HFILE WINAPI _lcreat(LPCSTR path, int attr)
@@ -112,9 +210,9 @@ HFILE WINAPI _lcreat(LPCSTR path, int attr)
     (void)attr;
     if (!win_file_resolve(path, absolute, sizeof(absolute))) return HFILE_ERROR;
 #ifdef FILE_HOST
-    return track(open(absolute, O_RDWR | O_CREAT | O_TRUNC, 0644));
+    return track(open(absolute, O_RDWR | O_CREAT | O_TRUNC, 0644), name_hash(absolute));
 #else
-    return track(open(absolute, O_WRONLY | O_CREAT | O_TRUNC));
+    return track(open(absolute, O_WRONLY | O_CREAT | O_TRUNC), name_hash(absolute));
 #endif
 }
 
@@ -124,7 +222,31 @@ HFILE WINAPI _lclose(HFILE f)
     if (i < 0)
         return HFILE_ERROR;
     files[i].task = 0;
+    unlock_all(files[i].fd);
     return close(files[i].fd) ? HFILE_ERROR : 0;
+}
+
+/* INT 21h 45h, 46h: another handle for f's file (its position shared), or
+ * the handle to (closed first if it is open) made one; HFILE_ERROR if not */
+HFILE win_file_dup(HFILE f, int to)
+{
+    int i = tracked(f), fd;
+    if (i < 0 || to == (int)f)
+        return i < 0 ? HFILE_ERROR : f;
+    uint32_t name = files[i].name;
+    if (to >= 0 && tracked((HFILE)to) >= 0)
+        _lclose((HFILE)to);
+#ifdef FILE_HOST
+    fd = to < 0 ? dup(files[i].fd) : dup2(files[i].fd, to);
+#else
+    union REGS r = { 0 };
+    r.w.ax = to < 0 ? 0x4500 : 0x4600;
+    r.w.bx = (uint16_t)files[i].fd;
+    r.w.cx = (uint16_t)to;
+    int386(0x21, &r, &r);
+    fd = r.x.cflag ? -1 : to < 0 ? r.w.ax : to;
+#endif
+    return track(fd, name);
 }
 
 LONG WINAPI _hread(HFILE f, void *buf, LONG n)
@@ -222,6 +344,7 @@ void win_files_task_ended(HTASK task)
     for (int i = 0; i < NFILES; i++)
         if (files[i].task == task) {
             files[i].task = 0;
+            unlock_all(files[i].fd);
             close(files[i].fd);
         }
 }
@@ -381,6 +504,8 @@ static int dos_call_seg(union REGS *r, uint16_t seg)
     segread(&s);
     s.ds = s.es = seg;
     int386x(0x21, r, r, &s);
+    if (r->x.cflag)
+        last_error = r->w.ax;
     return !r->x.cflag;
 }
 
@@ -389,9 +514,12 @@ static int dos_call(union REGS *r) { return dos_call_seg(r, db_seg); }
 static int dos_path(unsigned ofs, LPCSTR p)
 {
     char absolute[256];
+    last_error = E_NO_PATH;
     if (!win_file_resolve(p, absolute, sizeof(absolute))) return 0;
     int n = lstrlen(absolute);
-    if (n >= DB_PATHMAX || !dos_block()) return 0;
+    if (n >= DB_PATHMAX) return 0;
+    last_error = E_NO_MEMORY;
+    if (!dos_block()) return 0;
     memcpy(db_mem + ofs, absolute, (size_t)n + 1);
     return 1;
 }
@@ -599,12 +727,45 @@ void win_files_init(void)
 #endif
 }
 
-/* The entries matching spec ("C:\\WINN\\*.*") with their attributes, sizes
- * and times, "." and ".." left out; attr as for DOS (0x10 adds
- * directories, 0x02 hidden, 0x04 system files). Returns how many were
- * stored, at most max. */
-int WINAPI WinFindFilesN(LPCSTR spec, UINT attr, WINFIND_N *out, int max)
+#ifdef FILE_HOST
+/* the directory's entry name, if attr has its kind: 1 with it in f */
+static int host_entry(const char *dir, const char *name, UINT attr, WINFIND_N *f)
 {
+    char full[512];
+    struct stat st;
+    snprintf(full, sizeof(full), "%s/%s", dir, name);
+    if (stat(full, &st))
+        return 0;
+    int isdir = S_ISDIR(st.st_mode) != 0;
+    if (isdir && !(attr & 0x10))
+        return 0;
+    memset(f, 0, sizeof(*f));
+    for (int i = 0; name[i] && i < 12; i++) {
+        char c = name[i];
+        f->name[i] = c >= 'a' && c <= 'z' ? (char)(c - 32) : c;
+    }
+    f->attr = (BYTE)(isdir ? 0x10 : 0x20);
+    if (!(st.st_mode & 0200))
+        f->attr |= 0x01;
+    f->size = isdir ? 0 : (DWORD)st.st_size;
+    struct tm *t = localtime(&st.st_mtime);
+    if (t && t->tm_year >= 80) {
+        f->date = (WORD)(((t->tm_year - 80) << 9) | ((t->tm_mon + 1) << 5) | t->tm_mday);
+        f->time = (WORD)((t->tm_hour << 11) | (t->tm_min << 5) | (t->tm_sec / 2));
+    }
+    return 1;
+}
+#endif
+
+/* The entries matching spec ("C:\\WINN\\*.*") with their attributes, sizes
+ * and times; attr as for DOS (0x10 adds directories, 0x02 hidden, 0x04
+ * system files; 0x08 alone: the volume's label). dots: with "." and "..",
+ * as a program's own search has them (an empty directory is found by them:
+ * installers look so whether it is there). Returns how many were stored, at
+ * most max; none: win_file_error() tells why. */
+int win_file_find(LPCSTR spec, UINT attr, WINFIND_N *out, int max, int dots)
+{
+    last_error = E_NO_PATH;
     if (!spec || !out || max <= 0)
         return 0;
     int n = 0;
@@ -614,34 +775,17 @@ int WINAPI WinFindFilesN(LPCSTR spec, UINT attr, WINFIND_N *out, int max)
     DIR *d = pat ? opendir(dir) : NULL;
     if (!d)
         return 0;
+    last_error = E_NO_MORE;
     struct dirent *e;
-    while (n < max && (e = readdir(d)) != NULL) {
+    static const char *const dot[2] = { ".", ".." };
+    for (int i = 0; dots && i < 2 && n < max && strcmp(dir, "./") && strcmp(dir, "."); i++)
+        if (host_match(pat, dot[i]))
+            n += host_entry(dir, dot[i], attr, &out[n]);
+    while (attr != 0x08 && n < max && (e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.' || strlen(e->d_name) > 12 || strchr(e->d_name, ':') ||
             !host_match(pat, e->d_name))
             continue;
-        char full[512];
-        struct stat st;
-        snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
-        if (stat(full, &st))
-            continue;
-        int isdir = S_ISDIR(st.st_mode) != 0;
-        if (isdir && !(attr & 0x10))
-            continue;
-        WINFIND_N *f = &out[n++];
-        memset(f, 0, sizeof(*f));
-        for (int i = 0; e->d_name[i] && i < 12; i++) {
-            char c = e->d_name[i];
-            f->name[i] = c >= 'a' && c <= 'z' ? (char)(c - 32) : c;
-        }
-        f->attr = (BYTE)(isdir ? 0x10 : 0x20);
-        if (!(st.st_mode & 0200))
-            f->attr |= 0x01;
-        f->size = isdir ? 0 : (DWORD)st.st_size;
-        struct tm *t = localtime(&st.st_mtime);
-        if (t && t->tm_year >= 80) {
-            f->date = (WORD)(((t->tm_year - 80) << 9) | ((t->tm_mon + 1) << 5) | t->tm_mday);
-            f->time = (WORD)((t->tm_hour << 11) | (t->tm_min << 5) | (t->tm_sec / 2));
-        }
+        n += host_entry(dir, e->d_name, attr, &out[n]);
     }
     closedir(d);
 #else
@@ -659,11 +803,11 @@ int WINAPI WinFindFilesN(LPCSTR spec, UINT attr, WINFIND_N *out, int max)
     dos_call(&r);
     memset(&r, 0, sizeof(r));
     r.h.ah = 0x4E;
-    r.w.cx = (uint16_t)(attr & 0x16);
+    r.w.cx = (uint16_t)(attr == 0x08 ? attr : attr & 0x16);
     r.w.dx = DB_PATH1;
     for (int ok = dos_call(&r); ok && n < max; ) {
         const unsigned char *dta = db_mem + DB_DTA;
-        if (dta[30] != '.') {
+        if (dots || dta[30] != '.') {
             WINFIND_N *f = &out[n++];
             memset(f, 0, sizeof(*f));
             for (int i = 0; i < 12 && dta[30 + i]; i++)
@@ -678,22 +822,33 @@ int WINAPI WinFindFilesN(LPCSTR spec, UINT attr, WINFIND_N *out, int max)
         r.h.ah = 0x4F;
         ok = dos_call(&r);
     }
+    uint16_t error = last_error;
     memset(&r, 0, sizeof(r));
     r.h.ah = 0x1A;
     r.w.dx = old_ofs;
     dos_call_seg(&r, old_seg);
+    last_error = error;
 #endif
     return n;
+}
+
+/* the same for WINN's own windows: without "." and ".." */
+int WINAPI WinFindFilesN(LPCSTR spec, UINT attr, WINFIND_N *out, int max)
+{
+    return win_file_find(spec, attr, out, max, 0);
 }
 
 BOOL WINAPI DeleteFileN(LPCSTR path)
 {
     char absolute[256];
-    if (!win_file_resolve(path, absolute, sizeof(absolute)) ||
-        task_ne_image_in_use(absolute))
+    last_error = E_NO_PATH;
+    if (!win_file_resolve(path, absolute, sizeof(absolute)))
+        return FALSE;
+    last_error = E_ACCESS;
+    if (task_ne_image_in_use(absolute))
         return FALSE;
 #ifdef FILE_HOST
-    return !unlink(host_path(absolute));
+    return !unlink(host_path(absolute)) || host_fail(host_path(absolute));
 #else
     return dos_path_op(0x41, absolute);
 #endif
@@ -704,7 +859,9 @@ BOOL WINAPI MoveFileN(LPCSTR from, LPCSTR to)
 {
 #ifdef FILE_HOST
     char a[256], b[256];
-    return from && to && !rename(host_path_to(from, a, sizeof(a)), host_path_to(to, b, sizeof(b)));
+    if (!from || !to || !host_path_to(from, a, sizeof(a)) || !host_path_to(to, b, sizeof(b)))
+        return FALSE;
+    return !rename(a, b) || host_fail(a);
 #else
     if (!dos_path(DB_PATH1, from) || !dos_path(DB_PATH2, to))
         return FALSE;
@@ -719,7 +876,12 @@ BOOL WINAPI MoveFileN(LPCSTR from, LPCSTR to)
 BOOL WINAPI CreateDirectoryN(LPCSTR path)
 {
 #ifdef FILE_HOST
-    return path && !mkdir(host_path(path), 0755);
+    if (path && !mkdir(host_path(path), 0755))
+        return TRUE;
+    host_fail(path ? host_path(path) : NULL);
+    if (last_error == E_NO_FILE)
+        last_error = E_NO_PATH;
+    return FALSE;
 #else
     return dos_path_op(0x39, path);
 #endif
@@ -728,7 +890,12 @@ BOOL WINAPI CreateDirectoryN(LPCSTR path)
 BOOL WINAPI RemoveDirectoryN(LPCSTR path)
 {
 #ifdef FILE_HOST
-    return path && !rmdir(host_path(path));
+    if (path && !rmdir(host_path(path)))
+        return TRUE;
+    host_fail(path ? host_path(path) : NULL);
+    if (last_error == E_NO_FILE)
+        last_error = E_NO_PATH;
+    return FALSE;
 #else
     return dos_path_op(0x3A, path);
 #endif
@@ -945,6 +1112,19 @@ int win_file_drive(int set)
 #endif
 }
 
+/* INT 21h 3305h: the drive DOS started from, 1 is A */
+int win_file_boot_drive(void)
+{
+#ifdef FILE_HOST
+    return 3;
+#else
+    union REGS r = { 0 };
+    r.w.ax = 0x3305;
+    int386(0x21, &r, &r);
+    return r.h.dl ? r.h.dl : 3;
+#endif
+}
+
 /* INT 21h 43h: a file's attributes (set: changed to attr); -1 if there is
  * no such file */
 int win_file_attr(LPCSTR path, int set, UINT attr)
@@ -954,8 +1134,10 @@ int win_file_attr(LPCSTR path, int set, UINT attr)
 #ifdef FILE_HOST
     struct stat st;
     const char *h = host_path(path);
-    if (stat(h, &st))
+    if (stat(h, &st)) {
+        host_fail(h);
         return -1;
+    }
     if (set) {
         mode_t m = attr & 0x01 ? st.st_mode & ~0222u : st.st_mode | 0200u;
         return chmod(h, m) ? -1 : (int)attr;
@@ -1080,6 +1262,71 @@ int win_file_codepage(int set, UINT *active, UINT *system)
         *system = r.w.dx;
     }
     return 1;
+#endif
+}
+
+/* DOS's country data (INT 21h 38h, 65h) into buf, at most n (128) bytes.
+ * fn 38h: *bx the country (0 the one that is set; back: its code), 34
+ * bytes; else AX: 6501h ... 6507h, *bx the code page, dx the country. The
+ * tables' addresses in it are DOS's own, for real mode. 0: buf has it, else
+ * DOS's error */
+int win_file_country(int fn, UINT *bx, UINT dx, uint8_t *buf, UINT n)
+{
+    if (n > 128)
+        n = 128;
+    memset(buf, 0, n);
+#ifdef FILE_HOST
+    static const uint8_t us[34] = { 0, 0, '$', 0, 0, 0, 0, ',', 0, '.', 0, '-', 0, ':', 0,
+                                    0, 2, 0, 0, 0, 0, 0, ',' };
+    static const uint8_t head[7] = { 1, 38, 0, 1, 0, 866 & 0xff, 866 >> 8 };
+    if (fn != 0x38 && (fn != 0x6501 || n < 41))
+        return 2;
+    if (fn == 0x38) {
+        *bx = 1;
+        memcpy(buf, us, n < 34 ? n : 34);
+    } else {
+        memcpy(buf, head, 7);
+        memcpy(buf + 7, us, 34);
+    }
+    (void)dx;
+    return 0;
+#else
+    if (!dos_block())
+        return 8;
+    union REGS r = { 0 };
+    r.w.ax = (uint16_t)fn;
+    r.w.bx = (uint16_t)*bx;
+    r.w.dx = (uint16_t)dx;
+    r.w.cx = (uint16_t)n;
+    r.w.di = DB_DTA;
+    if (fn == 0x38) {
+        r.w.ax = *bx < 0xff ? (uint16_t)(0x3800u | *bx) : 0x38ff;
+        r.w.dx = DB_DTA;
+    }
+    memset(db_mem + DB_DTA, 0, n);
+    if (!dos_call(&r))
+        return r.w.ax ? r.w.ax : 2;
+    if (fn == 0x38)
+        *bx = r.w.bx;
+    memcpy(buf, db_mem + DB_DTA, n);
+    return 0;
+#endif
+}
+
+uint8_t win_file_upper(uint8_t c, int name)
+{
+#ifdef FILE_HOST
+    (void)name;                         /* code page 866 */
+    return (uint8_t)((c >= 'a' && c <= 'z') || (c >= 0xa0 && c <= 0xaf) ? c - 32 :
+                     c >= 0xe0 && c <= 0xef ? c - 80 : c >= 0xf0 && c <= 0xf7 ? c & 0xfe : c);
+#else
+    if (c < 0x80)
+        return c >= 'a' && c <= 'z' ? (uint8_t)(c - 32) : c;
+    union REGS r = { 0 };
+    r.w.ax = name ? 0x65a0 : 0x6520;
+    r.w.dx = c;
+    int386(0x21, &r, &r);
+    return r.w.cflag ? c : r.h.dl;
 #endif
 }
 

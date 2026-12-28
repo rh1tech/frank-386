@@ -221,7 +221,7 @@ static int find_service(args *a, uint16_t service, uint32_t *v)
             finds[i].e = win_alloc(FIND_MAX * sizeof(WINFIND_N));
         if (!finds[i].e)
             return 1;
-        finds[i].n = WinFindFilesN(spec, 0x37, finds[i].e, FIND_MAX);
+        finds[i].n = win_file_find(spec, 0x37, finds[i].e, FIND_MAX, 1);
         finds[i].next = 0;
         finds[i].task = GetCurrentTask();
         if (finds[i].n <= 0 || !find_put(a, dw(a, 4), &finds[i].e[0])) {

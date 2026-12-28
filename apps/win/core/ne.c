@@ -17,6 +17,7 @@
 #define NE_SEG_SIZE        8u
 #define NE_FIXUP_SIZE      8u
 #define NE_HAS_RELOCS 0x0100u
+#define NE_ITERATED   0x0008u
 
 static uint16_t rd16(const uint8_t *p)
 {
@@ -111,6 +112,59 @@ static int import_name(ne_file *f, uint64_t size, uint64_t names,
     return pascal(f, size, names + at, out);
 }
 
+/* An iterated segment's data (a linker packed it: Borland's TLINK does):
+ * records of a count, a length and that many bytes, which are there count
+ * times over. Unpacked into out (cap bytes; NULL: only measured); 0 if it is
+ * no such data. */
+static int ne_iterated(ne_file *f, uint64_t size, uint64_t at, uint32_t disk_len,
+                       uint8_t *out, uint32_t cap, uint32_t *unpacked)
+{
+    uint64_t end = at + disk_len;
+    uint32_t to = 0;
+    while (at < end) {
+        uint8_t rec[4];
+        if (end - at < sizeof(rec) || !read_at(f, size, at, rec, sizeof(rec)))
+            return 0;
+        uint32_t times = rd16(rec), n = rd16(rec + 2);
+        at += sizeof(rec);
+        if (n > end - at || (uint64_t)times * n > cap - to)
+            return 0;
+        if (out && times && n) {
+            if (!read_at(f, size, at, out + to, n))
+                return 0;
+            for (uint32_t k = 1; k < times; k++)
+                memcpy(out + to + k * n, out + to, n);
+        }
+        to += times * n;
+        at += n;
+    }
+    *unpacked = to;
+    return 1;
+}
+
+/* How many bytes of a segment's memory (its table entry ent) its data in
+ * the file fills; 0 if the file is bad */
+static uint32_t ne_data_length(ne_file *f, uint64_t size, const uint8_t ent[NE_SEG_SIZE],
+                               uint16_t shift)
+{
+    uint32_t n = rd16(ent + 2) ? rd16(ent + 2) : 65536u;
+    if ((rd16(ent + 4) & NE_ITERATED) &&
+        !ne_iterated(f, size, (uint64_t)rd16(ent) << shift, n, NULL, 65536u, &n))
+        return 0;
+    return n;
+}
+
+/* ... and those bytes, into data (bytes long) */
+static int ne_read_data(ne_file *f, uint64_t size, const uint8_t ent[NE_SEG_SIZE],
+                        uint16_t shift, uint8_t *data, uint32_t bytes)
+{
+    uint64_t at = (uint64_t)rd16(ent) << shift;
+    uint32_t n = rd16(ent + 2) ? rd16(ent + 2) : 65536u;
+    if (rd16(ent + 4) & NE_ITERATED)
+        return ne_iterated(f, size, at, n, data, bytes, &n);
+    return n <= bytes && read_at(f, size, at, data, n);
+}
+
 int win_ne_scan(const char *path, win_ne_info *info,
                 win_ne_import_cb cb, void *opaque)
 {
@@ -188,6 +242,9 @@ int win_ne_scan(const char *path, win_ne_info *info,
         /* An uninitialised segment has no data on disk. */
         if (sector && (data > size || length > size - data))
             goto done;
+        uint32_t filled = sector ? ne_data_length(f, size, seg, shift) : 0;
+        if (sector && !filled)
+            goto done;
         if (!(flags & NE_HAS_RELOCS))
             continue;
         if (!sector || data + length > size || size - (data + length) < 2)
@@ -211,7 +268,7 @@ int win_ne_scan(const char *path, win_ne_info *info,
             uint16_t src = rd16(rec + 2);
             /* An ordinary source offset must point inside its own segment.
              * 0xffff is a documented empty-chain marker for some fixups. */
-            if (src != 0xffff && src >= length)
+            if (src != 0xffff && src >= filled)
                 goto done;
             found.fixup_records++;
             if (kind != 1 && kind != 2)
@@ -625,15 +682,8 @@ int win_ne_load_segment(const char *path, const win_ne_info *info, unsigned segn
     for (unsigned i = 0; i <= info->segment_count; i++)
         image.segments[i].data = NULL;
     image.segments[segno].data = data;
-    uint16_t sector = rd16(ent);
-    uint32_t disk_len = rd16(ent + 2);
-    if (!disk_len)
-        disk_len = 65536u;
-    if (sector) {
-        if (disk_len > bytes ||
-            !read_at(f, size, (uint64_t)sector << shift, data, disk_len))
-            goto out;
-    }
+    if (rd16(ent) && !ne_read_data(f, size, ent, shift, data, bytes))
+        goto out;
     rc = ne_relocate(f, size, base, h, segno, &image, resolve, opaque);
 out:
     free(image.segments);
@@ -699,13 +749,10 @@ int win_ne_load_image(const char *path, win_ne_image *image,
                      ent, sizeof(ent)))
             goto out;
         uint16_t sector = rd16(ent);
-        uint32_t disk_len = rd16(ent + 2);
-        if (!disk_len)
-            disk_len = 65536u;
         uint32_t min_size = rd16(ent + 6);
         if (!min_size)
             min_size = 65536u;
-        uint32_t mem_size = sector && disk_len > min_size ? disk_len : min_size;
+        uint32_t mem_size = min_size;
         win_ne_segment_image *seg = &image->segments[i];
         seg->flags = rd16(ent + 4);
         if (!WIN_NE_LOADER_SEGMENT(&info, i)) {    /* its loader's: a selector, no memory */
@@ -714,6 +761,13 @@ int win_ne_load_image(const char *path, win_ne_image *image,
                 goto out;
             }
             continue;
+        }
+        if (sector) {
+            uint32_t filled = ne_data_length(f, size, ent, shift);
+            if (!filled)
+                goto out;
+            if (filled > mem_size)
+                mem_size = filled;
         }
         if (i == info.auto_data) {      /* DGROUP: the local heap and the stack follow */
             mem_size += (uint32_t)info.heap_size + info.stack_size;
@@ -728,11 +782,8 @@ int win_ne_load_image(const char *path, win_ne_image *image,
             rc = WIN_NE_NO_MEMORY;
             goto out;
         }
-        if (sector) {
-            uint64_t data_off = (uint64_t)sector << shift;
-            if (!read_at(f, size, data_off, seg->data, disk_len))
-                goto out;
-        }
+        if (sector && !ne_read_data(f, size, ent, shift, seg->data, mem_size))
+            goto out;
         if (!assign(opaque, (uint16_t)i, seg->flags, mem_size, &seg->selector) ||
             !seg->selector) {
             rc = WIN_NE_UNRESOLVED;
@@ -880,8 +931,9 @@ static int find_resource(const char *path, uint16_t type, const char *type_name,
             id = (uint16_t)(id * 10 + (*p - '0'));
         name = NULL;
     }
-    uint16_t alias = !type_name && name && nth < 0 ? res_name_alias(path, type, name) : 0;
     uint16_t type_alias = type_name ? res_type_alias(path, type_name) : 0;
+    uint16_t alias = name && nth < 0 && (!type_name || type_alias) ?
+                     res_name_alias(path, type_name ? type_alias : type, name) : 0;
     ne_file in, *f = ne_open(&in, path);
     if (!f)
         return WIN_NE_NO_FILE;

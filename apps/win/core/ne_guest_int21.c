@@ -92,10 +92,191 @@ static int transfer(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *
     return ok(r);
 }
 
+/* 44h: IOCTL. A block device's control (0Dh) and what a character device
+ * would take fail, as DOS's drivers without them */
+static int ioctl(ne_user *u, win_ne_dos_regs *r)
+{
+    const int al = r->ax & 0xff;
+    /* 08h ...: the drive BL, 0 the current one, 1 A: */
+    const int drive = (r->bx & 0xff) ? (r->bx & 0xff) - 1 : win_file_drive(-1);
+    switch (al) {
+    case 0x00: case 0x0a:               /* device information; is it the network's: no */
+        if (is_std(r->bx))
+            r->dx = r->bx == 0 ? 0x80d1 : r->bx == 1 || r->bx == 2 ? 0x80d2 : 0x80c0;
+        else if (is_file(r->bx))
+            r->dx = (uint16_t)win_file_drive(-1);       /* a file on the drive */
+        else
+            return fail(u, r, E_HANDLE);
+        if (al == 0x0a)
+            r->dx &= 0x7fff;
+        else
+            r->ax = r->dx;
+        return ok(r);
+    case 0x01: case 0x0b:               /* set; how often to retry a lock: as it is */
+        return ok(r);
+    case 0x06: case 0x07:               /* input, output status: ready */
+        r->ax = (uint16_t)(r->ax & 0xff00) | 0xff;
+        return ok(r);
+    case 0x08: case 0x09: case 0x0e: case 0x0f: {
+        UINT type = GetDriveType(drive);
+        if (!type)
+            return fail(u, r, 0x0f);    /* no such drive */
+        if (al == 0x08) {               /* removable (0) or not (1) */
+            if (type != DRIVE_REMOVABLE && type != DRIVE_FIXED)
+                return fail(u, r, E_FUNCTION);
+            r->ax = type != DRIVE_REMOVABLE;
+        } else if (al == 0x09) {        /* bit 12: the network's (a CD-ROM too) */
+            r->dx = type == DRIVE_REMOTE || type == DRIVE_CDROM ? 0x1000 : 0;
+        } else {                        /* its letters: this one only */
+            r->ax = (uint16_t)(r->ax & 0xff00);
+        }
+        return ok(r);
+    }
+    }
+    return fail(u, r, E_FUNCTION);
+}
+
+/* 5Ah: a new file of a name DOS makes, appended to the directory at DS:DX;
+ * 60h: DS:SI's full name to ES:DI; 6Ch: open or create DS:SI, DX what to do
+ * if it is there (low digit: 1 open, 2 empty it) or not (1: create it) */
+static int names(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *r)
+{
+    char path[128], full[256];
+    const int ah = r->ax >> 8;
+    const uint16_t at = ah == 0x5a ? r->dx : r->si;
+    HFILE f = HFILE_ERROR;
+    if (!win_ne_string(ctx, r->ds, at, path, sizeof(path)))
+        return fail(u, r, E_NO_PATH);
+    if (ah == 0x60) {
+        if (!win_file_resolve(path, full, 128))
+            return fail(u, r, E_NO_PATH);
+        for (char *p = full; *p; p++)
+            *p = (char)win_file_upper((uint8_t)*p, 1);
+        return win_ne_write(ctx, r->es, r->di, full, (uint32_t)lstrlen(full) + 1u) ?
+               ok(r) : fail(u, r, E_ACCESS);
+    }
+    if (ah == 0x5a) {
+        int n = lstrlen(path);
+        if (n > (int)sizeof(path) - 14)
+            return fail(u, r, E_NO_PATH);
+        if (n && path[n - 1] != '\\' && path[n - 1] != '/' && path[n - 1] != ':')
+            path[n++] = '\\';
+        uint16_t id = (uint16_t)GetTickCount();
+        for (int tries = 0; tries < 256; tries++, id++) {
+            wsprintf(path + n, "~DOS%04X", (unsigned)id);
+            if (win_file_attr(path, 0, 0) >= 0)
+                continue;
+            if (win_file_error() != E_NO_FILE)
+                return fail(u, r, win_file_error());
+            f = _lcreat(path, 0);
+            break;
+        }
+        if (f == HFILE_ERROR)
+            return fail(u, r, E_ACCESS);
+        if (!win_ne_write(ctx, r->ds, at, path, (uint32_t)lstrlen(path) + 1u)) {
+            _lclose(f);
+            return fail(u, r, E_ACCESS);
+        }
+        r->ax = (uint16_t)f;
+        return ok(r);
+    }
+    const int there = win_file_attr(path, 0, 0) >= 0, todo = there ? r->dx & 15 : r->dx >> 4 & 15;
+    if (!there && win_file_error() != E_NO_FILE)
+        return fail(u, r, win_file_error());
+    if (!todo)
+        return fail(u, r, there ? 80 : E_NO_FILE);
+    f = there && todo == 1 ? _lopen(path, r->bx & 3) : _lcreat(path, r->cx);
+    if (f == HFILE_ERROR)
+        return fail(u, r, E_ACCESS);
+    r->cx = !there ? 2 : todo == 1 ? 1 : 3;     /* opened, created, emptied */
+    r->ax = (uint16_t)f;
+    return ok(r);
+}
+
 /* the DTA: the PSP's 80h until the program sets one */
 static uint32_t dta(win_ne_guest_api_context *ctx, ne_user *u)
 {
     return u->dta ? u->dta : (uint32_t)ctx->image->psp.selector << 16 | 0x80u;
+}
+
+#ifdef WINN_NE_HOST
+/* 6502h, 6504h without a DOS below: the table of capitals, in low memory */
+static int host_capitals(win_ne_guest_api_context *ctx, uint8_t *buf)
+{
+    win_ne_guest_image *g = (win_ne_guest_image *)ctx->image;
+    uint16_t sel = win_ne_guest_global_alloc_low(g, 130);
+    const win_ne_guest_segment *s = sel ? win_ne_guest_global(g, sel) : NULL;
+    uint8_t t[130] = { 128, 0 };
+    for (int i = 0; i < 128; i++)
+        t[2 + i] = win_file_upper((uint8_t)(128 + i), 0);
+    if (!s || !win_ne_write(ctx, sel, 0, t, sizeof(t)))
+        return 0;
+    buf[1] = buf[2] = 0;
+    buf[3] = (uint8_t)(s->linear >> 4);
+    buf[4] = (uint8_t)(s->linear >> 12);
+    return 1;
+}
+#endif
+
+/* 38h, 65h: the country's data and capitals, DOS's own (its tables by their
+ * real mode addresses, as Windows gives them: a program makes selectors for
+ * them by DPMI's function 2) */
+static int country(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *r)
+{
+    const int al = r->ax & 0xff;
+    uint8_t buf[128];
+    if (r->ax >> 8 == 0x38) {
+        UINT code = al == 0xff ? r->bx : (UINT)al;
+        if (r->dx == 0xffff)            /* set the country: it stays */
+            return fail(u, r, E_FUNCTION);
+        int e = win_file_country(0x38, &code, 0, buf, 34);
+        if (e)
+            return fail(u, r, (uint16_t)e);
+        if (!win_ne_write(ctx, r->ds, r->dx, buf, 34))
+            return fail(u, r, E_ACCESS);
+        r->ax = r->bx = (uint16_t)code;
+        return ok(r);
+    }
+    const int name = al >= 0xa0;        /* a file name's capitals */
+    switch (name ? al - 0x80 : al) {
+    case 0x20:                          /* DL */
+        r->dx = (uint16_t)((r->dx & 0xff00u) | win_file_upper((uint8_t)r->dx, name));
+        return ok(r);
+    case 0x21: case 0x22:               /* CX bytes at DS:DX, or up to the NUL */
+        for (uint16_t i = 0; (al & 0x7f) == 0x22 || i < r->cx; i++) {
+            uint8_t c;
+            if (!win_ne_read(ctx, r->ds, (uint16_t)(r->dx + i), &c, 1))
+                return fail(u, r, E_ACCESS);
+            if (!c && (al & 0x7f) == 0x22)
+                break;
+            c = win_file_upper(c, name);
+            if (!win_ne_write(ctx, r->ds, (uint16_t)(r->dx + i), &c, 1))
+                return fail(u, r, E_ACCESS);
+        }
+        return ok(r);
+    case 0x23:                          /* DL no (0), yes (1), neither (2) */
+        r->ax = (r->dx & 0xdfu) == 'Y' ? 1 : (r->dx & 0xdfu) == 'N' ? 0 : 2;
+        return ok(r);
+    case 1: case 2: case 3: case 4: case 5: case 6: case 7: {
+        UINT page = r->bx, n = r->cx < sizeof(buf) ? r->cx : (UINT)sizeof(buf);
+        if (n < 5)
+            return fail(u, r, E_FUNCTION);
+        int e = win_file_country(r->ax, &page, r->dx, buf, n);
+#ifdef WINN_NE_HOST
+        if (e && (al == 2 || al == 4) && host_capitals(ctx, buf))
+            e = 0;
+#endif
+        if (e)
+            return fail(u, r, (uint16_t)e);
+        buf[0] = (uint8_t)al;
+        n = al == 1 ? (n < 41 ? n : 41) : 5;
+        if (!win_ne_write(ctx, r->es, r->di, buf, n))
+            return fail(u, r, E_ACCESS);
+        r->cx = (uint16_t)n;
+        return ok(r);
+    }
+    }
+    return fail(u, r, E_FUNCTION);
 }
 
 /* 4Eh, 4Fh: the search's next entry into the DTA (name at 30, attribute
@@ -107,10 +288,10 @@ static int find(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *r)
     WINFIND_N *all = (WINFIND_N *)win_alloc((uint32_t)want * sizeof(WINFIND_N));
     if (!all)
         return fail(u, r, E_NO_MORE);
-    int n = WinFindFilesN(u->find.spec, u->find.attr, all, want);
+    int n = win_file_find(u->find.spec, u->find.attr, all, want, 1);
     if (n < want) {
         win_free(all);
-        return fail(u, r, u->find.next ? E_NO_MORE : E_NO_FILE);
+        return fail(u, r, u->find.next ? E_NO_MORE : win_file_error());
     }
     const WINFIND_N *f = &all[want - 1];
     uint8_t d[43];
@@ -143,6 +324,15 @@ static int getcwd_(win_ne_guest_api_context *ctx, ne_user *u, win_ne_dos_regs *r
     return ok(r);
 }
 
+/* why a file could not be opened, made (create) or deleted: DOS's error */
+static uint16_t why(const char *path, int create)
+{
+    if (win_file_attr(path, 0, 0) >= 0)
+        return E_ACCESS;
+    uint16_t e = win_file_error();
+    return create && e == E_NO_FILE ? E_ACCESS : e;
+}
+
 static __attribute__((noinline)) int paths(win_ne_guest_api_context *ctx, ne_user *u,
                                            win_ne_dos_regs *r)
 {
@@ -152,9 +342,9 @@ static __attribute__((noinline)) int paths(win_ne_guest_api_context *ctx, ne_use
         return fail(u, r, E_NO_PATH);
     switch (ah) {
     case 0x39:                          /* mkdir */
-        return CreateDirectoryN(path) ? ok(r) : fail(u, r, E_ACCESS);
+        return CreateDirectoryN(path) ? ok(r) : fail(u, r, win_file_error());
     case 0x3a:                          /* rmdir */
-        return RemoveDirectoryN(path) ? ok(r) : fail(u, r, E_ACCESS);
+        return RemoveDirectoryN(path) ? ok(r) : fail(u, r, win_file_error());
     case 0x3b:                          /* chdir */
         return win_file_chdir(path) ? ok(r) : fail(u, r, E_NO_PATH);
     case 0x3c:                          /* create (truncate) */
@@ -166,7 +356,7 @@ static __attribute__((noinline)) int paths(win_ne_guest_api_context *ctx, ne_use
         }
         f = _lcreat(path, r->cx);
         if (f == HFILE_ERROR)
-            return fail(u, r, E_ACCESS);
+            return fail(u, r, why(path, 1));
         if (r->cx & 0x01)
             win_file_attr(path, 1, r->cx & 0x27);
         r->ax = (uint16_t)f;
@@ -175,17 +365,16 @@ static __attribute__((noinline)) int paths(win_ne_guest_api_context *ctx, ne_use
     case 0x3d: {                        /* open, AL: the access (sharing ignored) */
         HFILE f = _lopen(path, r->ax & 3);
         if (f == HFILE_ERROR)
-            return fail(u, r, win_file_attr(path, 0, 0) < 0 ? E_NO_FILE : E_ACCESS);
+            return fail(u, r, why(path, 0));
         r->ax = (uint16_t)f;
         return ok(r);
     }
     case 0x41:                          /* delete */
-        return DeleteFileN(path) ? ok(r) :
-               fail(u, r, win_file_attr(path, 0, 0) < 0 ? E_NO_FILE : E_ACCESS);
+        return DeleteFileN(path) ? ok(r) : fail(u, r, win_file_error());
     case 0x43: {                        /* attributes: AL 0 get (CX), 1 set */
         int at = win_file_attr(path, (r->ax & 0xff) == 1, r->cx);
         if (at < 0)
-            return fail(u, r, E_NO_FILE);
+            return fail(u, r, win_file_error());
         r->cx = (uint16_t)at;
         return ok(r);
     }
@@ -197,8 +386,7 @@ static __attribute__((noinline)) int paths(win_ne_guest_api_context *ctx, ne_use
     case 0x56:                          /* rename DS:DX to ES:DI */
         if (!name_at(ctx, r->es, r->di, to, sizeof(to)))
             return fail(u, r, E_NO_PATH);
-        return MoveFileN(path, to) ? ok(r) :
-               fail(u, r, win_file_attr(path, 0, 0) < 0 ? E_NO_FILE : E_ACCESS);
+        return MoveFileN(path, to) ? ok(r) : fail(u, r, win_file_error());
     }
     return 0;
 }
@@ -578,6 +766,34 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
     case 0x33:                          /* Ctrl-Break checking: off */
         if (al == 0)
             r->dx = (uint16_t)(r->dx & 0xff00);
+        else if (al == 5)               /* the drive DOS started from */
+            r->dx = (uint16_t)((r->dx & 0xff00) | win_file_boot_drive());
+        return 1;
+    case 0x1b: case 0x1c: {             /* the drive (DL): AL sectors of CX bytes per cluster,
+                                         * DX clusters, DS:BX its media byte */
+        static const uint8_t media = 0xf8;
+        const uint16_t psp = ctx->image->psp.selector;
+        DWORD total;
+        if (!GetDiskFreeSpaceN(ah == 0x1b ? 0 : r->dx & 0xff, NULL, &total)) {
+            r->ax = (uint16_t)(r->ax | 0xff);
+            return 1;
+        }
+        if (!win_ne_write(ctx, psp, 0x5b, &media, 1))   /* a reserved byte of the PSP's */
+            return fail(u, r, E_ACCESS);
+        r->ax = (uint16_t)((r->ax & 0xff00) | 8);
+        r->cx = 512;
+        r->dx = (uint16_t)(total / 4096u > 0xffffu ? 0xffffu : total / 4096u);
+        r->ds = psp;
+        r->bx = 0x5b;
+        return 1;
+    }
+    case 0x2b: case 0x2d:               /* set the date, the time: refused */
+        r->ax = (uint16_t)(r->ax | 0xff);
+        return 1;
+    case 0x2e:                          /* verify what is written: off */
+        return 1;
+    case 0x54:
+        r->ax = (uint16_t)(r->ax & 0xff00);
         return 1;
     case 0x36: {                        /* free space of drive DL */
         DWORD free_b, total;
@@ -615,24 +831,18 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
         r->dx = (uint16_t)((uint32_t)at >> 16);
         return ok(r);
     }
-    case 0x44:                          /* IOCTL */
-        if (al == 0) {                  /* device information */
-            if (is_std(r->bx))
-                r->dx = r->bx == 0 ? 0x80d1 : r->bx == 1 || r->bx == 2 ? 0x80d2 : 0x80c0;
-            else if (is_file(r->bx))
-                r->dx = (uint16_t)win_file_drive(-1);   /* a file on the drive */
-            else
-                return fail(u, r, E_HANDLE);
-            r->ax = r->dx;
-            return ok(r);
-        }
-        if (al == 1)                    /* set: nothing to set */
-            return ok(r);
-        if (al == 6 || al == 7) {       /* input, output status: ready */
-            r->ax = (uint16_t)(r->ax & 0xff00) | 0xff;
-            return ok(r);
-        }
-        return 0;
+    case 0x44:
+        return ioctl(u, r);
+    case 0x45: case 0x46: {             /* another handle for BX: AX, or CX */
+        if (is_std(r->bx))
+            return fail(u, r, E_HANDLE);
+        HFILE f = win_file_dup((HFILE)r->bx, ah == 0x45 ? -1 : r->cx);
+        if (f == HFILE_ERROR)
+            return fail(u, r, is_file(r->bx) ? 4 : E_HANDLE);   /* 4: no more handles */
+        if (ah == 0x45)
+            r->ax = (uint16_t)f;
+        return ok(r);
+    }
     case 0x47:
         return getcwd_(ctx, u, r);
     case 0x4f:                          /* find next */
@@ -642,6 +852,17 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
     case 0x51: case 0x62:               /* its PSP */
         r->bx = ctx->image->psp.selector;
         return 1;
+    case 0x48:                          /* DOS memory: none (GlobalDosAlloc has it) */
+        r->bx = 0;
+        return fail(u, r, 8);
+    case 0x49: case 0x4a:               /* ... so no block of it */
+        return fail(u, r, 9);
+    case 0x50:                          /* the PSP whose files are used: they are the task's */
+        return 1;
+    case 0x5a: case 0x60: case 0x6c:
+        return names(ctx, u, r);
+    case 0x5d: case 0x5e: case 0x5f:    /* the network's: there is none */
+        return fail(u, r, E_FUNCTION);
     case 0x57: {                        /* a file's date and time: AL 0 get, 1 set */
         WORD date = r->dx, time_ = r->cx;
         if (al > 1 || !win_file_time((HFILE)r->bx, al, &date, &time_))
@@ -650,11 +871,20 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
         r->dx = date;
         return ok(r);
     }
+    case 0x5c: {                        /* AL 0 lock, 1 unlock SI:DI bytes at CX:DX */
+        if (al > 1)
+            return fail(u, r, E_FUNCTION);
+        int e = win_file_lock((HFILE)r->bx, al, (uint32_t)r->cx << 16 | r->dx,
+                              (uint32_t)r->si << 16 | r->di);
+        return e ? fail(u, r, (uint16_t)e) : ok(r);
+    }
     case 0x59:                          /* the last error: code, class, action, locus */
         r->ax = u->dos_error;
         r->bx = 0x0d01;                 /* class "not found"/action retry */
         r->cx = (uint16_t)(r->cx & 0xff) | 0x0200;     /* locus: block device */
         return 1;
+    case 0x38: case 0x65:
+        return country(ctx, u, r);
     case 0x66: {                        /* code pages: AL 1 get (BX, DX), 2 set (BX) */
         UINT active = r->bx, system = 0;
         if ((al != 1 && al != 2) || !win_file_codepage(al == 2, &active, &system))
@@ -669,6 +899,14 @@ int win_ne_dos(win_ne_guest_api_context *ctx, win_ne_dos_regs *r)
         return ok(r);
     case 0x68:                          /* commit: written already */
         return is_std(r->bx) || is_file(r->bx) ? ok(r) : fail(u, r, E_HANDLE);
+    case 0x71:                          /* long file names: not this DOS's */
+        r->ax = 0x7100;
+        r->carry = 1;
+        return 1;
+    }
+    if (ah > 0x6c) {                    /* a network's shell (B8h ... EFh: NetWare's) or */
+        r->ax = (uint16_t)(r->ax & 0xff00);     /* another resident one: DOS answers AL 0 */
+        return 1;
     }
     return 0;
 }

@@ -284,6 +284,7 @@ static int int21(win_ne_guest_api_context *ctx, win_ne_regs *cpu, uint32_t *valu
         (r.cx != in.cx && !frame_set(ctx, cpu, FR_CX, r.cx)) ||
         (r.si != in.si && !frame_set(ctx, cpu, FR_SI, r.si)) ||
         (r.di != in.di && !frame_set(ctx, cpu, FR_DI, r.di)) ||
+        (r.ds != in.ds && !frame_set(ctx, cpu, FR_DS, r.ds)) ||
         (r.es != in.es && !frame_set(ctx, cpu, FR_ES, r.es)) ||
         !frame_set(ctx, cpu, FR_FLAGS, flags))
         return 0;
@@ -692,6 +693,15 @@ int win_ne_guest_api(void *opaque, win_ne_regs *cpu, uint16_t service)
         uint16_t n = (uint16_t)strlen(p);
         if (n > size - 1u)
             n = (uint16_t)(size - 1u);
+#ifdef WINN_NE_HOST
+        /* the host's name of the file (win_file_native), as DOS has it */
+        char dos[256];
+        if (n >= sizeof(dos))
+            n = sizeof(dos) - 1;
+        for (uint16_t i = 0; i < n; i++)
+            dos[i] = p[i] == '/' ? '\\' : p[i];
+        p = dos;
+#endif
         static const char nul = 0;
         if (!write_segment(ctx, sel, off, p, n) || !write_segment(ctx, sel, (uint32_t)off + n, &nul, 1))
             ctx->invalid_args = 1;
@@ -845,7 +855,10 @@ int win_ne_guest_api(void *opaque, win_ne_regs *cpu, uint16_t service)
             if (ctx) ctx->invalid_args = 1;
             value = 0;
         } else {
-            value = (uint16_t)GetSystemMetrics((int)(int16_t)arg);
+            /* the caption's (4) and the menu bar's height (15) as Windows 3.1
+             * counts them, the first with both its lines, the second with
+             * none: the same sum (Delphi sizes its window by it) */
+            value = (uint16_t)(GetSystemMetrics((int)(int16_t)arg) + (arg == 4) - (arg == 15));
         }
         break;
     case 0x10b4:  /* USER.180 GetSysColor(int): DWORD result */
