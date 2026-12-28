@@ -13,10 +13,17 @@ _Static_assert(__builtin_offsetof(CPU, flags) == 40 && __builtin_offsetof(CPU, i
 
 #define F16_LIMIT 0xA0000u      /* conventional memory: read and written directly */
 
-#if defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
-#define F16_CODE(name) __attribute__((noinline, used, section(".time_critical.fast16_" #name))) name
-#else
+#if !defined(__ARM_ARCH_8M_MAIN__)
 #define F16_CODE(name) __attribute__((noinline, used)) name
+#elif defined(NO_PAGING)
+#define F16_CODE(name) __attribute__((noinline, used, section(".time_critical.fast16_" #name))) name
+#else                           /* where fast16_load() puts it */
+#define F16_CODE(name) __attribute__((noinline, used, section(".fast16.both." #name))) name
+#endif
+#if defined(NO_PAGING)
+#define F16_RUN(name) __time_critical_func(name)
+#else
+#define F16_RUN(name) F16_CODE(name)
 #endif
 
 /* Runs up to limit instructions; the count. Leaves with XRIP_IP at the next
@@ -25,11 +32,51 @@ _Static_assert(__builtin_offsetof(CPU, flags) == 40 && __builtin_offsetof(CPU, i
 uint32_t fast16_run(uint32_t limit, CPU *cpu);
 
 /* cpu_state.f16.upper: upper memory (UMBs, ROM) lies in PC_RAM as conventional
- * memory does. As far_direct_at(); without paging. */
-#if defined(NO_PAGING)
+ * memory does. As far_direct_at(). */
 #define F16_UPPER (phys_mem_size >= 0x100000u ? 0x40000u - 4u : 0u)
+
+#if !defined(NO_PAGING)
+/* The firmware with guest-RAM paging has fast16 in RAM_4_EXT, while no page
+ * cache lies there: fast16_m33.S for a board with PSRAM, or fast16p_m33.S on
+ * the pages of the cache. */
+uint32_t fast16p_run(uint32_t limit, CPU *cpu);
+extern ega128_fast_t fast16p_map;       /* behind its tables */
+enum { F16_ABSENT, F16_DIRECT, F16_ON_PAGES };
+static uint8_t f16_variant;
+extern f16_state_t fast16_state, fast16p_state;     /* before their tables */
+#define F16_STATE (*(f16_variant == F16_ON_PAGES ? &fast16p_state : &fast16_state))
+
+#if defined(__ARM_ARCH_8M_MAIN__)
+#include "hardware/sync.h"
+/* Copies it there. Returns where the rest of RAM_4_EXT begins. */
+uintptr_t fast16_load(bool paged)
+{
+    extern uint8_t __fast16_start__[], __fast16_own__[], __fast16d_end__[], __fast16p_end__[];
+    extern const uint8_t __fast16_source__[], __fast16d_source__[], __fast16p_source__[];
+    uint8_t *const end = paged ? __fast16p_end__ : __fast16d_end__;
+    memcpy(__fast16_start__, __fast16_source__, (size_t)(__fast16_own__ - __fast16_start__));
+    memcpy(__fast16_own__, paged ? __fast16p_source__ : __fast16d_source__, (size_t)(end - __fast16_own__));
+    __dsb();
+    __isb();
+    if (paged) ega128_fast_start(&fast16p_map);
+    f16_variant = paged ? F16_ON_PAGES : F16_DIRECT;
+    return (uintptr_t)end;
+}
+#endif
+
+/* The page of code at this address: into the cache, if it is memory. As
+ * ega128_fast_t's delta. */
+uint32_t F16_CODE(f16_page)(uint32_t linear)
+{
+    if (VGA_WINDOW(linear)) return 0;
+#if EMULATE_LTEMS
+    if (EMS_WINDOW(linear)) return 0;
+#endif
+    (void)ega128_page_ptr(linear, NULL, false);
+    return fast16p_map.delta[linear / EGA128_PAGE_SIZE];
+}
 #else
-#define F16_UPPER 0u
+#define F16_STATE cpu_state.f16
 #endif
 #if EMULATE_LTEMS
 _Static_assert(EMS_START == 0xD0000u && EMS_END == 0xE0000u, "fast16_m33.S: EMS_FIRST, EMS_BEHIND");
@@ -40,7 +87,11 @@ _Static_assert(EMS_START == 0xD0000u && EMS_END == 0xE0000u, "fast16_m33.S: EMS_
 static inline __attribute__((always_inline)) bool f16_ready(const CPU *c)
 {
     return !(protected_mode | code32 | stack32 | c->i286_irq_shadow | halted) &&
+#if !defined(NO_PAGING)         /* (an IRQ may change pages while a native program runs: rep_string.inl) */
+           (f16_variant == F16_ON_PAGES ? ega128_map.cpu_limit && !arm_native_app_depth : fast_memory_size == F16_LIMIT) && !tf;
+#else
            fast_memory_size == F16_LIMIT && !tf;
+#endif
 }
 
 /* Memory outside conventional RAM, the end of it, and blocks with
@@ -76,29 +127,29 @@ void __attribute__((noinline, used)) f16_push32(uint32_t value)
  * for after its answer. */
 uint32_t F16_CODE(f16_in)(uint16_t port, uint32_t word, uint32_t ip)
 {
-    const __typeof__(cpu_state.f16) kept = cpu_state.f16;
+    const __typeof__(F16_STATE) kept = F16_STATE;
     const uint32_t base = CS_BASE;
     XRIP_IP = ip;
     if (word) XRIP_AX = (uint16_t)port_read_sized(port, 2);
     else XRIP_AL = (uint8_t)port_read_sized(port, 1);
     F16_WRITTEN();
-    const uint32_t killed = cpu_state.f16.killed;
-    cpu_state.f16 = kept;
-    cpu_state.f16.killed |= killed;
+    const uint32_t killed = F16_STATE.killed;
+    F16_STATE = kept;
+    F16_STATE.killed |= killed;
     return XRIP_IP != ip || CS_BASE != base || active_cpu->native_done;
 }
 uint32_t F16_CODE(f16_out)(uint16_t port, uint32_t word, uint32_t ip)
 {
     const bool was = protected_mode;
-    const __typeof__(cpu_state.f16) kept = cpu_state.f16;
+    const __typeof__(F16_STATE) kept = F16_STATE;
     const uint32_t base = CS_BASE;
     XRIP_IP = ip;
     if (word) port_write_sized(port, XRIP_AX, 2);
     else port_write_sized(port, XRIP_AL, 1);
     F16_WRITTEN();
-    const uint32_t killed = cpu_state.f16.killed;
-    cpu_state.f16 = kept;
-    cpu_state.f16.killed |= killed;
+    const uint32_t killed = F16_STATE.killed;
+    F16_STATE = kept;
+    F16_STATE.killed |= killed;
     return XRIP_IP != ip || CS_BASE != base || protected_mode != was || active_cpu->native_done;
 }
 
@@ -125,6 +176,7 @@ uint32_t F16_CODE(f16_call_seen)(void)
 
 /* MOVS, STOS, LODS, CMPS, SCAS, with or without REP: up to max elements.
  * True when the instruction is complete (the IP can move on). */
+#if defined(NO_PAGING)
 static inline __attribute__((always_inline)) bool f16_direct(uint32_t address, uint32_t n)
 {
 #if FAST32
@@ -143,6 +195,7 @@ static inline __attribute__((always_inline)) bool f16_direct(uint32_t address, u
     return address + n <= F16_LIMIT;
 }
 static __attribute__((noinline)) void f16_note_high(uint32_t address, uint32_t bytes) { JIT32_NOTE(address, bytes); }
+#endif
 bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32_t max)
 {
     CPU *const c = active_cpu;
@@ -156,6 +209,13 @@ bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32
     const int32_t step = df ? -(int32_t)size : (int32_t)size;
     uint32_t si = XRIP_SI, di = XRIP_DI;
     uint32_t n = count < max ? count : max;
+#if !defined(NO_PAGING)
+    if (rep && (kind == 0xA4 || kind == 0xAA)) {
+        useseg = src_base;
+        addrsize32 = 0;
+        if (rep_string(opcode, size, max)) return !XRIP_CX;
+    }
+#else
     const uint32_t bytes = n * size;
 
     /* A forward MOVS/STOS between conventional (in protected mode also
@@ -220,6 +280,7 @@ bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32
             return moved == count * size;
         }
     }
+#endif
 
     bool stop = false;
     uint32_t a = 0, b = 0, done = 0;
@@ -563,7 +624,8 @@ static __attribute__((noinline)) uint32_t jit16_record(CPU *c, uint32_t count)
 
 #endif
 
-#if XLAT
+#if !defined(NO_PAGING)
+#elif XLAT
 #define F16_CODE_MAP xlat_code_map
 #elif defined(F16_TEST_MARKS)   /* tools/fast16_test: every write by a call, as in marked blocks */
 static const uint8_t no_code[0x100000u >> 9] = { [0 ... (0x100000u >> 9) - 1] = 0xFF };
@@ -581,7 +643,7 @@ static const uint8_t no_code[0x100000u >> 9];
 #endif
 /* n instructions by XRIP. False: the burst ends here. */
 F16_STAT(static bool f16_far;)   /* they are protected-mode code that neither interpreter takes */
-static __time_critical_func() __attribute__((noinline)) bool run_left(CPU *c, uint32_t *count, uint32_t n)
+static __attribute__((noinline)) bool F16_RUN(run_left)(CPU *c, uint32_t *count, uint32_t n)
 {
     const unsigned long before = retired;
     F16_STAT(const bool far = f16_far;          /* (a native call may run more of the guest) */
@@ -773,7 +835,7 @@ static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
 /* Up to count instructions of the guest: fast16 where it can, XRIP for the
  * rest. While what fast16 cannot run comes dense, XRIP takes more at a
  * time. */
-static __time_critical_func() void run_guest(uint32_t count)
+static void F16_RUN(run_guest)(uint32_t count)
 {
     CPU *const c = active_cpu;
     uint32_t dense = 1;
@@ -813,7 +875,7 @@ static __time_critical_func() void run_guest(uint32_t count)
             --count;
             continue;
         }
-        cpu_state.f16.sreg = segregs;
+        F16_STATE.sreg = segregs;
 #if XLAT
         cpu_state.f16.code_map = F16_CODE_MAP;
         cpu_state.f16.entry_map = xlat_entry_map;
@@ -835,14 +897,18 @@ static __time_critical_func() void run_guest(uint32_t count)
             jit16_busy = true;
         }
 #endif
-#else
+#elif defined(NO_PAGING)
         cpu_state.f16.code_map = F16_CODE_MAP;
         cpu_state.f16.armed = 0;
 #endif
         F16_STAT(const uint32_t t0 = timer_hw->timerawl;)
-        cpu_state.f16.stack = SS_BASE;
-        cpu_state.f16.upper = F16_UPPER;
+        F16_STATE.stack = SS_BASE;
+        F16_STATE.upper = F16_UPPER;
+#if defined(NO_PAGING)
         const uint32_t ran = fast16_run(count, c);
+#else
+        const uint32_t ran = (f16_variant == F16_ON_PAGES ? fast16p_run : fast16_run)(count, c);
+#endif
         F16_JIT(if (traces) jit16_busy = false;)
         retired += ran;
         F16_STAT(const uint32_t t1 = timer_hw->timerawl;

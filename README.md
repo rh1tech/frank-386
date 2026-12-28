@@ -67,6 +67,8 @@ The paging implementation lives in `src/ega128_paging.c`. SD-backed paging uses 
 
 Without PSRAM the CPU finds a cached page of the first megabyte and the HMA in a table (`src/ega128_paging.h`), and the interpreter does `REP MOVS` and `REP STOS` by blocks (`src/xrip386/rep_string.inl`). The blocks also work when this firmware has found QSPI PSRAM. `tools/fast16_test/run.sh --paging` compares both with the interpreter that takes one element at a time.
 
+Real-mode code runs in `fast16` (`src/xrip386/fast16_m33.S`) here, too: `main()` copies it into `RAM_4_EXT`, below the core 0 stack, in one of two variants. With PSRAM it is that of the `NO_PAGING` firmware, for every profile; without PSRAM it is `fast16p` on the pages of the cache, for the profiles whose cache is not in `RAM_4_EXT` (MCGA, EGA128, VGA128, TGA, Hercules). That leaves 24 KB of the 52 KB of core 0 stack that they had. EGA256 and VGA256 without PSRAM stay with the interpreter. A mix of 16-bit code takes 25 ARM instructions per instruction on pages and 22 with PSRAM, where the interpreter takes 172 on pages. CMake: `-DFAST16=OFF` leaves it out.
+
 ## EMM (for -emm.uf2 only)
 
 EMM (Expanded Memory Manager) is the software driver used to manage EMS (Expanded Memory Specification) in DOS.
@@ -201,7 +203,9 @@ In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager hig
 - [x] Time both on a board (M2P2, 504 MHz, `VGA512` in `config.ini`), with and without PSRAM: SI 10.6 and 9.4, CheckIt 1.1 3034 and 2529 Dhrystones, 1500K and 1146K Whetstones.
 - [x] Pages of 1 KiB: file managers and menus read the SD card all the time with 20 pages of 2 KiB.
 - [ ] Time the pages of 1 KiB on a board: so far they are counted on a trace of memory accesses.
-- [ ] `fast16` for the paging firmware, with the same table (now it needs `NO_PAGING=ON`).
+- [x] `fast16` for the paging firmware, with a table of its own, where `RAM_4_EXT` is free.
+- [ ] Time `fast16` in the paging firmware on a board, with PSRAM and without it (`MCGA`).
+- [ ] `fast16` for EGA256 and VGA256 without PSRAM: it takes 28 KB, and their page cache has the only 40 KB.
 - [ ] A better page to replace than the next in turn, which may be one in use. (Only to prefer clean pages is no good: it writes less, but on a trace of Volkov Commander it reads up to 300 times more.)
 
 ## Source layout

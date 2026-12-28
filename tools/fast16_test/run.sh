@@ -19,10 +19,11 @@ build=(-g -O2 -mthumb -march=armv7ve+fp -mtune=cortex-m33 -static -no-pie -fno-p
 flags=("${build[@]}" -DNO_PAGING -DFAST16=1 -DFAST32=1 -DFAST16_COUNT -Istub -I../../src "${model[@]}")
 sources=(fast16_test.c ../../src/xrip386/fast16_m33.S ../../src/xrip386/fast32_m33.S ../../src/xrip386/fast32p_m33.S ../../src/fpu.c)
 if [[ "${1:-}" == --paging ]]; then
-    flags=("${build[@]}" -Istub_paging -Istub -I../../src "${model[@]}")
+    flags=("${build[@]}" -DFAST16=1 -DFAST16_COUNT -Istub_paging -Istub -I../../src "${model[@]}")
     pids=()
     for mode in real protected; do
-        arm-linux-gnueabihf-gcc "${flags[@]}" $([[ $mode == real ]] || echo -DPROTECTED) fast16_test.c ../../src/fpu.c -lm \
+        arm-linux-gnueabihf-gcc "${flags[@]}" $([[ $mode == real ]] || echo -DPROTECTED) fast16_test.c \
+            ../../src/xrip386/fast16_m33.S ../../src/xrip386/fast16p_m33.S ../../src/fpu.c -lm \
             -Wl,-z,noexecstack -o "$out-paging-$mode"
         for k in $(seq "$(nproc)"); do
             qemu-arm "$out-paging-$mode" "${2:-12000}" $((${3:-1} + k * 10000000)) | grep -v '^\[op_' & pids+=($!)

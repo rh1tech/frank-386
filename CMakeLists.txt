@@ -111,6 +111,11 @@ if (NO_PAGING)
     option(XLAT_TRACES "Translate hot code without loops (traces)" ON)
 # Real-time length of a CPU burst with translated code (XRIP: 4096 instructions).
     set(XLAT_SLICE_US 400 CACHE STRING "Translator burst length, microseconds")
+else()
+# The same threaded interpreter, copied into RAM_4_EXT at the start: for all
+# boards with PSRAM, and without it for the video profiles whose page cache is
+# not there (MCGA, EGA128, VGA128, TGA, Hercules). XRIP runs the rest.
+    option(FAST16 "Fast interpreter for real-mode code, in RAM_4_EXT" ON)
 endif()
 # CPU overclock configuration (252, 378, 504 MHz)
 # 252 - very basic overclock, 378 = stable overclock, 504 = high overclock
@@ -878,6 +883,10 @@ else()
     endif()
     if(XLAT AND XRIP_MAIN_RAM AND NO_PAGING)
         target_compile_definitions(${BUILD_NAME} PRIVATE XRIP_MAIN_RAM=1)
+    endif()
+    if(FAST16 AND NOT NO_PAGING)
+        target_compile_definitions(${BUILD_NAME} PRIVATE FAST16=1)
+        target_sources(${BUILD_NAME} PRIVATE src/xrip386/fast16_m33.S src/xrip386/fast16p_m33.S)
     endif()
 endif()
 

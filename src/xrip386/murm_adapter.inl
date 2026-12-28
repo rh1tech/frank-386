@@ -1517,8 +1517,10 @@ void xrip_precompile_exec(CPU *cpu, uint32_t linear, uint32_t size)
 }
 #endif
 
-#if FAST16
+#if FAST16 && defined(NO_PAGING)
 #define RUN_GUEST(n) run_guest(n)
+#elif FAST16                    /* where it has a place in SRAM: fast16_load() */
+#define RUN_GUEST(n) (f16_variant != F16_ABSENT ? run_guest(n) : run_instructions(n))
 #else
 #define RUN_GUEST(n) run_instructions(n)
 #endif

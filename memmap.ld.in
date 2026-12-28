@@ -478,10 +478,43 @@ SECTIONS
     /* (the table of fast32p, and what jit32_start() needs at least) */
     ASSERT(SIZEOF(.fast32) == 0 || (__fast32f_end__ <= __xlat_arena_end__ && __fast32p_end__ + 8192 + 2048 <= __xlat_arena_end__), "fast32 does not fit the SRAM of the translators")
     /* (a build without fast32 has empty sections, and that of the overlay may have any address then) */
-    __ez_flash_start = ALIGN(MAX(MAX(MAX(MAX(__hfa_end__, LOADADDR(.hercules_code) + SIZEOF(.hercules_code)),
-                                         LOADADDR(.tga_code) + SIZEOF(.tga_code)),
-                                     LOADADDR(.fast32) + SIZEOF(.fast32)),
-                                 SIZEOF(.fast32p) != 0 ? LOADADDR(.fast32p) + SIZEOF(.fast32p) : 0), 4096);
+
+    /* fast16 of the firmware with guest-RAM paging (src/xrip386/fast16.inl):
+     * main() has fast16_load() copy it here when no page cache is to be here,
+     * below the core 0 stack: the C side, and behind it the variant for a
+     * board with PSRAM or that for the pages of the cache, with its table. */
+    .fast16 __ram_4_ext_end__ : {
+        . = ALIGN(8);
+        __fast16_start__ = .;
+        KEEP(*(.fast16.both .fast16.both.*))
+        . = ALIGN(256);
+        __fast16_own__ = .;
+    } AT > HIGH_FLASH_AREA
+    __fast16_source__ = LOADADDR(.fast16);
+    OVERLAY __fast16_own__ : NOCROSSREFS AT(LOADADDR(.fast16) + SIZEOF(.fast16)) {
+        .fast16d {
+            KEEP(*(.fast16d.text .fast16d.text.*))
+            . = ALIGN(4);
+            KEEP(*(.fast16d.data .fast16d.data.*))
+            . = ALIGN(8);
+            __fast16d_end__ = .;
+        }
+        .fast16p {
+            KEEP(*(.fast16p.text .fast16p.text.*))
+            . = ALIGN(256);
+            KEEP(*(.fast16p.data .fast16p.data.*))
+            . = ALIGN(8);
+            __fast16p_end__ = .;
+        }
+    }
+    __fast16d_source__ = LOADADDR(.fast16d);
+    __fast16p_source__ = LOADADDR(.fast16p);
+    ASSERT(SIZEOF(.fast16p) == 0 || MAX(__fast16d_end__, __fast16p_end__) + 8K <= __ram_4_ext_region_end__, "fast16 leaves too little stack to core 0")
+    __ez_flash_start = ALIGN(MAX(MAX(MAX(MAX(MAX(__hfa_end__, LOADADDR(.hercules_code) + SIZEOF(.hercules_code)),
+                                             LOADADDR(.tga_code) + SIZEOF(.tga_code)),
+                                         LOADADDR(.fast32) + SIZEOF(.fast32)),
+                                     SIZEOF(.fast32p) != 0 ? LOADADDR(.fast32p) + SIZEOF(.fast32p) : 0),
+                                 SIZEOF(.fast16p) != 0 ? LOADADDR(.fast16p) + SIZEOF(.fast16p) : 0), 4096);
     ASSERT(__ez_flash_start <= __ez_flash_end, "high flash firmware overlaps EZ space")
 
     .tbss (NOLOAD) : {
