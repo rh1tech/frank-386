@@ -315,11 +315,13 @@ uint32_t get_uticks();
 /* A byte written to A0000-AFFFF is one store, at base + (offset << shift),
  * when there is a base (fast32_m33.S). The same less A0000 << shift for the
  * traces, each made for one shift: linear for 0, planar for 2, or 0.
+ * reads: 0, or a byte read is that of the word reads + (address << 2) at bit
+ * read_shift, and the word goes to *latch; below VGA_LENT_FROM, too.
  * planes: 0, or a byte written goes to these planes, one byte each (FF where),
  * as it is or, latched, from the latch. plane_read: a byte read is that of the
  * plane read_shift / 8, and sets the latch. For what is below VGA_LENT_FROM. */
 typedef struct {
-    uint8_t *base; uint32_t shift; uintptr_t linear, planar;
+    uint8_t *base; uint32_t shift; uintptr_t linear, planar, reads; uint32_t *latch;
     uint32_t planes; uint8_t latched, plane_read, read_shift;
     uint8_t near, plain;        /* for vga.c: planes that are not lent; write mode 0 without logic */
 } vga_direct_t;

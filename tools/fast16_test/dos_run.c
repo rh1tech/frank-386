@@ -125,8 +125,8 @@ static VGAState *display;
 #define vga (display->vga_ram)
 #else
 static uint8_t dac[768];
-static uint8_t vga[0x40000];                        /* as in vga.c: byte a of plane k at 4 * a + k; mode 13h: a */
-static uint8_t seq[8] = { 0, 0, 15, 0, 0x0E }, seq_at, gc[16], gc_at, crtc[32], crtc_at, latches[4];
+static uint8_t vga[0x40000] __attribute__((aligned(4)));                        /* as in vga.c: byte a of plane k at 4 * a + k; mode 13h: a */
+static uint8_t seq[8] = { 0, 0, 15, 0, 0x0E }, seq_at, gc[16], gc_at, crtc[32], crtc_at, latches[4] __attribute__((aligned(4)));
 static unsigned dac_at;
 #endif
 #define UNCHAINED (!(seq[4] & 8))
@@ -265,6 +265,9 @@ static void vga_direct_update(void)
     vga_direct.shift = UNCHAINED ? 2 : 0;
     vga_direct.linear = UNCHAINED || !base ? 0 : (uintptr_t)base - 0xA0000u;
     vga_direct.planar = UNCHAINED && base ? (uintptr_t)base - 0x280000u : 0;
+    vga_direct.reads = !vbe_on && UNCHAINED && vga_near >= VGA_LENT_FROM && !(gc[5] & 8) ? (uintptr_t)vga - 0x280000u : 0;
+    vga_direct.latch = (uint32_t *)(void *)latches;
+    vga_direct.read_shift = (gc[4] & 3u) * 8u;
 }
 #else
 #define vga_direct_update() ((void)0)

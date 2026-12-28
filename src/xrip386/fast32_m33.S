@@ -2221,6 +2221,74 @@ fast32p_sync:
     add     sp, sp, #4
     b       .Lj_none
 
+/* r12 = what is at r0, which was in A0000-AFFFF when the trace was made; r0 is
+ * lost. (vga_direct_t; planes: below VGA_LENT_FROM, and by bytes) */
+#define VIDEO_LINEAR 8
+#define VIDEO_READS 16
+#define VIDEO_LATCH 20
+#define VIDEO_READ_SHIFT 30
+.macro VREAD bits, ld
+    FN      f32j_vread\bits
+    sub     r12, r0, #0xA0000
+    .if \bits == 8
+    cmp     r12, #0x10000
+    .else
+    cmp     r12, #0xFF00        /* (it may cross the end) */
+    .endif
+    bhs     2f
+    ldr     r12, =vga_direct
+    ldr     r12, [r12, #VIDEO_LINEAR]
+    cmp     r12, #0
+    beq     1f
+    \ld     r12, [r12, r0]
+    bx      lr
+1:
+    .if \bits == 8
+    push    {r1, lr}
+    sub     lr, r0, #0xA0000
+    ldr     r1, =vga_direct
+    cmp     lr, #0xC400
+    ldr     r12, [r1, #VIDEO_READS]
+    bhs     1f
+    cmp     r12, #0
+    beq     1f
+    ldr     r12, [r12, r0, lsl #2]
+    ldr     lr, [r1, #VIDEO_LATCH]
+    str     r12, [lr]
+    ldrb    lr, [r1, #VIDEO_READ_SHIFT]
+    lsr     r12, r12, lr
+    uxtb    r12, r12
+    pop     {r1, pc}
+1:  pop     {r1, lr}
+    .endif
+2:  cmp     r0, #LOW_DATA       /* now it is somewhere else */
+    itt     lo
+    \ld\()lo r12, [r11, r0]
+    bxlo    lr
+    sub     r12, r0, #EXT
+    cmp     r12, r6
+    itt     lo
+    \ld\()lo r12, [r11, r0]
+    bxlo    lr
+    push    {r0-r3, r12, lr}
+    movs    r1, #(\bits / 8)
+    .if \bits != 32
+    b       .Lvread
+    .endif
+.endm
+    VREAD   8, ldrb
+    VREAD   16, ldrh
+    VREAD   32, ldr
+.Lvread:
+    vmrs    r12, fpscr
+    str     r12, [sp, #16]
+    bl      jit32_read
+    str     r0, [sp]
+    pop     {r0-r3, r12, lr}
+    vmsr    fpscr, r12
+    mov     r12, r0
+    bx      lr
+
 /* r12 to the address r0, not by one store as the trace has it */
 .irp bits, 8, 16, 32
     FN      f32j_vga\bits

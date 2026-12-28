@@ -568,6 +568,10 @@ static inline bool vga_plain(const VGAState *s)
     return !(s->gr[VGA_GFX_MODE] & 3) && s->gr[VGA_GFX_BIT_MASK] == 0xff &&
            !(s->gr[VGA_GFX_DATA_ROTATE] | s->gr[VGA_GFX_SR_ENABLE]);
 }
+#ifdef __arm__                  /* fast16_m33.S and fast32_m33.S have these numbers */
+_Static_assert(offsetof(vga_direct_t, linear) == 8 && offsetof(vga_direct_t, planar) == 12 && offsetof(vga_direct_t, reads) == 16 &&
+               offsetof(vga_direct_t, latch) == 20 && offsetof(vga_direct_t, read_shift) == 30, "VIDEO_...");
+#endif
 /* The planes to write to have changed, and nothing else (vga_direct.near) */
 static __attribute__((noinline)) void __not_in_flash_func(vga_direct_planes)(const VGAState *s)
 {
@@ -612,6 +616,8 @@ static void __not_in_flash_func(vga_direct_update)(const VGAState *s)
         now.latched = (mode & 3) == 1;
         now.plane_read = !(mode & 8);
         now.read_shift = (s->gr[VGA_GFX_PLANE_READ] & 3) * 8;
+        now.reads = now.plane_read ? (uintptr_t)s->vga_ram - (0xA0000u << 2) : 0;
+        now.latch = (uint32_t *)&s->latch;
     }
 #endif
     vga_direct = now;

@@ -66,24 +66,38 @@ static void bus_note(uint32_t v) { if (bus_trace) printf("  bus %08x\n", v); bus
  * the direct writes of fast32; XRIP's are in a list. */
 #include "vga_lend.h"
 vga_direct_t vga_direct;
-static uint8_t planes[0x40010], expected[1024];
-static uint8_t lent[0x40010];    /* the planes from C400h on: what vga.c may lend, for no direct writes */
+static uint8_t planes[0x40010] __attribute__((aligned(4))), expected[1u << 16], were[1u << 16];
+static uint8_t lent[0x40010] __attribute__((aligned(4)));    /* the planes from C400h on: what vga.c may lend, for no direct writes */
 #define PLANES(at) (vga_direct.shift && (at) >= 0x31000u ? lent : planes)
-static uint32_t planes_at[1024];
+static uint32_t planes_at[1u << 16];
 static unsigned n_planes;
 static bool with_xrip;
+static uint32_t latch;
 static bool to_planes(uint32_t a, uint32_t v, unsigned bytes)
 {
     if (!vga_direct.base || a - 0xA0000u >= 0x10000u) return false;
     for (unsigned k = 0; k < bytes; ++k, v >>= 8) {
         const uint32_t at = (a - 0xA0000u + k) << vga_direct.shift;
+        if (with_xrip && n_planes < sizeof(were)) { were[n_planes] = PLANES(at)[at]; planes_at[n_planes++] = at; }
         PLANES(at)[at] = (uint8_t)v;
-        if (with_xrip && n_planes < 1024) planes_at[n_planes++] = at;
+    }
+    return true;
+}
+/* A read by one load, if vga_direct says so (chain 4; planes, with the latch) */
+static bool from_planes(uint32_t a, unsigned bytes, uint32_t *v)
+{
+    if ((!vga_direct.linear && !vga_direct.reads) || a - 0xA0000u >= 0x10000u) return false;
+    *v = 0;
+    for (unsigned k = 0; k < bytes; ++k) {
+        const uint32_t at = a - 0xA0000u + k;
+        if (vga_direct.linear) { *v |= (uint32_t)planes[at] << 8u * k; continue; }
+        memcpy(&latch, PLANES(4u * at) + 4u * at, 4);
+        *v |= (latch >> vga_direct.read_shift & 0xFFu) << 8u * k;
     }
     return true;
 }
 #define IOMEM(bits, type) \
-    type iomem_read##bits(void *o, uint32_t a) { (void)o; last_read = a ^ (bits) << 24; return (type)(a * 0x9e3779b1u >> 7); } \
+    type iomem_read##bits(void *o, uint32_t a) { (void)o; uint32_t v; if (from_planes(a, (bits) / 8, &v)) return (type)v; last_read = a ^ (bits) << 24; return (type)(a * 0x9e3779b1u >> 7); } \
     void iomem_write##bits(void *o, uint32_t a, type v) { (void)o; if (to_planes(a, v, (bits) / 8)) return; bus_note(last_read); bus_note(a ^ (bits) << 26); bus_note(v); }
 IOMEM(8, uint8_t) IOMEM(16, uint16_t) IOMEM(32, uint32_t)
 /* Like VBE 101h (vga.c): a copy ends with a band, here of 64 bytes, also in the
@@ -942,6 +956,11 @@ static int program(uint32_t seed)
     vga_direct.shift = rnd() & 2;
     vga_direct.linear = vga_direct.shift || !vga_direct.base ? 0 : (uintptr_t)planes - 0xA0000u;
     vga_direct.planar = vga_direct.shift && vga_direct.base ? (uintptr_t)planes - 0x280000u : 0;
+    const uint32_t mix = seed * 2654435769u;
+    vga_direct.reads = vga_direct.shift && mix >> 28 & 3u ? (uintptr_t)planes - 0x280000u : 0;
+    vga_direct.latch = &latch;
+    vga_direct.read_shift = (uint8_t)(mix >> 30) * 8u;
+    latch = mix;
     bool written = true, ended = true;
     int bad = 0;
 #if FAST16_JIT
@@ -967,15 +986,19 @@ static int program(uint32_t seed)
     stray = false;
     halted_by = 0;
     n_planes = 0;
+    const uint32_t latch0 = latch;
     with_xrip = true;
     run(false, 20000, t.ip);
     with_xrip = false;
     for (unsigned k = 0; k < n_planes; ++k) expected[k] = PLANES(planes_at[k])[planes_at[k]];
-    for (unsigned k = 0; k < n_planes; ++k) PLANES(planes_at[k])[planes_at[k]] = (uint8_t)~expected[k];
+    /* what was there: it may be read */
+    for (unsigned k = n_planes; k--;) PLANES(planes_at[k])[planes_at[k]] = were[k];
+    const uint32_t latch_expected = latch;
+    latch = latch0;
     /* A program that changed its own code is not compared (fast16_test.c). */
     static uint8_t there[sizeof(code)];
     peek(t.ip, there, code_len);
-    ended = halted && !stray && same_code(there) && !(shifts && halted_by);    /* (that stored AF) */
+    ended = halted && !stray && n_planes < sizeof(were) && same_code(there) && !(shifts && halted_by);    /* (that stored AF) */
     get(&x);
     memcpy(after, ram, RAM_SIZE);
     memcpy(ram, before, RAM_SIZE);
@@ -1028,6 +1051,7 @@ static int program(uint32_t seed)
 #endif
         x.flags &= mask; f.flags &= mask;
         bool memory = memcmp(after, ram, RAM_SIZE) != 0;
+        if (latch != latch_expected) { if (!memory) printf("latch: xrip %08x fast32 %08x\n", latch_expected, latch); memory = true; }
         for (unsigned k = 0; k < n_planes; ++k)
             if (PLANES(planes_at[k])[planes_at[k]] != expected[k]) {
                 if (!memory) printf("planes: [%05x] xrip %02x fast32 %02x\n", planes_at[k], expected[k], PLANES(planes_at[k])[planes_at[k]]);
@@ -1151,6 +1175,7 @@ int main(int argc, char **argv)
     xlat_policy = XLAT_POLICY_FASTER;
 #endif
     const unsigned n = argc > 1 ? (unsigned)atoi(argv[1]) : 20000, seed = argc > 2 ? (unsigned)atoi(argv[2]) : 1;
+    for (uint32_t k = 0, v = 1; k < sizeof(planes); ++k, v = v * 69069u + 1u) planes[k] = (uint8_t)(v >> 24), lent[k] = (uint8_t)(v >> 16);
     rng = 12345;
     for (uint32_t i = 0; i < RAM_SIZE; i += 4) {
         uint32_t v = rnd();

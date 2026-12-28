@@ -20,9 +20,9 @@ size_t psram_usable_size(void) { return 8u << 20; }
 
 static uint32_t seed;
 static uint32_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
-static uint8_t memory[2][0x40010], copy[VGA_LENT_BYTES + 16];
+static uint8_t memory[2][0x40010] __attribute__((aligned(4))), copy[VGA_LENT_BYTES + 16];
 static uint32_t reads[2];
-static unsigned lent_times, lent_more, small_times, far_accesses;
+static unsigned lent_times, lent_more, small_times, far_accesses, direct_reads;
 
 static void run(unsigned lending, uint32_t from)
 {
@@ -76,7 +76,14 @@ static void run(unsigned lending, uint32_t from)
         case 0: case 1: vga_mem_write(s, a, (uint8_t)v); break;
         case 2: vga_mem_write16(s, a, (uint16_t)v); break;
         case 3: case 4: vga_mem_write32(s, a, v); break;
-        case 5: case 6: case 7: hash = hash * 31u + vga_mem_read(s, a); break;
+        case 5: case 6: case 7:     /* as fast32 (f32j_vread8), too */
+            if (a < 0x10000u && vga_direct.linear) hash = hash * 31u + *(uint8_t *)(vga_direct.linear + 0xA0000u + a);
+            else if (a < VGA_LENT_FROM / 4u && vga_direct.reads) {
+                *vga_direct.latch = *(uint32_t *)(vga_direct.reads + ((0xA0000u + a) << 2));
+                hash = hash * 31u + (uint8_t)(*vga_direct.latch >> vga_direct.read_shift);
+                direct_reads++;
+            } else hash = hash * 31u + vga_mem_read(s, a);
+            break;
         case 8: { uint8_t b[300]; for (unsigned k = 0; k < sizeof(b); ++k) b[k] = (uint8_t)(v + k * 7u); vga_mem_write_string(s, a, b, (int)(v % sizeof(b))); break; }
         case 9: case 10:            /* as fast32 */
             a &= 0xffff;
@@ -125,6 +132,6 @@ int main(int argc, char **argv)
         for (unsigned a = 0; a < video_profile_vram_size(); ++a)
             if (memory[0][a] != memory[1][a]) { printf("seed %u: [%05x] %02x, lent %02x\n", k, a, memory[0][a], memory[1][a]); return 1; }
     }
-    printf("%u programs, the same; lent %u times (%u in mode 13h, %u with less memory), %u accesses to what was lent\n", programs, lent_times, lent_more, small_times, far_accesses);
+    printf("%u programs, the same; lent %u times (%u in mode 13h, %u with less memory), %u accesses to what was lent, %u reads of planes by one load\n", programs, lent_times, lent_more, small_times, far_accesses, direct_reads);
     return 0;
 }
