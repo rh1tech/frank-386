@@ -915,9 +915,16 @@ was reported in the captured benchmark round.
   scripts, then without style sheets, and the status line says so.
 - [ ] Verify on hardware: Google's search and murmulator.ru after it.
 - [ ] Verify on hardware: frames, how much memory is left with several of them.
-- [ ] reCAPTCHA (two frames) in WinWeb has not been tried: whether it fits into
-  the memory, and whether Google accepts it. Google Search asks for it after its
-  own check of the browser.
+- [x] WinWeb says "Done." when the scripts of the page have run, not before
+  them; the text of a script or style sheet is there once while it is read, not
+  twice, and one without room for it is told of.
+- [ ] reCAPTCHA in WinWeb: tried on the bench with Google's scripts and its public
+  test key. The box is drawn, but that takes 11.3 MB, WINN included (the
+  compiler of the engine has 6.6 MB at its peak for the script of 890 KB; 3 MB
+  stay, 1 MB of them the text of each function, kept with each function around
+  it once more), more than the PSRAM has. The box does not answer either: the
+  script wants a `Worker`, and starts over if it is not ready in 20 seconds.
+  Google's version of it without scripts is no longer there.
 - [ ] WinWeb has no canvas, no WebP, no fonts of the network, no shadows;
   `localStorage` is forgotten when it ends. A page's files come one after
   another.

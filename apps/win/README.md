@@ -1282,9 +1282,9 @@ The status line tells what goes on: `Asking for <file>: <server> [waiting 5s]`
 until the answer comes, then `Loading <file>: 45% of 120 KB, 17.8 KB/s - style
 sheet 2 of 5` (without the percent if the server does not tell the length),
 and `DOM rendering 15%...` or `Drawing the picture 40%...` if that takes longer
-than 0.4 s. A file of the page is given up if its server does not answer in 30
-seconds, or sends nothing more for 20; the page goes on without it. After two
-such files in a row the server is not asked for 5 minutes, or until F5. A page,
+than 0.4 s. "Done." comes when its scripts have run, too. A file of the page is
+given up if its server does not answer in 30 seconds, or sends nothing more for
+20; the page goes on without it. After two such files in a row the server is not asked for 5 minutes, or until F5. A page,
 a file to save and the data of a script have 60 seconds. A file that is larger
 than its limit (a picture: 4 MB, a style sheet or script: 2 MB) or than the
 free memory is refused as soon as the server has told its length.
