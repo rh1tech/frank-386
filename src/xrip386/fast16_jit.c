@@ -1588,7 +1588,7 @@ static void shift(const x86_insn_t *in)
     stub_t *rare = NULL;
     ea_t m = AT(0);
     if (sub == 2 || sub == 3) {                         /* RCL, RCR by 1 */
-        if (n != 1 || !imm || keep & ~F_C || kinds & ~K_B || size == 8) { step(); return; }
+        if (n != 1 || !imm || kinds & ~K_B || size == 8) { step(); return; }
         const bool left = sub == 2;
         int t = A_R0;
         if (memory) {
@@ -1613,11 +1613,17 @@ static void shift(const x86_insn_t *in)
         if (memory) access(LS_STRH, d, m);
         else wrote(g, left);
         if (keep) {                                     /* the others stay */
+            const bool v = keep & F_O;
             if (memory) t = other(m);
+            if (v) {                                    /* the two top bits differ; RCL: that and C */
+                arm_dp_reg(E, DP_EOR, 0, t, d, d, SH_LSL, 1);
+                arm_ubfx(E, t, t, left ? 16 : 15, 1);
+            }
             arm_mov32(E, A_R12, 0);
             arm_dp_reg(E, DP_ADC, 0, A_R12, A_R12, A_R12, SH_LSL, 0);
+            if (v) arm_dp_reg(E, DP_ORR, 0, A_R12, t, A_R12, SH_LSL, 1);
             state(LS_LDR, t, S_NZ);
-            arm_bfi(E, t, A_R12, 29, 1);
+            arm_bfi(E, t, A_R12, v ? 28 : 29, v ? 2 : 1);
             state(LS_STR, t, S_NZ);
         }
         T.quiet = false;
@@ -1627,7 +1633,9 @@ static void shift(const x86_insn_t *in)
         return;
     }
     if (sub < 2u && (keep || kinds)) { step(); return; }
-    const bool easy = imm && !(keep & (F_O | F_P | F_A)) && !(kinds & ~(K_B | K_Z | K_S)) && (sub != 4u || s + (int)n < 32);
+    /* V of a SHR by one: from the result, behind the store */
+    const bool top = keep & F_O && sub == 5u && n == 1u;
+    const bool easy = imm && !(top && !memory) && !(kinds & ~(K_B | K_Z | K_S)) && (sub != 4u || s + (int)n < 32);
     const bool flags = keep || kinds;
     if (flags && !easy && memory) { step(); return; }
     if (memory) { m = locate(in, S_CHANGE, size, &rare); access(LD(size), A_R12, m); }
@@ -1647,7 +1655,11 @@ static void shift(const x86_insn_t *in)
     if (flags) {
         if (sub == 4) {
             const int a = memory ? A_R12 : size == 8 ? low8(r, t) : reg_of[g];
-            lsls(t, a, s + (int)n);
+            if (keep & F_O) {                           /* V = C ^ N */
+                arm_lsl(E, t, a, s + (int)n - 1);
+                arm_dp_reg(E, DP_ADD, 1, t, t, t, SH_LSL, 0);
+            } else lsls(t, a, s + (int)n);
+            if (keep & F_P) state(LS_STR, t, S_RES);
             arm_lsr(E, home, t, s);
             high = false;
         } else if (sub == 5) {
@@ -1662,9 +1674,14 @@ static void shift(const x86_insn_t *in)
         T.quiet = true;
         if (keep) {
             const int q = memory ? t : A_R12;
+            if (keep & F_P && sub != 4) {
+                arm_lsl(E, q, home, s);
+                state(LS_STR, q, S_RES);
+            }
             mrs(q);
             arm_dp_imm(E, DP_ORR, 0, q, q, size == 8 ? 3 : 2);
-            state(LS_STR, q, S_NZ);
+            if (keep & F_O && sub != 4) arm_dp_imm(E, DP_BIC, 0, q, q, 1u << 28);
+            if (!top) state(LS_STR, q, S_NZ);
         }
     } else {
         /* a: the value, its first bit at */
@@ -1718,6 +1735,11 @@ static void shift(const x86_insn_t *in)
     }
     if (memory) {
         access(STO(size), A_R12, m);
+        if (top) {
+            arm_ubfx(E, A_R12, A_R12, (int)size - 2, 1);
+            arm_bfi(E, t, A_R12, 28, 1);
+            state(LS_STR, t, S_NZ);
+        }
         if (rare) T.r0 = R0_NONE;
         rejoin(rare);
     } else if (size == 8) set8(r, home, !high);
@@ -1965,22 +1987,23 @@ static void advance(unsigned g, unsigned size)          /* SI, DI: DF is 0 */
 }
 static void string(const x86_insn_t *in)
 {
-    if (in->rep && in->sub <= STR_STOS) {
-        static const uint8_t opcode[2] = { [STR_MOVS] = 0xA4, [STR_STOS] = 0xAA };
+    const bool compares = in->sub == STR_CMPS || in->sub == STR_SCAS;
+    if (compares || (in->rep && in->sub <= STR_STOS)) {
+        static const uint8_t opcode[] = { [STR_MOVS] = 0xA4, [STR_STOS] = 0xAA, [STR_CMPS] = 0xA6, [STR_SCAS] = 0xAE };
         sync_cs(state_of(T.i));
-        if (in->sub == STR_STOS || in->mem_seg == 3) arm_dp_imm(E, DP_SUB, 0, A_R0, DATA, 0x11000000u);
+        if (in->sub == STR_STOS || in->sub == STR_SCAS || in->mem_seg == 3) arm_dp_imm(E, DP_SUB, 0, A_R0, DATA, 0x11000000u);
         else if (in->mem_seg == 1) arm_mov32(E, A_R0, CS_OF(T.i));
         else if (in->mem_seg == 2) { state(LS_LDR, A_R0, S_SSH); arm_dp_imm(E, DP_SUB, 0, A_R0, A_R0, 0x11000000u); }
         else if (prot) state(LS_LDR, A_R0, S_ES);
         else { state(LS_LDRH, A_R0, S_SEG); arm_lsl(E, A_R0, A_R0, 4); }
-        arm_mov32(E, A_R12, in->ip << 16 | opcode[in->sub] | (in->size == 16));
+        arm_mov32(E, A_R12, in->ip << 16 | (uint32_t)in->rep << 8 | opcode[in->sub] | (in->size == 16));
         call_out(f16j_string, true);
         site_behind(T.i);
         T.high &= (uint8_t)~(BIT(CX) | BIT(SI) | BIT(DI));
         T.zero8 &= (uint8_t)~(BIT(CX) | BIT(SI) | BIT(DI));
         return;
     }
-    if (in->rep || in->sub >= STR_CMPS) { step(); return; }
+    if (in->rep) { step(); return; }
     x86_insn_t m = *in;
     m.mem_direct = 0;
     m.disp = 0;

@@ -10,6 +10,8 @@
  *
  *   fast16_test [programs] [seed]
  *   fast16_test --irq            interrupts between batches
+ *   fast16_test --flags [programs] [seed]   shifts in memory and registers, and what reads each of their flags
+ *   fast16_test --compares [programs] [seed]   CMPS, SCAS: what they find, where they end, their flags
  *   fast16_test --when [programs] [seed]    one that waits comes after the instruction it comes after in XRIP
  *   fast16_test --bench=x|f      ARM instructions are counted by run.sh
  */
@@ -1370,6 +1372,148 @@ static int when(unsigned n, unsigned seed)
     printf("when: %u programs, %u differ; %u IRQs, %lu instructions in the loop\n", n, bad, taken, in_loop);
     return bad != 0;
 }
+
+/* ---- shifts and their flags: C O Z S P, each by a branch over a MOV, now
+ * and then behind others that change some of the flags or none ---- */
+static void operand(unsigned field, bool wide)
+{
+    static const uint8_t places[][2] = { { 0x46, 0xF0 }, { 0x46, 0xF1 }, { 0x07, 0 }, { 0x04, 0 }, { 0x47, 6 } };     /* [BP-16], [BP-15], [BX], [SI], [BX+6] */
+    if (below(4)) {
+        const unsigned k = below(5);
+        put(places[k][0] | field << 3);
+        if (places[k][0] >= 0x40) put(places[k][1]);
+    } else {                            /* not BX, SP, BP, SI: AX DX, or DI for a word */
+        static const uint8_t words[] = { 0, 2, 7 }, bytes[] = { 0, 2, 4, 6 };
+        put(0xC0 | field << 3 | (wide ? words[below(3)] : bytes[below(4)]));
+    }
+}
+static int flags_test(unsigned n, unsigned seed)
+{
+    unsigned bad = 0;
+    for (unsigned k = 0; k < n && bad < 5; ++k) {
+        rng = (seed + k) * 2654435761u + 1u;
+        for (int j = 0; j < 4; ++j) rnd();
+        code_len = 0;
+        for (unsigned parts = 1 + below(5); parts--;) {
+            const bool wide = below(4) != 0;
+            const unsigned what = (unsigned[]){ 2, 3, 3, 4, 5, 5, 7, 7 }[below(8)];
+            if (below(2)) { put(0x81); put(0x46); put(0xF0); put16(rnd()); }    /* ADD [BP-16], x */
+            if (below(3)) {                             /* by one, or by n (RCL, RCR and O: only by one is defined) */
+                put(wide ? 0xD1 : 0xD0); operand(what, wide);
+            } else if (what >= 4) { put(wide ? 0xC1 : 0xC0); operand(what, wide); put(1 + below(7)); }
+            if (!below(3)) { put(0xD1); operand(what == 4 ? 2 : 3, true); }     /* the other half of a long */
+            for (unsigned looks = below(6); looks--;) {
+                static const uint8_t tests[] = { 0x72, 0x73, 0x74, 0x75, 0x78, 0x79, 0x7A, 0x7B, 0x70, 0x71 };
+                put(tests[below(10)]); put(2); put(0xB0 | (uint8_t[]){ 0, 2, 4, 6 }[below(4)]); put(rnd());   /* AL DL AH DH */
+                if (!below(4)) { put(0x89); put(0x47); put(0x20 + 2 * below(8)); }      /* MOV [BX+n], AX */
+                if (!below(6)) put(0x47);               /* INC DI: C stays */
+            }
+        }
+        put(0x49); put(0x0F); put(0x85); put16(0u - (code_len + 2u));   /* DEC CX; JNZ start */
+        put(0xF4);
+        struct state t = {0}, x = {0}, f = {0};
+        for (int j = 0; j < 6; ++j) { t.seg[j] = 0x1000; t.base[j] = 0x10000; }
+        t.seg[regss] = 0x2000; t.base[regss] = 0x20000; t.seg[regds] = 0x3000; t.base[regds] = 0x30000;
+        for (int j = 0; j < 8; ++j) t.gpr[j] = value16();
+        t.gpr[regcx] = 3 + below(12); t.gpr[regsp] = 0x8000; t.gpr[regbp] = 0x7000; t.gpr[regbx] = 0x4000; t.gpr[regsi] = 0x4002;
+        t.ip = 0x100; t.flags = 0x202 | (rnd() & 0x8D5u);
+        uint8_t data[64];
+        for (unsigned j = 0; j < sizeof(data); ++j) data[j] = below(3) ? rnd() : below(2) ? 0 : 0xFF;
+        for (int fast = 0; fast < 2; ++fast) {
+            memcpy(ram + 0x26FE0, data, 32); memcpy(ram + 0x34000, data, 64);
+            memcpy(ram + 0x10100, code, code_len);
+#if FAST16_JIT
+            jit16_flush();
+#endif
+            set(&t);
+            for (unsigned steps = 0; !halted && steps < 20000; ++steps) {
+                if (fast) run_guest(1 + below(200));
+                else run_instructions(1);
+            }
+            get(fast ? &f : &x);
+            if (!fast) memcpy(after, ram + 0x26FE0, 32), memcpy(after + 32, ram + 0x34000, 64);
+        }
+        x.flags &= ~0x10u; f.flags &= ~0x10u;           /* (A is not defined) */
+        if (memcmp(&x, &f, sizeof(x)) || memcmp(after, ram + 0x26FE0, 32) || memcmp(after + 32, ram + 0x34000, 64)) {
+            bad++;
+            printf("flags: program %u differs\n", seed + k);
+            for (unsigned j = 0; j < code_len; ++j) printf("%02x%s", code[j], j + 1u < code_len ? " " : "\n");
+            show("xrip", &x); show("fast", &f);
+        }
+    }
+    printf("flags: %u programs, %u differ\n", n, bad);
+    return bad != 0;
+}
+
+/* ---- CMPS and SCAS: blocks that are equal but for some bytes, up to and
+ * beyond the end of a segment, both ways ---- */
+static uint16_t in_a_segment(void) { return below(3) ? rnd() : below(2) ? 0xFFFFu - below(40) : below(40); }
+static int compares_test(unsigned n, unsigned seed)
+{
+    static uint8_t blocks[0x10000];
+    unsigned bad = 0;
+    for (unsigned k = 0; k < n && bad < 5; ++k) {
+        rng = (seed + k) * 2654435761u + 1u;
+        for (int j = 0; j < 4; ++j) rnd();
+        if (!(k & 63u))
+            for (unsigned j = 0; j < sizeof(blocks); ++j) blocks[j] = below(12) ? 0x20 : rnd();
+        code_len = 0;
+        for (unsigned parts = 1 + below(3); parts--;) {
+            const uint16_t si = in_a_segment(), di = below(2) ? si : in_a_segment();
+            put(0xBE); put16(si); put(0xBF); put16(di);         /* MOV SI, DI, CX, AX */
+            put(0xB9); put16(below(4) ? below(60) : below(4) ? below(2000) : 0);
+            put(0xB8); put(below(2) ? 0x20 : blocks[(di + below(40)) & 0xFFFFu]); put(below(3) ? 0x20 : rnd());
+            if (!below(5)) put(0xFD);                           /* STD */
+            if (below(5)) put(below(2) ? 0xF2 : 0xF3);
+            if (!below(5)) put((uint8_t[]){ 0x26, 0x36, 0x3E }[below(3)]);
+            put((uint8_t[]){ 0xA6, 0xA7, 0xAE, 0xAF }[below(4)]);
+            for (unsigned looks = below(4); looks--;) {
+                static const uint8_t tests[] = { 0x72, 0x73, 0x74, 0x75, 0x78, 0x79, 0x7A, 0x7B, 0x70, 0x71 };
+                put(tests[below(10)]); put(1); put(0x43);       /* Jcc over INC BX */
+            }
+            put(0x51); put(0x56); put(0x57); put(0x53);         /* PUSH CX, SI, DI, BX */
+            if (below(2)) put(0x9C);                            /* PUSHF */
+            put(0xFC);                                          /* CLD */
+        }
+        put(0x4D); put(0x0F); put(0x85); put16(0u - (code_len + 2u));   /* DEC BP; JNZ start */
+        put(0xF4);
+        struct state t = {0}, x = {0}, f = {0};
+        static const uint16_t segments[6] = { 0x4000, 0x1000, 0x2000, 0x3000, 0, 0 };
+        for (int j = 0; j < 6; ++j) { t.seg[j] = segments[j]; t.base[j] = (uint32_t)segments[j] << 4; }
+        for (int j = 0; j < 8; ++j) t.gpr[j] = value16();
+        t.gpr[regbp] = 2 + below(8); t.gpr[regsp] = 0x8000;
+        t.ip = 0x100; t.flags = 0x202 | (rnd() & 0x8D5u);
+        const unsigned another = below(0x10000);
+        for (int fast = 0; fast < 2; ++fast) {
+            memcpy(ram + 0x20000, blocks, sizeof(blocks)); memcpy(ram + 0x30000, blocks, sizeof(blocks)); memcpy(ram + 0x40000, blocks, sizeof(blocks));
+            for (unsigned j = another & 63u; j < 0x10000u; j += 64u + (another >> 8)) ram[0x40000 + j] ^= 0x81;
+            memcpy(ram + 0x10100, code, code_len);
+#if FAST16_JIT
+            jit16_flush();
+#endif
+            set(&t);
+            for (unsigned steps = 0; !halted && steps < 200000; ++steps) {
+                if (fast) run_guest(1 + below(200));
+                else run_instructions(1);
+            }
+            get(fast ? &f : &x);
+            if (!fast) memcpy(after, ram + 0x27E00, 512);
+        }
+        if (memcmp(&x, &f, sizeof(x)) || memcmp(after, ram + 0x27E00, 512)) {
+            bad++;
+            printf("compares: program %u differs\n", seed + k);
+            for (unsigned j = 0; j < code_len; ++j) printf("%02x%s", code[j], j + 1u < code_len ? " " : "\n");
+            show("xrip", &x); show("fast", &f);
+            for (unsigned j = 512; j; j -= 2)
+                if (memcmp(after + j - 2, ram + 0x27E00 + j - 2, 2)) {
+                    printf("  pushed as %u: %02x%02x, %02x%02x\n", (512 - j) / 2 + 1, after[j - 1], after[j - 2], ram[0x27E00 + j - 1], ram[0x27E00 + j - 2]);
+                    break;
+                }
+        }
+    }
+    printf("compares: %u programs, %u differ\n", n, bad);
+    return bad != 0;
+}
 #endif
 
 #include <signal.h>
@@ -1417,6 +1561,10 @@ int main(int argc, char **argv)
 #ifndef PROTECTED
     if (argc > 1 && !strcmp(argv[1], "--when"))
         return when(argc > 2 ? (unsigned)atoi(argv[2]) : 3000, argc > 3 ? (unsigned)atoi(argv[3]) : 1);
+    if (argc > 1 && !strcmp(argv[1], "--compares"))
+        return compares_test(argc > 2 ? (unsigned)atoi(argv[2]) : 10000, argc > 3 ? (unsigned)atoi(argv[3]) : 1);
+    if (argc > 1 && !strcmp(argv[1], "--flags"))
+        return flags_test(argc > 2 ? (unsigned)atoi(argv[2]) : 10000, argc > 3 ? (unsigned)atoi(argv[3]) : 1);
 #endif
     if (argc > 1 && !strncmp(argv[1], "--bench", 7)) {
         return bench(argv[1][7] == '=' && argv[1][8] == 'f', false);

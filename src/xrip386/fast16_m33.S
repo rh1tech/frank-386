@@ -1077,8 +1077,6 @@ fast16_run:
     bic     r3, r3, #1
     cmp     r3, #0xA8 - 0xA4
     beq     .Lfallback
-    movs    r3, #0
-    strb    r3, [r6, #S_FLAGSOP]
     mov     r0, r2
     cmp     r12, #0xF3
     ite     eq
@@ -1093,20 +1091,15 @@ fast16_run:
     adds    r1, r1, r2
     movs    r2, #0
     strd    r1, r2, [RS, #S_LEFT]
-3:  b       .Lstring_flags
+3:  b       .Lstring_done
 .Lo_string:                     /* CMPS, SCAS */
-    movs    r3, #0
-    strb    r3, [r6, #S_FLAGSOP]
     mov     r0, r2
     movs    r1, #0
     mov     r2, r9
     movs    r3, #1
     bl      f16_string
-.Lstring_flags:                 /* CMPS and SCAS left lazy flags */
-    ldrb    r0, [r6, #S_FLAGSOP]
-    cbz     r0, 1f
-    bl      .Lflags_in
-1:  add     lr, r7, #T_EA
+.Lstring_done:
+    add     lr, r7, #T_EA
     NEXT
 
 /* ---- ModR/M ---- */
@@ -4269,7 +4262,8 @@ f16p_datas:
     pop     {r0-r3, r12, lr}
     beq     f16j_step
     bx      lr
-/* REP MOVS, REP STOS: r12 = the opcode | IP << 16, r0 = the source segment */
+/* REP MOVS, REP STOS, CMPS, SCAS: r12 = the opcode | (1 REP, 2 REPNE) << 8 |
+ * IP << 16, r0 = the source segment */
     FN      f16j_string
     push    {r1-r3, r12, lr}
     ldr     lr, [r9, #S_CPU]
@@ -4287,7 +4281,7 @@ f16p_datas:
     str     r3, [r9, #S_ES]
 3:  mov     r2, r0
     uxtb    r0, r12
-    movs    r1, #1
+    ubfx    r1, r12, #8, #2
     mov     r3, #256
     bl      f16_string
     ldr     lr, [r9, #S_CPU]

@@ -311,6 +311,100 @@ static inline __attribute__((always_inline)) void f16_fill(uint8_t *d, uint32_t 
 }
 static __attribute__((noinline)) void f16_note_high(uint32_t address, uint32_t bytes) { JIT32_NOTE(address, bytes); }
 #endif
+/* CMPS and SCAS, one by one: downwards, over the end of a segment, not in
+ * plain memory. How many are done; v: the last two values. */
+#if defined(NO_PAGING)
+static __attribute__((noinline))        /* (in flash: it is rare) */
+#else
+static inline
+#endif
+uint32_t f16_compare_each(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32_t n, uint32_t v[2])
+{
+    CPU *const c = active_cpu;
+#define active_cpu c
+    const uint32_t size = 1u + (opcode & 1u), es = ES_BASE;
+    const bool both = (opcode & 0xFEu) == 0xA6u;
+    const int32_t step = df ? -(int32_t)size : (int32_t)size;
+    uint32_t si = XRIP_SI, di = XRIP_DI, done = 0;
+    bool stop = false;
+    while (done < n && !stop) {
+        ++done;
+        if (both) {
+            v[0] = size == 1u ? mem_read8(src_base + si) : mem_read16(src_base + si);
+            si = (uint16_t)(si + step);
+        }
+        v[1] = size == 1u ? mem_read8(es + di) : mem_read16(es + di);
+        di = (uint16_t)(di + step);
+        stop = rep && (rep == 1u ? v[0] != v[1] : v[0] == v[1]);
+    }
+    XRIP_SI = (uint16_t)si;
+    XRIP_DI = (uint16_t)di;
+    return stop ? done | 0x80000000u : done;
+#undef active_cpu
+}
+/* CMPS and SCAS, the same way as f16_string() (strlen(), strcmp(), memchr() of a program).
+ * The flags are left as those of a CMP of fast16 are. */
+static __attribute__((noinline)) bool F16_CODE(f16_compare)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32_t max)
+{
+    CPU *const c = active_cpu;
+#define active_cpu c
+    const uint32_t size = 1u + (opcode & 1u);
+    const bool both = (opcode & 0xFEu) == 0xA6u;
+    const uint32_t count = rep ? XRIP_CX : 1u;
+    const uint32_t n = count < max ? count : max;
+    uint32_t done = 0;
+    uint32_t a = size == 1u ? XRIP_AL : XRIP_AX, b = 0;
+    bool stop = false;
+#if defined(NO_PAGING)
+    if (n > 1u && !df) {                /* up to the end of a segment, in memory that is read directly */
+        const uint32_t es = ES_BASE, si = XRIP_SI, di = XRIP_DI;
+        uint32_t last = both && si > di ? si : di;
+        last = (0x10000u - last) / size;
+        if (last > n) last = n;
+        const uint8_t *const q = f16_direct(es + di, last * size) ? fast_memory + es + di : NULL;
+        const uint8_t *const p = !both ? q : f16_direct(src_base + si, last * size) ? fast_memory + src_base + si : NULL;
+        if (p && q) {
+            const bool equal = rep != 1u;       /* what ends it */
+            while (done < last && !stop) {
+                if (size == 2u) {
+                    b = *(const uint16_t *)(const void *)(q + 2u * done);
+                    if (both) a = *(const uint16_t *)(const void *)(p + 2u * done);
+                } else {
+                    b = q[done];
+                    if (both) a = p[done];
+                }
+                ++done;
+                stop = (a == b) == equal;
+            }
+            if (both) XRIP_SI = (uint16_t)(si + done * size);
+            XRIP_DI = (uint16_t)(di + done * size);
+        }
+    }
+    if (!done)
+#endif
+    {
+        uint32_t v[2] = { a, b };
+        done = f16_compare_each(opcode, rep, src_base, n, v);
+        a = v[0];
+        b = v[1];
+        stop = done >> 31;
+        done &= 0x7FFFFFFFu;
+    }
+    a <<= 32u - size * 8u;
+    b <<= 32u - size * 8u;
+    const uint32_t r = a - b;
+    f16_state_t *const f = &F16_STATE;
+    f->result = r;
+    f->nz = (r & 0x80000000u) | (uint32_t)!r << 30 | (uint32_t)(a < b) << 29 | ((a ^ b) & (a ^ r)) >> 31 << 28 | (size == 1u);
+    f->dst = a;
+    f->src = b;
+    if (rep)
+        XRIP_CX = (uint16_t)(count - done);
+    F16_WRITTEN();
+    return stop || count == done;
+#undef active_cpu
+}
+
 bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32_t max)
 {
     CPU *const c = active_cpu;
@@ -320,6 +414,7 @@ bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32
     uint32_t count = rep ? XRIP_CX : 1u;
     if (!count)
         return true;
+    if ((kind | 8u) == 0xAEu) return f16_compare(opcode, rep, src_base, max);
     const uint32_t es = ES_BASE;
     const int32_t step = df ? -(int32_t)size : (int32_t)size;
     uint32_t si = XRIP_SI, di = XRIP_DI;
@@ -397,10 +492,7 @@ bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32
 #endif
 #endif
 
-    bool stop = false;
-    uint32_t a = 0, b = 0, done = 0;
-    while (done < n && !stop) {
-        ++done;
+    for (uint32_t k = 0; k < n; ++k) {
         switch (kind) {
             case 0xA4:
                 if (size == 1u) mem_write8(es + di, mem_read8(src_base + si));
@@ -413,32 +505,19 @@ bool F16_CODE(f16_string)(uint8_t opcode, uint8_t rep, uint32_t src_base, uint32
                 else mem_write16(es + di, XRIP_AX);
                 di = (uint16_t)(di + step);
                 break;
-            case 0xAC:
+            default:                    /* LODS */
                 if (size == 1u) XRIP_AL = mem_read8(src_base + si);
                 else XRIP_AX = mem_read16(src_base + si);
                 si = (uint16_t)(si + step);
                 break;
-            default:
-                if (kind == 0xA6) {
-                    a = size == 1u ? mem_read8(src_base + si) : mem_read16(src_base + si);
-                    si = (uint16_t)(si + step);
-                } else {
-                    a = size == 1u ? XRIP_AL : XRIP_AX;
-                }
-                b = size == 1u ? mem_read8(es + di) : mem_read16(es + di);
-                di = (uint16_t)(di + step);
-                stop = rep && (rep == 1u ? a != b : a == b);
-                break;
         }
     }
-    if (kind == 0xA6 || kind == 0xAE)
-        sub_flags((uint8_t)(size * 8u), a, b);
     XRIP_SI = (uint16_t)si;
     XRIP_DI = (uint16_t)di;
     if (rep)
-        XRIP_CX = (uint16_t)(count - done);
+        XRIP_CX = (uint16_t)(count - n);
     F16_WRITTEN();
-    return stop || count == done;
+    return count == n;
 #undef active_cpu
 }
 
