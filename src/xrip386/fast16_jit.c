@@ -338,6 +338,7 @@ static uint32_t selector_of(unsigned i)
 #define HOT (max_traces > JIT16_TRACES ? JIT16_BIG_HOT : JIT16_HOT)
 #define PERIOD (max_traces > JIT16_TRACES ? JIT16_BIG_PERIOD : JIT16_PERIOD)
 #define BATCH (max_traces > JIT16_TRACES ? JIT32_BATCH : JIT16_BATCH)
+#define KNOWS_FULL true          /* (fast32 has more room, and hardly a refusal) */
 
 #define HEAD 4u
 #define STATS jit16_stats

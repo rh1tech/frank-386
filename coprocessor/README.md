@@ -1017,8 +1017,13 @@ was reported in the captured benchmark round.
   turns by the clock (docs/FDOS-JIT-architecture.md, 81.2). On a board, before
   and after: API calls 16484 and 59148/s, messages 2679 and 9829, boxes 1005
   and 2802, texts 1027 and 2174, bitmaps 586 and 973, sieve 126 and 518.
-- [ ] Try on a board: 32-bit instructions (66h) in fast16's traces (81.3).
-  OWSPEED's regs32 before: 0.80 MIPS; by the model 0.72, then 14.
+- [x] 32-bit instructions (66h) in fast16's traces (81.3). OWSPEED's regs32
+  on a board, before and after: 0.80 and 51.6 MIPS.
+- [x] No recording of traces that cannot have room (81.4). OWSPEED's Code
+  32 KB on a board: from 5.6 to 12.4 MIPS from run to run before, 15.7 after.
+- [ ] Traces of 16-bit protected mode: no more than 256, and OWSPEED's Code
+  32 KB leaves 8 of 36 KB of their SRAM free then. A recording costs some
+  300 thousand clocks for 48 instructions, by the model mostly cache misses.
 - [ ] Win16 code's x87 instructions go through fpu.c one by one, some 535
   clocks each: OWSPEED's FPU test 0.46 MFLOPS.
 - [ ] A busy program's menu bar, scroll bars and MDI child windows still
