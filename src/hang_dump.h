@@ -2,13 +2,15 @@
  * window): where the guest is, appended to <SD_DATA_DIR>/hang.log. For a
  * program that hangs: what it executes, whether interrupts can reach it.
  * The request comes from the keyboard code; the samples and the file are
- * made by hang_dump_poll(), between CPU slices. */
+ * made by hang_dump_poll(), between CPU slices.
+ * Ctrl+Alt+Del does the same and then restarts the board. */
 #ifndef HANG_DUMP_H
 #define HANG_DUMP_H
 #include <stdbool.h>
 #include <stdint.h>
 
 void hang_dump_request(void);
+bool hang_dump_and_restart(void);   /* false: the caller restarts it (asked twice) */
 void hang_dump_poll(void);
 
 /* The CPU's hidden state (xrip386/murm_adapter.inl) */

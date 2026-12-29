@@ -889,7 +889,7 @@ if(FAST16 AND NO_PAGING)
         # A start that stops before there is a picture: the next one shows where
         target_compile_definitions(${BUILD_NAME} PRIVATE BOOT_WATCH=1)
         target_sources(${BUILD_NAME} PRIVATE src/boot_watch.c)
-        target_link_options(${BUILD_NAME} PRIVATE -Wl,--wrap=panic)
+        target_link_options(${BUILD_NAME} PRIVATE -Wl,--wrap=panic,--wrap=watchdog_reboot)
     endif()
 else()
     if(XLAT AND NOT XRIP_SRAM)

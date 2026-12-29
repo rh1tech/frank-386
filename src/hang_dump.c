@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <hardware/watchdog.h>
 #include <pico/time.h>
 #include "ff.h"
 #include "board_config.h"
@@ -11,6 +12,7 @@
 #include "pc.h"
 #include "i8254.h"
 #include "fdos/xlat/xlat.h"
+#include "boot_watch.h"
 
 extern PC *pc;
 
@@ -18,10 +20,18 @@ extern PC *pc;
 
 typedef struct { uint16_t cs, ip; uint32_t linear, us; uint8_t flags; } sample_t;
 static struct { FIL file; sample_t s[SAMPLES]; } *work;
-static volatile bool requested;
+static volatile bool requested, restarts;
 static unsigned taken;
 
+#define RESTART_MS 3000u            /* not longer, whatever the card does */
+
 void hang_dump_request(void) { requested = true; }
+bool hang_dump_and_restart(void)
+{
+    if (restarts) return false;
+    watchdog_reboot(0, 0, RESTART_MS);
+    return requested = restarts = true;
+}
 
 static void line(const char *format, ...)
 {
@@ -51,8 +61,8 @@ static void dump(void)
     uint8_t irr[2], isr[2], imr[2];
     i8259_debug_state(pc->pic, irr, isr, imr);
 
-    line("== hang.log, up %lu ms, " __DATE__ " " __TIME__ ", policy %u\r\n",
-         (unsigned long)(time_us_64() / 1000u), xlat_policy);
+    line("== hang.log, up %lu ms, " __DATE__ " " __TIME__ ", policy %u%s\r\n",
+         (unsigned long)(time_us_64() / 1000u), xlat_policy, restarts ? ", Ctrl+Alt+Del" : "");
     for (unsigned k = 0; k < 8u; ++k) line("%s=%08lX ", names[k], (unsigned long)d.gpr[k]);
     line("\r\nCS:IP=%04X:%04lX SS=%04X DS=%04X ES=%04X FS=%04X GS=%04X EFLAGS=%05lX IF=%u DF=%u TF=%u\r\n",
          d.seg[1], (unsigned long)d.ip, d.seg[2], d.seg[3], d.seg[0], d.seg[4], d.seg[5],
@@ -64,6 +74,9 @@ static void dump(void)
          isr[1], imr[0], imr[1], pit_get_mode(pc->pit, 0), pit_get_initial_count(pc->pit, 0));
     line("BDA mode=%02X ticks=%08lX kbd=%04X/%04X\r\n", pload8(0x449), (unsigned long)pload32(0x46C),
          pload16(0x41A), pload16(0x41C));
+#if BOOT_WATCH
+    line("the mixer of core 1 is late by %ld us\r\n", (long)boot_watch_detail(BOOT_SOUND));
+#endif
 #if FAST16_STATS
     line("fast32 %lu ms %lu Kinsn\r\n", (unsigned long)(fast16_stats.fast32_us / 1000u),
          (unsigned long)(fast16_stats.fast32_insns / 1000u));
@@ -102,7 +115,11 @@ void hang_dump_poll(void)
     if (!work) {
         work = malloc(sizeof(*work));
         taken = 0;
-        if (!work) { requested = false; return; }
+        if (!work) {
+            if (restarts) watchdog_reboot(0, 0, 0);
+            requested = false;
+            return;
+        }
     }
     if (taken < SAMPLES) {
         xrip_debug_t d;
@@ -115,6 +132,7 @@ void hang_dump_poll(void)
         dump();
         f_close(&work->file);
     }
+    if (restarts) watchdog_reboot(0, 0, 0);
     free(work);
     work = NULL;
     requested = false;

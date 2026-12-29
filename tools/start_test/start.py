@@ -56,8 +56,8 @@ options = options.parse_args()
 elf, prefix = options.elf, options.prefix
 config = open(options.config, 'rb').read() if options.config else CONFIG
 commands = options.run.split(';') if options.run else []
-keys = [(float(at) + late, int(code), down) for at, code in (k.split(':') for k in options.keys.split(','))
-        for late, down in ((0, 1), (0.1, 0))] if options.keys else []
+keys = sorted([(float(at) + late, int(code), down) for at, code in (k.split(':') for k in options.keys.split(','))
+        for late, down in ((0, 1), (0.1, 0))]) if options.keys else []
 image = open(elf, 'rb').read()
 def run(*command): return subprocess.run(command, capture_output=True, text=True, check=True).stdout.splitlines()
 
@@ -315,7 +315,9 @@ def key():                                              # ps2kbd_get_key(&down, 
     uc.mem_write(reg(R0), struct.pack('<i', down)); uc.mem_write(reg(R1), struct.pack('<i', code))
     give(1)
 at_function('ps2kbd_get_key', key)
-for name in 'hard_reboot', 'watchdog_reboot': at_function(name, lambda name=name: fails('%s: %s' % (name, callers())))
+def restart():                                          # watchdog_reboot(pc, sp, ms); Ctrl+Alt+Del: first in some seconds, then at once
+    if not reg(R2): fails('restart: ' + callers())
+at_function('watchdog_reboot', restart)
 
 asked, watched = [0], True
 def watch(name, bytes_asked):                           # malloc() and what it returns

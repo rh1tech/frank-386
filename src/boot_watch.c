@@ -170,6 +170,16 @@ void boot_watch_end(void)
     led(false);
 }
 
+/* A restart that was asked for (Ctrl+Alt+Del, the settings) is no start that
+ * stopped. The linker sends every call here, as those of panic(). */
+void __real_watchdog_reboot(uint32_t pc, uint32_t sp, uint32_t delay_ms);
+void __wrap_watchdog_reboot(uint32_t pc, uint32_t sp, uint32_t delay_ms);
+void __wrap_watchdog_reboot(uint32_t pc, uint32_t sp, uint32_t delay_ms)
+{
+    boot_watch_end();
+    __real_watchdog_reboot(pc, sp, delay_ms);
+}
+
 bool boot_watch_failed(char what[56], char how[56])
 {
     static const char *const step_text[BOOT_STEPS] = {

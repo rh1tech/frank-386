@@ -864,6 +864,10 @@ static bool process_keycode_impl(int is_down, int keycode, bool hotkey_release) 
 
     if (is_down && keycode == HOST_KEY_DELETE &&
         ctrl_key_pressed && alt_key_pressed) {
+#if FAST16_STATS
+        /* first where the program was, to hang.log */
+        if (pc && !pc->paused && hang_dump_and_restart()) return false;
+#endif
         hard_reboot();
     }
 
