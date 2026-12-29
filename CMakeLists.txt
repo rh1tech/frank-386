@@ -143,6 +143,12 @@ else()
 endif()
 message(STATUS "frank-386 version: ${FIRMWARE_VERSION}")
 
+# TinyUSB from frank-sdk (its VENDORED.md): the Pico SDK's own host driver panics
+# on a USB error, and goes deaf to a device after one lost ACK. The host on
+# PIO-USB (Z2) has another driver, and stays with the SDK's.
+if(NOT PIO_USB_ENABLED)
+    set(PICO_TINYUSB_PATH ${CMAKE_CURRENT_LIST_DIR}/drivers/tinyusb)
+endif()
 pico_sdk_init()
 
 #=============================================================================

@@ -504,7 +504,7 @@ static void poll_keyboard(void) {
         if (ps2_mouse_get_state(&dx, &dy, &dz, &buttons)) {
             if (pc->mouse) {
                 static MouseScaleState mouse_scale = { .setting = -1 };
-                int16_t my = config_get_mouse_invert_y() ? -dy : dy;
+                int16_t my = config_get_mouse_invert_y() ? dy : -dy;   /* PS/2: up is +, ps2_mouse_event wants the screen's */
                 mouse_scale_delta(&mouse_scale, &dx, &my);
                 ps2_mouse_event(pc->mouse, dx, my, dz, buttons);
             }
