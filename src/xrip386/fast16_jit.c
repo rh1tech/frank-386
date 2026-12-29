@@ -91,8 +91,8 @@ static void insn_flags(const x86_insn_t *in, unsigned *def, unsigned *use)
             d = in->sub < 4 ? F_C | F_O : F_ALL;
         break;
     case XO_MULDIV:
-        if (in->sub == 4) d = F_ALL;
-        else if (in->sub == 5 || in->sub == MULDIV_IMUL3) d = F_C | F_O;
+        if (in->sub == 4 && in->size != 32) d = F_ALL;
+        else if (in->sub == 4 || in->sub == 5 || in->sub >= MULDIV_IMUL3) d = F_C | F_O;
 #if defined(JIT16_EXACT) || defined(JIT16_FRAMES)       /* tools/fast16_test */
         else u = F_ALL;         /* #DE stores them */
 #endif
@@ -129,7 +129,7 @@ static unsigned flags_read_at(uint32_t base, uint32_t ip, unsigned depth)
     unsigned open = F_ALL, live = 0;
     for (unsigned n = 0; n < 12u; ++n) {
         x86_insn_t in;
-        if (ip > 0xFC00u || !code_there(base + ip) || !x86_decode(fast_memory + base + ip, (uint16_t)ip, &in))
+        if (ip > 0xFC00u || !code_there(base + ip) || !x86_decode_wide(fast_memory + base + ip, (uint16_t)ip, &in))
             break;
         unsigned d, u;
         insn_flags(&in, &d, &u);
@@ -238,13 +238,16 @@ typedef struct {
     uint8_t cond, kind, size, i, reg, mem_direct, mem_rm;
     uint8_t advance;            /* S_STORE: these registers, before it */
     uint8_t host;               /* back there: HOST_*, */
-    bool frame, no_es;          /* lr = SS:BP, r0 = 0 for ES, */
+    uint8_t lr;                 /* T.lr, */
+    bool no_es;                 /* r0 = 0 for ES, */
     uint32_t cs;                /* and S_CS */
     value_t value;
+    uint32_t wide;              /* V_WIDE_IMM */
 } stub_t;
 enum { L_ADD, L_SUB, L_LOGIC, L_TEST, L_INC, L_DEC };
 typedef struct { uint8_t op, size; bool undo; x86_opd_t a, b; } late_t;
 enum { HOST_NONE, HOST_SUB, HOST_ADD };     /* the host's flags are x86's; C inverted or not */
+enum { LR_NONE, LR_FRAME, LR_CPU };         /* lr = SS:BP; the CPU's registers (fast16_wide.inl) */
 enum { R0_NONE, R0_ES, R0_SEGMENT };        /* r0 = S_ESH, not 0; or a segment (R0_SEGMENT + it) + r0_disp */
 /* (one that needs more is not translated) */
 #define SITES_MAX (JIT16_MAX * 3u)
@@ -262,7 +265,7 @@ struct translation {
     uint8_t late;               /* X_IP exits: this operation's flags (late_t, + 1) */
     bool quiet;                 /* the host's flags must stay */
     bool marks;                 /* KIND_MARKS */
-    bool frame;                 /* lr = SS:BP */
+    uint8_t lr;                 /* LR_* */
     bool es;                    /* S_ESH is not 0 */
     uint8_t r0;                 /* R0_* */
     uint16_t r0_disp;
@@ -484,7 +487,7 @@ static void mark(uint32_t lo, uint32_t hi)
 #if FAST32
     if (prot) { mark_protected(lo, hi); return; }
 #endif
-    for (uint32_t b = lo >> XLAT_CODE_BLOCK_SHIFT; b <= (hi - 1u) >> XLAT_CODE_BLOCK_SHIFT; ++b)
+    for (uint32_t b = (lo > 3u ? lo - 3u : 0u) >> XLAT_CODE_BLOCK_SHIFT; b <= (hi - 1u) >> XLAT_CODE_BLOCK_SHIFT; ++b)
         xlat_code_map[b >> 3] |= (uint8_t)(1u << (b & 7u));
     jit16_marked(lo, hi);
 }
@@ -520,6 +523,10 @@ static bool inlines(uint32_t base, uint32_t ip)
     rec.through = rec.n + t->body;
     return true;
 }
+/* fast16_wide.inl */
+static bool is_wide(const x86_insn_t *in) { return in->size == 32 || (in->op == XO_MISC && in->local); }
+static bool wide_ok(const x86_insn_t *in);
+/* 0: no. 1: fast16 runs it, 2: XRIP does. */
 unsigned jit16_record_insn(uint32_t base, uint32_t ip)
 {
     x86_insn_t *const in = &rec.in[rec.n];
@@ -537,21 +544,22 @@ unsigned jit16_record_insn(uint32_t base, uint32_t ip)
         rec.refused = false;
         mark(base + ip, base + ip + in->len);
         rec.on = true;
-        return 1;
+        return is_wide(in) && wide_ok(in) ? 2 : 1;
     }
 #endif
     unsigned how = 1;
     if (ip >= 0x10000u - JIT16_WINDOW || base + ip >= LIMIT8 - JIT16_WINDOW ||
-        !x86_decode(fast_memory + base + ip, (uint16_t)ip, in) || in->pad || in->size == 32 || in->op == XO_FPU)
+        !x86_decode_wide(fast_memory + base + ip, (uint16_t)ip, in) || in->pad || in->op == XO_FPU)
         return 0;
+    if (is_wide(in)) {
+        if (!wide_ok(in)) return 0;
+        how = 2;
+    }
     switch (in->op) {
     case XO_LOOPCC: return 0;
     case XO_MISC:
         if (in->sub == MISC_STD) return 0;
-        if (in->sub == MISC_MOVZX || in->sub == MISC_MOVSX) {
-            if (in->local) return 0;
-            how = 2;
-        }
+        if (in->sub == MISC_MOVZX || in->sub == MISC_MOVSX) how = 2;
         break;
     default: break;
     }
@@ -615,7 +623,7 @@ static void call_out(void (*to)(void), bool link)
     if (T.n_calls >= CALLS) { T.failed = true; return; }
     T.call[T.n_calls++] = (call_t){ (uint16_t)E->pos, link, (uint32_t)(uintptr_t)to };
     arm_e32(E, 0xBF00, 0xBF00);
-    T.frame = false;
+    T.lr = LR_NONE;
     T.r0 = R0_NONE;
 }
 /* The call before may leave the trace: next instruction, how many are left. */
@@ -691,7 +699,7 @@ static void wrote(unsigned g, bool high)        /* g has a new value */
 {
     T.high = (uint8_t)(high ? T.high | BIT(g) : T.high & ~BIT(g));
     T.zero8 &= (uint8_t)~BIT(g);
-    if (g == BP) T.frame = false;
+    if (g == BP && T.lr == LR_FRAME) T.lr = LR_NONE;
 }
 static void clean(unsigned g)
 {
@@ -760,11 +768,11 @@ static void check_sp(void)
 static bool sp_far(uint32_t k) { return S16(k) > SP_CHECKED || S16(k) < -SP_CHECKED; }
 static void frame(void)                         /* lr = SS:BP */
 {
-    if (T.frame) return;
+    if (T.lr == LR_FRAME) return;
     state(LS_LDR, A_LR, S_SSH);
     if (T.high & BIT(BP)) uxtah(A_LR, A_LR, A_R5);
     else arm_dp_reg(E, DP_ADD, 0, A_LR, A_LR, A_R5, SH_LSL, 0);
-    T.frame = true;
+    T.lr = LR_FRAME;
 }
 static void sync_cs(uint32_t cs)        /* (state_of()) */
 {
@@ -794,7 +802,7 @@ static void access(int kind, int t, ea_t m)
     else ls(kind, t, m.base, m.disp);
 }
 #define LD(size) ((size) == 8 ? LS_LDRB : (size) == 16 ? LS_LDRH : LS_LDR)
-#define STO(size) ((size) == 8 ? LS_STRB : LS_STRH)
+#define STO(size) ((size) == 8 ? LS_STRB : (size) == 16 ? LS_STRH : LS_STR)
 
 /* [BP + disp] of a stack frame: from lr. A frame does not wrap around 64K. */
 static bool in_frame(const x86_insn_t *in)
@@ -841,7 +849,7 @@ static void rejoin(stub_t *s)
 {
     if (!s) return;
     s->back = (uint16_t)E->pos;
-    s->frame = T.frame;
+    s->lr = T.lr;
     s->host = T.host;
     s->no_es = T.r0 == R0_ES;
     s->cs = T.cs;
@@ -950,8 +958,8 @@ static void load(const x86_insn_t *in, unsigned size, int t)
 /* A register that neither r12 nor the address is; r0 or lr is lost */
 static int other(ea_t m)
 {
-    if (m.base == A_LR || (T.frame && m.base != A_R0 && m.index != A_R0)) { T.r0 = R0_NONE; return A_R0; }
-    T.frame = false;
+    if (m.base == A_LR || (T.lr && m.base != A_R0 && m.index != A_R0)) { T.r0 = R0_NONE; return A_R0; }
+    T.lr = LR_NONE;
     return A_LR;
 }
 
@@ -1166,7 +1174,7 @@ static void alu_plain(const x86_insn_t *in)
             }
         }
         if (!logic) wrote(g, true);
-        else if (g == BP) T.frame = false;
+        else if (g == BP && T.lr == LR_FRAME) T.lr = LR_NONE;
         return;
     }
     if (in->b.kind == OPD_IMM) {
@@ -1297,7 +1305,7 @@ static void carry_op(const x86_insn_t *in)      /* ADC, SBB */
         if (sbb) arm_lsl(E, A_R0, a, s);
         else {
             const int low = size == 8 && a == A_R0 ? A_LR : A_R0;
-            if (low == A_LR) T.frame = false;
+            if (low == A_LR) T.lr = LR_NONE;
             arm_mov32(E, low, (1u << s) - 1u);
             arm_dp_reg(E, DP_ORR, 0, A_R0, low, a, SH_LSL, s);
         }
@@ -1425,12 +1433,12 @@ static void alu(const x86_insn_t *in)
             if (is_imm && arm_dp_imm(E, DP_AND, 0, A_R0, A_R0, imm << s)) {}
             else if (is_imm) {
                 const int t = in->a.kind == OPD_MEM ? A_LR : A_R12;
-                if (t == A_LR) T.frame = false;
+                if (t == A_LR) T.lr = LR_NONE;
                 arm_mov32(E, t, imm << s);
                 arm_dp_reg(E, DP_AND, 0, A_R0, A_R0, t, SH_LSL, 0);
             } else {
                 int b, t = in->a.kind == OPD_MEM ? A_LR : A_R12;
-                if (in->b.kind == OPD_REG && (size == 8 ? in->b.reg >= 4u : in->b.reg == SP) && t == A_LR) T.frame = false;
+                if (in->b.kind == OPD_REG && (size == 8 ? in->b.reg >= 4u : in->b.reg == SP) && t == A_LR) T.lr = LR_NONE;
                 b = size == 8 ? low8(in->b.reg, t) : low16(in->b.reg, t);
                 arm_dp_reg(E, DP_AND, 0, A_R0, A_R0, b, SH_LSL, s);
             }
@@ -1483,14 +1491,14 @@ static void alu(const x86_insn_t *in)
         const int t = in->a.kind == OPD_MEM ? A_LR : A_R12, d = writes ? A_R0 : A_PC;
         if (is_imm) {
             if (!arm_dp_imm(E, sub ? DP_SUB : DP_ADD, 1, d, A_R0, imm << s)) {
-                if (t == A_LR) T.frame = false;
+                if (t == A_LR) T.lr = LR_NONE;
                 arm_mov32(E, t, imm << s);
                 arm_dp_reg(E, sub ? DP_SUB : DP_ADD, 1, d, A_R0, t, SH_LSL, 0);
             }
         } else {
             int b = A_R12;
             if (in->b.kind == OPD_REG) {
-                if (t == A_LR && (size == 8 ? in->b.reg >= 4u : in->b.reg == SP)) T.frame = false;
+                if (t == A_LR && (size == 8 ? in->b.reg >= 4u : in->b.reg == SP)) T.lr = LR_NONE;
                 b = size == 8 ? low8(in->b.reg, t) : low16(in->b.reg, t);
             }
             arm_dp_reg(E, sub ? DP_SUB : DP_ADD, 1, d, A_R0, b, SH_LSL, s);
@@ -1839,7 +1847,7 @@ static void mul_div(const x86_insn_t *in)
         arm_dp_reg(E, DP_SUB, 1, A_PC, reg_of[AX], b, SH_LSL, 8);
         leave_if(C_CS, X_AGAIN, in->ip);
         arm_udiv(E, A_R0, reg_of[AX], b);
-        T.frame = false;
+        T.lr = LR_NONE;
         arm_mls(E, A_LR, A_R0, b, reg_of[AX]);
         arm_dp_reg(E, DP_ORR, 0, reg_of[AX], A_R0, A_LR, SH_LSL, 8);
         wrote(AX, false);
@@ -1851,7 +1859,7 @@ static void mul_div(const x86_insn_t *in)
         const int b = is_mem ? A_R12 : zext16(in->b.reg, A_R12), q = b == A_R12 ? A_LR : A_R12;
         arm_dp_reg(E, DP_SUB, 1, A_PC, reg_of[DX], b, SH_LSL, 0);
         leave_if(C_CS, X_AGAIN, in->ip);
-        if (q == A_LR) T.frame = false;
+        if (q == A_LR) T.lr = LR_NONE;
         arm_dp_reg(E, DP_ORR, 0, A_R0, reg_of[AX], reg_of[DX], SH_LSL, 16);
         arm_udiv(E, q, A_R0, b);
         arm_mls(E, reg_of[DX], q, b, A_R0);
@@ -1864,7 +1872,7 @@ static void mul_div(const x86_insn_t *in)
     sext(A_R12, is_mem ? A_R12 : reg_of[in->b.reg], 16);
     arm_dp_imm(E, DP_SUB, 1, A_PC, A_R12, 0);
     leave_if(C_EQ, X_AGAIN, in->ip);
-    T.frame = false;
+    T.lr = LR_NONE;
     arm_dp_reg(E, DP_ORR, 0, A_R0, reg_of[AX], reg_of[DX], SH_LSL, 16);
     arm_sdiv(E, A_LR, A_R0, A_R12);
     arm_dp_imm(E, DP_ADD, 0, A_LR, A_LR, 0x8000u);      /* from -8000h to 7FFFh? */
@@ -1985,7 +1993,7 @@ static void jcc(const x86_insn_t *in)
     int cond;       /* of the x86 condition */
     if ((cc >> 1) == 5) {
         T.host = HOST_NONE;
-        T.frame = false;
+        T.lr = LR_NONE;
         state(LS_LDR, A_R12, S_RES);
         state(LS_LDRB, A_LR, S_NZ);
         /* the low byte of the result, its parity in bit 0 */
@@ -2076,7 +2084,7 @@ static int byte_of(unsigned r, int t) { return r < 4u ? reg_of[r] : zext8(r, t);
 static void leave_frame(void)           /* MOV SP, BP; POP BP */
 {
     int at = A_LR;
-    if (!T.frame) {
+    if (T.lr != LR_FRAME) {
         at = A_R12;
         state(LS_LDR, at, S_SSH);
         uxtah(at, at, A_R5);
@@ -2149,7 +2157,7 @@ static void move(const x86_insn_t *in)
             low16(SP, d);               /* (SP = 0 is 10000h) */
             wrote(r, true);
 #ifndef JIT16_EXACT
-            if (r == BP) { arm_mov(E, A_LR, STACK); T.frame = true; }
+            if (r == BP) { arm_mov(E, A_LR, STACK); T.lr = LR_FRAME; }
 #endif
             return;
         }
@@ -2231,7 +2239,7 @@ static void stack_op(const x86_insn_t *in)
         wrote(BP, true);
 #ifndef JIT16_EXACT
         arm_mov(E, A_LR, STACK);
-        T.frame = true;
+        T.lr = LR_FRAME;
 #endif
         if (in->b.imm) add_to(STACK, STACK, 0u - in->b.imm);
         if (sp_far(0u - in->b.imm) || in->b.imm > 0x7FFFu) check_sp();
@@ -2249,6 +2257,8 @@ static void stack_op(const x86_insn_t *in)
     }
 }
 
+#include "fast16_wide.inl"
+
 static void translate_insn(void)
 {
     const x86_insn_t *const in = &rec.in[T.i];
@@ -2257,7 +2267,8 @@ static void translate_insn(void)
     T.host = HOST_NONE;
     T.carry = false;
     const uint32_t fall = (uint16_t)(in->ip + in->len);
-    if (!memory_ok(in, T.i) || (prot && (in->size == 32 || (in->op == XO_MISC && in->local)))) { step(); return; }
+    if (!memory_ok(in, T.i)) { step(); return; }
+    if (is_wide(in)) { wide_insn(in); return; }
     switch (in->op) {
     case XO_ALU: alu(in); break;
     case XO_INCDEC: inc_dec(in); break;
@@ -2543,6 +2554,7 @@ static void emit_stub(const stub_t *s)
         mov(s->reg, A_R12);
         break;
     case S_STORE: case S_MARKED:
+        if (s->size == 32) { wide_stub(s, &m, write[1]); break; }
         mov(A_R12, value_in(s->value, A_R12));
         if (s->kind == S_STORE) offset_sum(A_R0, &m);
         for (unsigned g = SI; g <= DI; ++g) if (s->advance & BIT(g)) arm_dp_imm(E, DP_ADD, 1, reg_of[g], reg_of[g], s->size / 8u);
@@ -2562,7 +2574,8 @@ static void emit_stub(const stub_t *s)
         if (s->host == HOST_SUB) arm_dp_imm(E, DP_EOR, 0, A_R12, A_R12, 0x20000000u);
         msr(A_R12);
     }
-    if (s->frame) {
+    if (s->lr == LR_CPU) state(LS_LDR, A_LR, S_CPU);
+    if (s->lr == LR_FRAME) {
         state(LS_LDR, A_LR, S_SSH);
         uxtah(A_LR, A_LR, A_R5);
     }

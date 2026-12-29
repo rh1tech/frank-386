@@ -51,7 +51,7 @@ static bool decode_modrm(const uint8_t *code, unsigned *pos, int seg_override,
     return true;
 }
 
-static bool decode_one(const uint8_t *code, uint16_t ip, x86_insn_t *in);
+static bool decode_one(const uint8_t *code, uint16_t ip, x86_insn_t *in, bool more);
 
 /* x87 code of compilers with emulator fix-ups has NOP / FWAIT bytes before
  * the ESC opcode (90 D9 .., 9B D9 .., 90 9B ..; a segment override may come
@@ -71,7 +71,7 @@ bool x86_decode(const uint8_t *code, uint16_t ip, x86_insn_t *in)
     if (q && (uint32_t)ip + q <= 0xffffu) {
         const uint8_t p = code[q];
         const uint8_t esc = (p == 0x26 || p == 0x2e || p == 0x36 || p == 0x3e) ? code[q + 1] : p;
-        if (esc >= 0xd8 && esc <= 0xdf && decode_one(code + q, (uint16_t)(ip + q), in) &&
+        if (esc >= 0xd8 && esc <= 0xdf && decode_one(code + q, (uint16_t)(ip + q), in, false) &&
             in->op == XO_FPU && in->len + q <= 15) {
             in->ip = ip;
             in->len = (uint8_t)(in->len + q);
@@ -84,14 +84,24 @@ bool x86_decode(const uint8_t *code, uint16_t ip, x86_insn_t *in)
         unsigned w = 0;
         while (w < q && code[w] != 0x9b)
             ++w;
-        if (wait && q >= 2 && decode_one(code + w, (uint16_t)(ip + w), in)) {
+        if (wait && q >= 2 && decode_one(code + w, (uint16_t)(ip + w), in, false)) {
             in->ip = ip;
             in->len = (uint8_t)q;
             in->pad = (uint8_t)q;
             return true;
         }
     }
-    return decode_one(code, ip, in);
+    return decode_one(code, ip, in, false);
+}
+
+/* The same, and more behind 66h, for fast16's traces: ADC, SBB, shifts and
+ * rotates, SHLD and SHRD by a constant, MUL to IDIV, IMUL, LEA, PUSH and POP. */
+bool x86_decode_wide(const uint8_t *code, uint16_t ip, x86_insn_t *in)
+{
+    unsigned q = 0;
+    while (q < 2 && (code[q] == 0x26 || code[q] == 0x2e || code[q] == 0x36 || code[q] == 0x3e))
+        ++q;
+    return code[q] == 0x66 ? decode_one(code, ip, in, true) : x86_decode(code, ip, in);
 }
 
 void x86_decode_pad(const uint8_t *code, uint16_t ip, unsigned n, x86_insn_t *in)
@@ -99,7 +109,7 @@ void x86_decode_pad(const uint8_t *code, uint16_t ip, unsigned n, x86_insn_t *in
     unsigned w = 0;
     while (w < n && code[w] != 0x9b)
         ++w;
-    decode_one(code + (w < n ? w : 0), (uint16_t)(ip + (w < n ? w : 0)), in);  /* FWAIT / NOP */
+    decode_one(code + (w < n ? w : 0), (uint16_t)(ip + (w < n ? w : 0)), in, false);  /* FWAIT / NOP */
     in->ip = ip;
     in->len = (uint8_t)n;
 }
@@ -118,8 +128,22 @@ static uint32_t imm_z(const uint8_t *code, unsigned *pos, bool o32)
  * TEST, NEG, NOT, MOV (register, memory, immediate), INC / DEC, XCHG,
  * CWDE / CDQ, MOVZX / MOVSX r32, the string instructions. Not with ESP
  * (rt->gpr[4]). The rest goes to x86_decode_interp(). */
-static bool o32_ok(x86_insn_t *in)
+static bool o32_ok(x86_insn_t *in, bool more)
 {
+    if (more)                   /* x86_decode_wide() */
+        switch (in->op) {
+        case XO_SHIFT: case XO_MULDIV: case XO_LEA: case XO_PUSH: case XO_POP:
+            if (in->size != 16)
+                return false;
+            in->size = 32;
+            return true;
+        case XO_ALU: case XO_MOV: case XO_INCDEC: case XO_XCHG:
+            if (in->size != 16)
+                return false;
+            in->size = 32;      /* (ESP, too) */
+            return true;
+        default: break;
+        }
     if (in->op == XO_MISC && (in->sub == MISC_MOVZX || in->sub == MISC_MOVSX)) {
         in->local = 1;          /* r32 destination; size stays the source's */
         return in->a.reg != REG16_SP;
@@ -150,7 +174,7 @@ static bool o32_ok(x86_insn_t *in)
     return true;
 }
 
-static bool decode_one(const uint8_t *code, uint16_t ip, x86_insn_t *in)
+static bool decode_one(const uint8_t *code, uint16_t ip, x86_insn_t *in, bool more)
 {
     unsigned pos = 0;
     int seg = -1;
@@ -298,10 +322,11 @@ static bool decode_one(const uint8_t *code, uint16_t ip, x86_insn_t *in)
         in->op = XO_PUSH;
         in->b.kind = OPD_IMM;
         if (op == 0x68) {
-            in->b.imm = rd16(code + pos);
-            pos += 2;
+            in->b.imm = imm_z(code, &pos, o32);
         } else {
-            in->b.imm = (uint16_t)(int16_t)(int8_t)code[pos++];
+            in->b.imm = (uint32_t)(int32_t)(int8_t)code[pos++];
+            if (!o32)
+                in->b.imm &= 0xffffu;
         }
         break;
     }
@@ -343,6 +368,20 @@ static bool decode_one(const uint8_t *code, uint16_t ip, x86_insn_t *in)
                 in->sub = op2 == 0xb6 ? MISC_MOVZX : MISC_MOVSX;
                 in->size = 8;
             }
+        } else if (more && o32 && (code[pos] == 0xa4 || code[pos] == 0xac)) {
+            in->sub = code[pos++] == 0xa4 ? SHIFT_SHLD : SHIFT_SHRD;
+            decode_modrm(code, &pos, seg, in, &in->a, &g);
+            in->op = XO_SHIFT;
+            in->sreg = g;
+            in->b.kind = OPD_IMM;
+            in->b.imm = code[pos++];
+        } else if (more && o32 && code[pos] == 0xaf) {
+            ++pos;
+            decode_modrm(code, &pos, seg, in, &in->b, &g);
+            in->op = XO_MULDIV;
+            in->sub = MULDIV_IMUL2;
+            in->a.kind = OPD_REG;
+            in->a.reg = g;
         } else {
             return false;
         }
@@ -568,10 +607,11 @@ static bool decode_one(const uint8_t *code, uint16_t ip, x86_insn_t *in)
         in->a.kind = OPD_REG;
         in->a.reg = g;
         if (op == 0x69) {
-            in->a.imm = rd16(code + pos);
-            pos += 2;
+            in->a.imm = imm_z(code, &pos, o32);
         } else {
-            in->a.imm = (uint16_t)(int16_t)(int8_t)code[pos++];
+            in->a.imm = (uint32_t)(int32_t)(int8_t)code[pos++];
+            if (!o32)
+                in->a.imm &= 0xffffu;
         }
         break;
     }
@@ -704,7 +744,7 @@ static bool decode_one(const uint8_t *code, uint16_t ip, x86_insn_t *in)
         return false;
     }
 
-    if (o32 && !o32_ok(in))
+    if (o32 && !o32_ok(in, more))
         return false;
     /* 8-bit immediates of 8-bit operations stay 8-bit. */
     if (in->size == 8 && in->b.kind == OPD_IMM)

@@ -123,10 +123,13 @@ static void bus_read_note(uint32_t v) { last_read = v; }
 #define VIDEO_READ(a, type)
 #define VIDEO_WRITE(a, v)
 #endif
-#define IOMEM(bits, type) \
-    type iomem_read##bits(void *o, uint32_t a) { (void)o; VIDEO_READ(a, type) bus_read_note(a ^ (bits) << 24); return (type)(a * 0x9e3779b1u >> 7); } \
-    void iomem_write##bits(void *o, uint32_t a, type v) { (void)o; VIDEO_WRITE(a, v) bus_note(last_read); bus_note(a ^ (bits) << 26); bus_note(v); }
-IOMEM(8, uint8_t) IOMEM(16, uint16_t) IOMEM(32, uint32_t)
+/* 16 and 32 bits are bytes one after the other: who splits an operand, and how, is all the same */
+uint8_t iomem_read8(void *o, uint32_t a) { (void)o; VIDEO_READ(a, uint8_t) bus_read_note(a); return (uint8_t)(a * 0x9e3779b1u >> 7); }
+void iomem_write8(void *o, uint32_t a, uint8_t v) { (void)o; VIDEO_WRITE(a, v) bus_note(last_read); bus_note(a); bus_note(v); }
+#define IOMEM(bits, type, half, half_type) \
+    type iomem_read##bits(void *o, uint32_t a) { VIDEO_READ(a, type) const type low = iomem_read##half(o, a); return low | (type)iomem_read##half(o, a + (half) / 8u) << (half); } \
+    void iomem_write##bits(void *o, uint32_t a, type v) { VIDEO_WRITE(a, v) iomem_write##half(o, a, (half_type)v); iomem_write##half(o, a + (half) / 8u, (half_type)(v >> (half))); }
+IOMEM(16, uint16_t, 8, uint8_t) IOMEM(32, uint32_t, 16, uint16_t)
 #if EMULATE_LTEMS && defined(NO_PAGING)       /* the page frame of EMS: as the VGA, not RAM */
 #define EMS_BYTES(bits, type) \
     static type ems_r##bits(uint32_t a) { return iomem_read##bits(NULL, a); } \
@@ -217,6 +220,7 @@ static uint8_t code[512];
 static unsigned code_len;
 static void put(uint8_t b) { code[code_len++] = b; }
 static void put16(uint32_t v) { put((uint8_t)v); put((uint8_t)(v >> 8)); }
+static void put32(uint32_t v) { put16(v); put16(v >> 16); }
 static uint16_t value16(void)
 {
     static const uint16_t edge[] = { 0, 1, 2, 0x7F, 0x80, 0xFF, 0x100, 0x7FFF, 0x8000, 0x8001, 0xFFFE, 0xFFFF };
@@ -237,6 +241,7 @@ static struct jump jumps[96];
 static unsigned n_jumps, starts[64], n_insns;
 static bool pointers;   /* no segment is in VGA memory: it does not keep a pointer */
 static bool shifts;     /* AF is not compared: nothing may store it */
+static bool much_wide;  /* most of its instructions have 66h */
 static void jump_field(unsigned size)
 {
     jumps[n_jumps++] = (struct jump){ code_len, size, n_insns };
@@ -475,7 +480,6 @@ static bool own_code(void)
 #endif
 
 #ifdef PROTECTED
-static void put32(uint32_t v) { put16(v); put16(v >> 16); }
 /* What fast16 has only in protected mode: 66h, 67h, some of 0F */
 static void wide_instruction(void)
 {
@@ -535,6 +539,69 @@ static void wide_instruction(void)
     }
 }
 #endif
+
+/* 66h as programs for the 386 have it in 16-bit code */
+static void operation32(void)
+{
+    static const uint8_t regs[7] = { 0, 1, 2, 3, 5, 6, 7 };
+    const uint32_t v = below(3) ? (uint32_t)(int32_t)(int16_t)value16() : rnd();
+    const uint8_t r = regs[below(7)];
+    const unsigned kind = shifts ? 1 + below(23) : below(24);       /* (#DE stores the flags) */
+    if (kind == 0) {                                /* DIV, IDIV with a dividend of 32 bits, mostly */
+        if (rnd() & 1) { put(0x66); put(0x31); put(0xD2); put(0x66); put(0xF7); modrm(6, false); }
+        else { put(0x66); put(0x99); put(0x66); put(0xF7); modrm(7, false); }
+        return;
+    }
+    if (kind == 1) {                                /* 64 bits */
+        const uint8_t a = r & 3u, d = (uint8_t)(a + 1u) & 3u, op = rnd() & 1 ? 0x01 : 0x29;
+        put(0x66); put(op); put((uint8_t)(0xC0 | regs[below(7)] << 3 | a));
+        put(0x66); put(op == 0x01 ? 0x11 : 0x19); put((uint8_t)(0xC0 | regs[below(7)] << 3 | d));
+        return;
+    }
+    if (kind == 2 && !below(3)) {                   /* a short REP */
+        put(0xB9); put16(below(3) ? below(24) : below(300));
+        put(0x66); put(rnd() & 1 ? 0xF2 : 0xF3); put((uint8_t[]){ 0xA5, 0xAB, 0xAD, 0xA7, 0xAF }[below(5)]);
+        return;
+    }
+    if (!below(kind == 2 ? 2 : 8)) put((uint8_t[]){ 0x26, 0x2E, 0x36, 0x3E }[below(4)]);
+    put(0x66);
+    switch (kind) {
+        case 2: put((uint8_t[]){ 0xA5, 0xAB, 0xAD, 0xA7, 0xAF }[below(5)]); return;
+        case 3: put((uint8_t)(0x40 | below(16))); return;
+        case 4: put((uint8_t)(5u | below(8) << 3)); put32(v); return;
+        case 5: put(rnd() & 1 ? 0xA1 : 0xA3); put16(rnd()); return;
+        case 6: case 23: if (!shifts) { put(0xA9); put32(v); return; }
+            if (rnd() & 1) { put(0xC1); modrm(-1, false); put((uint8_t)(below(4) ? rnd() & 0x3F : 1)); return; }
+            put(below(3) ? 0xD1 : 0xD3); modrm(-1, false); return;
+        case 7: if (!shifts) { put(0x98); return; }
+            put(0x0F);
+            if (below(3)) { put(rnd() & 1 ? 0xA4 : 0xAC); modrm(-1, false); put((uint8_t)(below(3) ? rnd() & 0x3F : 1)); }
+            else { put(rnd() & 1 ? 0xA5 : 0xAD); modrm(-1, false); }
+            return;
+        case 8: put(0xF7); modrm(0, false); put32(v); return;
+        case 9: put(0xF7); modrm(2 + (int)below(4), false); return;
+        case 10: put(0x0F); put(0xAF); modrm(-1, false); return;
+        case 11: if (rnd() & 1) { put(0x69); modrm(-1, false); put32(v); } else { put(0x6B); modrm(-1, false); put((uint8_t)rnd()); } return;
+        case 12: put(rnd() & 1 ? 0x98 : 0x99); return;
+        case 13: if (rnd() & 1) { put(0x87); modrm(-1, false); } else put((uint8_t)(0x90 | regs[below(7)])); return;
+        case 14: if (rnd() & 1) { put(0x68); put32(v); } else { put(0x6A); put((uint8_t)rnd()); } return;
+        case 15: put(0xFF); modrm((int[]){ 0, 1, 6 }[below(3)], false); return;
+        case 16: put((uint8_t)((rnd() & 1 ? 0x50 : 0x58) | regs[below(7)])); return;
+        case 17: put((uint8_t)(0xB8 | r)); put32(v); return;
+        case 18: put(0xC7); modrm(0, false); put32(v); return;
+        case 19: put(0x0F); put((uint8_t[]){ 0xB6, 0xB7, 0xBE, 0xBF }[below(4)]); modrm(-1, false); return;
+        case 20: if (rnd() & 1) { put(0x81); modrm(-1, false); put32(v); } else { put(0x83); modrm(-1, false); put((uint8_t)rnd()); } return;
+        case 21: if (rnd() & 1) { put(0x8D); modrm(-1, true); return; } /* fall through */
+        case 22: put((uint8_t[]){ 0x85, 0x89, 0x8B }[below(3)]); modrm(-1, false); return;
+        default: put((uint8_t)(below(8) << 3 | (rnd() & 1 ? 1 : 3))); modrm(-1, false); return;
+    }
+}
+
+static void instruction32(void)
+{
+    operation32();
+    if (rnd() & 1) { put((uint8_t)(0x70 | below(16))); jump_field(1); }     /* which flags? */
+}
 
 #ifndef NO_PAGING
 /* REP MOVS, STOS for rep_string.inl: blocks that overlap or end a page or a segment */
@@ -611,6 +678,7 @@ static void instruction(uint16_t cs)
     if (own_code()) return;
 #endif
     if (pointers && !below(12)) { indirect(cs); return; }
+    if (much_wide ? below(4) : !below(12)) { instruction32(); return; }
     if (!below(7)) put((uint8_t[]){ 0x26, 0x2E, 0x36, 0x3E }[below(4)]);
 #ifndef NO_PAGING
     if (!below(40)) {           /* more than eight bytes: segments, MOV [disp16], imm16 */
@@ -909,6 +977,7 @@ static int program(uint32_t seed)
     rng = seed * 2654435761u + 1u;
     for (int k = 0; k < 4; ++k) rnd();
     shifts = rnd() & 1;
+    much_wide = !below(3);
     struct state t0 = {0}, x, f;
     for (int k = 0; k < 8; ++k) t0.gpr[k] = rnd() << 16 | value16();
     t0.flags = (rnd() & 0x0CD5u) | 0x0202u;
