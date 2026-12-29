@@ -187,7 +187,7 @@ static void jump_field(unsigned size)
 }
 static void target(void) { jump_field(5); }     /* the address of a later instruction */
 /* Constants at the end of instructions, and stores into them */
-static unsigned soft_at[64], n_soft, soft_writes[16], soft_less[16], n_soft_writes;     /* less: the displacement of the store */
+static unsigned soft_at[64], n_soft, soft_writes[16], soft_less[16], n_soft_writes, loop_soft, loop_writes;     /* less: the displacement of the store */
 static unsigned same[8], same_next[8], n_same;      /* its own bytes read and written */
 static uint32_t code_ip;        /* the offset of code[0] */
 static bool soft_place[64], soft_write_place[16];       /* it is an address; the value written is one */
@@ -666,27 +666,67 @@ static void flags_across(const uint8_t *pointer, const uint8_t *value)
         default: begin(); put((uint8_t)(0x70 | below(16))); put(1); begin(); put((uint8_t)(0x40 | v)); break;
     }
 }
-static void a_loop(void)
+/* Constants that are patched, in a loop: by a program before it, or by the
+ * loop itself, each turn, in all the ways there are */
+static void loop_constant(unsigned v)
+{
+    begin();
+    switch (below(4)) {
+        case 0: put(0x81); put((uint8_t)(0xC0 | below(8) << 3 | v)); break;
+        case 1: put((uint8_t)(0xB8 | v)); break;
+        case 2: put(0x69); put((uint8_t)(0xC0 | v << 3 | v)); break;
+        default: put(0x8D); put((uint8_t)(0x80 | v << 3 | v)); break;
+    }
+    if (n_soft < 64) { soft_place[n_soft] = false; soft_at[n_soft++] = code_len; }
+    put32(rnd());
+}
+static void loop_patch(unsigned v, unsigned w)
+{
+    if (n_soft_writes >= 16) return;
+    const unsigned way = below(5);
+    const uint32_t pointer = 0x13B1C0u + 4u * below(8);
+    if (way == 4) { begin(); put(0xC7); put(0x05); put32(pointer); }    /* by a pointer in memory: a slow store */
+    else if (way == 3) { begin(); put(0x57); begin(); put(0xBF); }           /* by STOSD: a helper */
+    else if (way == 2) { begin(); put((uint8_t)(0xB8 | v)); }           /* by a register */
+    else { begin(); put(0x89); put((uint8_t)(0x05 | w << 3)); }
+    soft_write_place[n_soft_writes] = false;
+    soft_less[n_soft_writes] = 0;
+    soft_writes[n_soft_writes++] = code_len;
+    put32(0);
+    if (way == 3) { begin(); put(0xAB); begin(); put(0x5F); return; }
+    if (way == 4) { begin(); put(0x8B); put((uint8_t)(0x05 | v << 3)); put32(pointer); }
+    if (way == 4 && below(3)) { begin(); put(0x89); put((uint8_t)(0x04 | w << 3)); put((uint8_t)(0x05 | v << 3)); put32(0); }  /* [v * 1]: no trace knows it */
+    else if (way >= 2) { begin(); put(0x89); if (v == 5) { put((uint8_t)(0x45 | w << 3)); put(0); } else put((uint8_t)(w << 3 | v)); }
+}
+static void a_loop(bool constants)
 {
     uint8_t seven[7] = { 0, 1, 2, 3, 5, 6, 7 };           /* four pointers, three values */
     for (unsigned k = 0; k < 7; ++k) { const unsigned j = below(7); const uint8_t x = seven[k]; seven[k] = seven[j]; seven[j] = x; }
     const uint8_t *const pointer = seven, *const value = seven + 4;
     const uint32_t counter = 0x13B000u + 4u * below(64);
-    begin(); put(0xC7); put(0x05); put32(counter); put32(2 + below(90));
+    begin(); put(0xC7); put(0x05); put32(counter); put32(constants ? 60 + below(240) : 2 + below(90));
     for (unsigned k = 0; k < 7; ++k) {
         begin();
         put((uint8_t)(0xB8 | seven[k]));
         put32(k >= 4 ? below(0x400) : below(3) ? place() : 0xA0000u + below(below(4) ? 0xF000u : 0x10000u));
     }
-    const unsigned head = code_len;
-    for (unsigned n = 1 + below(10); n--;) {
+    const unsigned head = code_len, patched = constants ? 2 : below(4);
+    for (unsigned n = 1 + below(constants ? 5 : 10); n--;) {
         const unsigned p = pointer[below(4)], v = value[below(3)], w = value[below(3)];
         const bool half = !below(4);
+        if (constants && below(4)) {                /* short: one trace */
+            if (below(3)) loop_constant(v); else loop_patch(v, w);
+            continue;
+        }
         if (!below(3)) { loop_load(pointer, value); continue; }
         if (!below(8)) { loop_helper(counter); continue; }
         if (!below(8)) { const unsigned c = value[below(3)]; carry_steps(p, v, w, c); continue; }
         if (!below(16)) { a_frame(); continue; }
         if (!below(8)) { flags_across(pointer, value); continue; }
+        if (patched) {
+            if (!below(3)) { loop_constant(v); continue; }
+            if (patched > 1u && !below(5)) { loop_patch(v, w); continue; }
+        }
         if (tables ? below(4) : !below(12)) { table_reads(value[n % 3u] < 4 ? value[n % 3u] : below(4)); continue; }
         begin();
         switch (below(14)) {
@@ -697,7 +737,7 @@ static void a_loop(void)
             case 5: case 6: put(0x83); put((uint8_t)(0xC0 | p)); put(ANY(1, 2, 4, 0x50, 0x7F, 0xFF, 0xB0)); break;
             case 7: put(0x81); put((uint8_t)(0xC0 | p)); put32(ANY(0xA0, 0x40) << below(4)); break;
             case 8: put((uint8_t)(0x40 | below(2) << 3 | (below(2) ? p : v))); break;
-            case 9: put(0x81); put((uint8_t)(0xE0 | v)); put32(ANY(0x7F, 0xFF, 0x3F) << below(2) * 4); break;
+            case 9: put(0x81); put((uint8_t)(0xE0 | v)); put32(below(4) ? (uint32_t)ANY(0x7F, 0xFF, 0x3F) << below(2) * 4 : ~0u << ANY(0, 1, 8, 16, 20, 31)); break;
             case 10: put(0x8A); put((uint8_t)(0xC0 | rnd())); break;
             case 11: put((uint8_t)(below(8) << 3 | 3)); put((uint8_t)(0xC0 | v << 3 | w)); break;
             case 12: put((uint8_t)(below(8) << 3 | (below(2) ? 1 : 3))); near_address((int)v, p); break;
@@ -883,7 +923,10 @@ static int program(uint32_t seed)
 #if FAST16_JIT
     starts[n_insns++] = 0;                          /* a jump: the head of a trace */
     put(0xEB); put(0);
-    if (tables || !below(2)) a_loop();
+    const bool constants = !below(3);
+    loop_soft = loop_writes = 0;
+    if (tables || !below(2)) a_loop(constants);
+    if (constants) { loop_soft = n_soft; loop_writes = n_soft_writes; }      /* these are for those */
 #endif
     while (n_insns < count) {
         starts[n_insns] = code_len;
@@ -904,7 +947,7 @@ static int program(uint32_t seed)
         memcpy(code + same[k] + same_next[k], &to, 4);
     }
     for (unsigned k = 0; k < n_soft_writes; ++k) {
-        const unsigned s = n_soft ? below(n_soft) : 0;
+        const unsigned s = k < loop_writes && loop_soft ? below(loop_soft) : n_soft ? below(n_soft) : 0;
         const bool fits = n_soft && (soft_write_place[k] || !soft_place[s]);
         const uint32_t at = fits ? soft_at[s] : code_len + 4u + 4u * k, to = t.ip + at - soft_less[k];
         memcpy(code + soft_writes[k], &to, 4);

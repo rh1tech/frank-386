@@ -326,6 +326,7 @@ typedef struct {
     uint8_t near, plain;        /* for vga.c: planes that are not lent; write mode 0 without logic */
 } vga_direct_t;
 extern vga_direct_t vga_direct;
+bool vga_plane_write(uint32_t port, uint32_t value, uint32_t size);     /* OUT: only the planes to write to? */
 #if VGA_LENDS
 /* The display of the guest, for who has an address of A0000-AFFFF or one of
  * its ports and need not look any further. */

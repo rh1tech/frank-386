@@ -581,6 +581,21 @@ static __attribute__((noinline)) void __not_in_flash_func(vga_direct_planes)(con
     vga_direct.base = base;
     vga_direct.planar = base ? (uintptr_t)base - (0xA0000u << 2) : 0;
 }
+/* OUT to the sequencer that does no more than that (mode X: for each column,
+ * mostly)? Then it is done. */
+bool __not_in_flash_func(vga_plane_write)(uint32_t port, uint32_t value, uint32_t size)
+{
+    VGAState *const s = vga_lender;
+    if (!vga_direct.near || video_profile_has_6845()) return false;
+    if (size == 2u && port == 0x3C4u) {
+        s->sr_index = value & 7u;
+        value >>= 8;
+    } else if (size != 1u || port != 0x3C5u) return false;
+    if (s->sr_index != VGA_SEQ_PLANE_WRITE) return false;
+    s->sr[VGA_SEQ_PLANE_WRITE] = value & 15u;
+    vga_direct_planes(s);
+    return true;
+}
 static void __not_in_flash_func(vga_direct_update)(const VGAState *s)
 {
     vga_direct_t now = { 0 };

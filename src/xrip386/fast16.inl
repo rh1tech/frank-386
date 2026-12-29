@@ -164,11 +164,12 @@ uint32_t F16_CODE(jit16_out)(uint32_t port, uint32_t value, uint32_t size)
 {
 #if F16_DISPLAY
     if (port - 0x3C0u < 0x21u - size && likely(!(cpl > iopl)) && likely(!v86)) {
-        vga_ioport_write(vga_lender, port, (uint8_t)value);
-        if (size == 2u) vga_ioport_write(vga_lender, port + 1u, (uint8_t)(value >> 8));
 #if FAST16_STATS
         fast16_stats.ports++;
 #endif
+        if (vga_plane_write(port, value, size)) return true;
+        vga_ioport_write(vga_lender, port, (uint8_t)value);
+        if (size == 2u) vga_ioport_write(vga_lender, port + 1u, (uint8_t)(value >> 8));
         return true;
     }
 #endif
