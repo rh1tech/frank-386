@@ -617,7 +617,9 @@ enumerated), `OWAPI2` (the clipboard, DlgDirList, window placement,
 properties, menus from memory, cursors and icons of bits; OpenComm; a call
 WINN has not), `OWMETA` (a metafile recorded, played, scaled, enumerated
 record by record, its bits and a file), `OWSYS` (MMSYSTEM, TOOLHELP, VER,
-LZEXPAND, INT 2Fh, DPMI, DDEML, the Program Manager's DDE, DDE's messages), `OWFONT` (a raster font file's faces, `WINNTEST.FON` beside
+LZEXPAND, INT 2Fh, DPMI, DDEML, the Program Manager's DDE, DDE's messages), `OWSPEED` (how fast
+it all is: the processor, the memory, API calls and drawing, in 20 s; `OWSPEED.TXT`
+has the figures, a console at the end shows them with `JITMODE`), `OWFONT` (a raster font file's faces, `WINNTEST.FON` beside
 it, made by `host/mkfon.py`: its sizes, larger, bold, italic; the VGA
 glyphs larger; a dialog in the font), `OWTT` (TrueType: `WINNTEST.FOT` and
 `WINNTEST.TTF` beside it, made by `host/mkttf.py` from the VGA glyphs, the
@@ -1488,7 +1490,10 @@ Identical sources give identical files only with the same compiler, Pico SDK
 and build type. The scripts fix the build type (MinSizeRel) and take the SDK
 2.2.0 and the Arm GNU Toolchain 14_2_Rel1 of the Pico VS Code extension (or
 `PICO_SDK_PATH` / `PICO_TOOLCHAIN_PATH`); they end with the compiler, the SDK
-and a SHA-256 of every file, so two builds can be compared. One project:
+and a SHA-256 of every file, so two builds can be compared. All of it is
+Thumb-2 code for the Cortex-M33 of an RP2350, without FPU registers
+(`apps/api/cortex-m33.cmake`); what draws every pixel is built with `-O2`, the
+rest for size. One project:
 
     cmake -S apps/win -B build-win                 # win31x/{win.com,winn.exe}
     cmake --build build-win

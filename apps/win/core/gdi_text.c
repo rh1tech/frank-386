@@ -670,9 +670,9 @@ static void draw_char(wdc *dc, const wclip *c, const wreal *r, const wfont *f, i
                     o |= 0x80u >> i;
             rows[yy] = (uint8_t)o;
         }
-        dib_glyph(dc->surf, c, x, y, rows, 1, w, CELL_H, r->scale, base, color);
+        dib_glyph(dc->surf, c, x, y, rows, 1, 1, w, CELL_H, r->scale, base, color);
         if (r->bold)
-            dib_glyph(dc->surf, c, x + 1, y, rows, 1, w, CELL_H, r->scale, base, color);
+            dib_glyph(dc->surf, c, x + 1, y, rows, 1, 1, w, CELL_H, r->scale, base, color);
         return;
     }
     if (r->face->tt) {                  /* TrueType: its glyph at the size */
@@ -681,36 +681,47 @@ static void draw_char(wdc *dc, const wclip *c, const wreal *r, const wfont *f, i
         if (!font_tt_glyph(r->face, r->key, ch, &bits, &w, &h, &x0, &top))
             return;
         int gx = x + x0, gy = y + r->ascent - top;
-        dib_glyph(dc->surf, c, gx, gy, bits, (w + 7) / 8, w, h, 1, base, color);
+        dib_glyph(dc->surf, c, gx, gy, bits, (w + 7) / 8, 1, w, h, 1, base, color);
         if (r->bold)
-            dib_glyph(dc->surf, c, gx + 1, gy, bits, (w + 7) / 8, w, h, 1, base, color);
+            dib_glyph(dc->surf, c, gx + 1, gy, bits, (w + 7) / 8, 1, w, h, 1, base, color);
         return;
     }
     const uint8_t *cols;
     int w;
     if (!font_glyph(r->face, ch, &cols, &w) || !w)
         return;
-    int h = r->face->height, pitch = (w + 7) / 8;
-    uint8_t small[256], *rows = pitch * h <= (int)sizeof(small) ? small
-                                                               : (uint8_t *)win_alloc((size_t)(pitch * h));
-    if (!rows)
-        return;
-    for (int k = 0; k < pitch; k++)     /* the font's columns: rows */
-        for (int yy = 0; yy < h; yy++)
-            rows[yy * pitch + k] = cols[k * h + yy];
-    dib_glyph(dc->surf, c, x, y, rows, pitch, w, h, r->scale, base, color);
+    int h = r->face->height;            /* column by column in the font */
+    dib_glyph(dc->surf, c, x, y, cols, 1, h, w, h, r->scale, base, color);
     if (r->bold)
-        dib_glyph(dc->surf, c, x + 1, y, rows, pitch, w, h, r->scale, base, color);
-    if (rows != small)
-        win_free(rows);
+        dib_glyph(dc->surf, c, x + 1, y, cols, 1, h, w, h, r->scale, base, color);
+}
+
+/* The lines of an underlined or struck out text, w wide. */
+static void draw_rules(wdc *dc, const wclip *c, const wreal *r, const wfont *f, int x, int y, int w, uint8_t color)
+{
+    if (!f->lf.lfUnderline && !f->lf.lfStrikeOut)
+        return;
+    wfill fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.kind = WFILL_SOLID;
+    fl.solid = color;
+    if (f->lf.lfUnderline) {
+        RECT u = { x, y + r->ascent + r->scale, x + w, y + r->ascent + 2 * r->scale };
+        dib_fill_rect(dc->surf, c, &u, &fl, 0xF0);
+    }
+    if (f->lf.lfStrikeOut) {
+        int t = y + r->ascent - (r->ascent - r->ileading) / 2;
+        RECT so = { x, t, x + w, t + r->scale };
+        dib_fill_rect(dc->surf, c, &so, &fl, 0xF0);
+    }
 }
 
 /*
  * Draw glyphs at surface position (x, y = top of the cell). dx: optional
- * advance per character. Returns the total advance.
+ * advance per character.
  */
-static int draw_glyphs(wdc *dc, const wclip *c, const wreal *r, const wfont *f, int x, int y,
-                       LPCSTR s, int n, const int *dx, uint8_t color)
+static void draw_glyphs(wdc *dc, const wclip *c, const wreal *r, const wfont *f, int x, int y,
+                        LPCSTR s, int n, const int *dx, uint8_t color)
 {
     int x0 = x;
     for (int i = 0; i < n; i++) {
@@ -718,23 +729,52 @@ static int draw_glyphs(wdc *dc, const wclip *c, const wreal *r, const wfont *f, 
         draw_char(dc, c, r, f, x, y, (unsigned char)s[i], color);
         x += adv;
     }
-    int w = x - x0;
-    if (f->lf.lfUnderline || f->lf.lfStrikeOut) {
-        wfill fl;
-        memset(&fl, 0, sizeof(fl));
-        fl.kind = WFILL_SOLID;
-        fl.solid = color;
-        if (f->lf.lfUnderline) {
-            RECT u = { x0, y + r->ascent + r->scale, x0 + w, y + r->ascent + 2 * r->scale };
-            dib_fill_rect(dc->surf, c, &u, &fl, 0xF0);
+    draw_rules(dc, c, r, f, x0, y, x - x0, color);
+}
+
+/*
+ * Text on its background on the screen, tb: some characters at a time are
+ * put together where the cache has them, then written once. The screen's
+ * copy in PSRAM would come in and go out for each of background, glyphs and
+ * display. No advance is less than its glyph's width.
+ */
+#define STRIP 1024                      /* bytes of the stack */
+static void draw_strips(wdc *dc, const wclip *c, const wreal *r, const wfont *f, const RECT *tb,
+                        LPCSTR s, int n, const int *dx, uint8_t bk, uint8_t color)
+{
+    uint32_t px[STRIP / 4];
+    wsurf *to = dc->surf;
+    RECT v = { 0, 0, 0, 0 }, part;
+    for (int i = 0; i < c->n; i++)      /* what is to be seen of it */
+        if (IntersectRect(&part, &c->r[i], tb))
+            UnionRect(&v, &v, &part);
+    if (IsRectEmpty(&v))
+        return;
+    int h = v.bottom - v.top, most = STRIP / h & ~7;
+    int first = 0, at = tb->left;       /* the first character not done, and where */
+    for (int left = v.left, right; left < v.right; left = right) {
+        right = (left & ~7) + most;     /* (whole groups of 8: what the screen is written in) */
+        if (right > v.right)
+            right = v.right;
+        wsurf strip = { (uint8_t *)px, right - left, h, right - left, 8 };
+        memset(px, bk, (size_t)((right - left) * h));
+        dc->surf = &strip;
+        for (int i = first, x = at; i < n && x < right; i++) {
+            int adv = dx ? dx[i] : char_width(r, f, (unsigned char)s[i]) + dc->char_extra;
+            if (x + adv > left)
+                draw_char(dc, NULL, r, f, x - left, tb->top - v.top, (unsigned char)s[i], color);
+            x += adv;
+            if (x <= right) {
+                first = i + 1;
+                at = x;
+            }
         }
-        if (f->lf.lfStrikeOut) {
-            int t = y + r->ascent - (r->ascent - r->ileading) / 2;
-            RECT so = { x0, t, x0 + w, t + r->scale };
-            dib_fill_rect(dc->surf, c, &so, &fl, 0xF0);
-        }
+        draw_rules(dc, NULL, r, f, tb->left - left, tb->top - v.top, tb->right - tb->left - r->bold, color);
+        dc->surf = to;
+        dib_show(to);
+        dib_blit(to, c, left, v.top, right - left, h, &strip, 0, 0, NULL, 0xCC, 0, 0);
+        dib_show_end();
     }
-    return w;
 }
 
 BOOL WINAPI ExtTextOut(HDC h, int x, int y, UINT opts, const RECT *rc,
@@ -753,10 +793,12 @@ BOOL WINAPI ExtTextOut(HDC h, int x, int y, UINT opts, const RECT *rc,
         x = dc->cur.x;
         y = dc->cur.y;
     }
-    int w = 0;
+    int w = 0, over = 0;                /* glyphs wider than their advance */
     if (dx)
-        for (UINT i = 0; i < n; i++)
+        for (UINT i = 0; i < n; i++) {
+            over |= dx[i] < char_width(r, f, (unsigned char)s[i]);
             w += dx[i];
+        }
     else
         w = text_width(r, f, s, (int)n) + dc->char_extra * (int)n;
 
@@ -814,14 +856,41 @@ BOOL WINAPI ExtTextOut(HDC h, int x, int y, UINT opts, const RECT *rc,
     memset(&bkf, 0, sizeof(bkf));
     bkf.kind = WFILL_SOLID;
     bkf.solid = gdi_color_index(dc, dc->bk);
-    if (rc && (opts & ETO_OPAQUE)) {
+    RECT on;
+    int boxed = rc && (opts & ETO_OPAQUE);
+    int strips = n && dc->is_screen && dc->surf->bpp == 8 && !r->italic && !(r->face && r->face->tt) &&
+                 !over && dc->char_extra >= 0 && r->height <= STRIP / 16 &&
+                 (dc->bkmode == OPAQUE ||
+                  (boxed && IntersectRect(&on, &tb, &orc) && EqualRect(&on, &tb)));
+    if (boxed) {
         wclip full;
-        dib_fill_rect(dc->surf, gdi_dc_clip(dc, &full), &orc, &bkf, 0xF0);
+        const wclip *fc = gdi_dc_clip(dc, &full);
+        if (strips || !n)
+            dib_show(dc->surf);
+        if (strips && IntersectRect(&on, &tb, &orc)) {      /* around the text */
+            RECT e[4] = {
+                { orc.left, orc.top, orc.right, on.top },
+                { orc.left, on.top, on.left, on.bottom },
+                { on.right, on.top, orc.right, on.bottom },
+                { orc.left, on.bottom, orc.right, orc.bottom },
+            };
+            for (int i = 0; i < 4; i++)
+                dib_fill_rect(dc->surf, fc, &e[i], &bkf, 0xF0);
+        } else {
+            dib_fill_rect(dc->surf, fc, &orc, &bkf, 0xF0);
+        }
+        dib_show_end();
     }
-    if (dc->bkmode == OPAQUE && n)
-        dib_fill_rect(dc->surf, c, &tb, &bkf, 0xF0);
-    if (n)
-        draw_glyphs(dc, c, r, f, sx, sy, s, (int)n, dx, gdi_color_index(dc, dc->text));
+    uint8_t color = gdi_color_index(dc, dc->text);
+    if (strips) {
+        draw_strips(dc, c, r, f, &tb, s, (int)n, dx, bkf.solid, color);
+    } else if (n) {
+        if (dc->bkmode == OPAQUE)
+            dib_fill_rect(dc->surf, c, &tb, &bkf, 0xF0);
+        draw_glyphs(dc, c, r, f, sx, sy, s, (int)n, dx, color);
+    }
+    if (strips || !n)                   /* (all shown already) */
+        dib_show(dc->surf);
     gdi_end_draw(dc, &bounds);
     return TRUE;
 }

@@ -69,6 +69,18 @@ static int nearest16(int r, int g, int b)
     return best;
 }
 
+/* 8 pixels: a word of video memory */
+static inline uint32_t eight(const uint8_t *px)
+{
+    uint32_t a, b;
+    memcpy(&a, px, 4);
+    memcpy(&b, px + 4, 4);
+    if (a == b && a == (a >> 8 | a << 24))      /* all the same, as most are */
+        return spread[a & 0xFFu] * 0xFFu;
+    return (spread[px[0]] << 7) | (spread[px[1]] << 6) | (spread[px[2]] << 5) | (spread[px[3]] << 4) |
+           (spread[px[4]] << 3) | (spread[px[5]] << 2) | (spread[px[6]] << 1) | spread[px[7]];
+}
+
 static int convert(int l, int t, int r, int b)
 {
     l &= ~7;
@@ -83,13 +95,8 @@ static int convert(int l, int t, int r, int b)
         const uint8_t *src = surf.bits + y * PLANAR_W + l;
         unsigned word = (unsigned)y * WORDS + (unsigned)l / 8;
         uint32_t *dst = vram ? (uint32_t *)vram + word : row;
-        for (int x = l; x < r; x += 8, src += 8) {
-            uint32_t v = (spread[src[0]] << 7) | (spread[src[1]] << 6) |
-                         (spread[src[2]] << 5) | (spread[src[3]] << 4) |
-                         (spread[src[4]] << 3) | (spread[src[5]] << 2) |
-                         (spread[src[6]] << 1) | spread[src[7]];
-            *dst++ = v;
-        }
+        for (int x = l; x < r; x += 8, src += 8)
+            *dst++ = eight(src);
         if (!vram && !hw_remote_vram_write(word * 4u, row, (size_t)(r-l)/2u))
             return 0;
     }
@@ -155,8 +162,60 @@ static void planar_set_palette(int first, int count, const uint8_t *rgb)
 
 static void planar_flush(int l, int t, int r, int b) { convert(l, t, r, b); }
 
+/* the pixels from..to - 1 of 8 in all four planes */
+static uint32_t planes_of(int from, int to)
+{
+    return ((0xFFu >> from) & (0xFF00u >> to)) * 0x01010101u;
+}
+
+static void planar_fill(int l, int t, int r, int b, uint8_t color)
+{
+    if (!vram) {
+        convert(l, t, r, b);
+        return;
+    }
+    const uint32_t v = spread[color] * 0xFFu;
+    const int first = l >> 3, last = (r - 1) >> 3;      /* (r > l) */
+    uint32_t head = planes_of(l & 7, 8), tail = planes_of(0, ((r - 1) & 7) + 1);
+    if (first == last)
+        head &= tail;
+    for (; t < b; t++) {
+        uint32_t *p = (uint32_t *)vram + t * WORDS + first, *const end = p + (last - first);
+        *p = (*p & ~head) | (v & head);
+        if (p == end)
+            continue;
+        while (++p != end)
+            *p = v;
+        *p = (*p & ~tail) | (v & tail);
+    }
+}
+
+static void planar_put(int x, int y, int n, const uint8_t *px)
+{
+    if (!vram) {
+        convert(x, y, x + n, y + 1);
+        return;
+    }
+    uint32_t *p = (uint32_t *)vram + y * WORDS + (x >> 3);
+    for (int from = x & 7; n > 0; from = 0, p++) {
+        if (!from && n >= 8) {
+            *p = eight(px);
+            px += 8;
+            n -= 8;
+            continue;
+        }
+        const int to = from + n < 8 ? from + n : 8;
+        uint32_t v = 0;
+        for (int k = from; k < to; k++)
+            v |= spread[*px++] << (7 - k);
+        *p = (*p & ~planes_of(from, to)) | v;
+        n -= to - from;
+    }
+}
+
 const win_display_driver PLANAR_DRIVER = {
     WINDDI_VERSION, PLANAR_NAME, planar_enable, planar_disable, planar_surface,
     planar_set_palette, planar_flush,
     PLANAR_DESC, 16,
+    planar_fill, planar_put,
 };

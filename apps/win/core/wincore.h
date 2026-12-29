@@ -99,6 +99,11 @@ typedef struct wclip {
     int         n;
 } wclip;
 
+/* Between these the fills and blits of s (the screen, or this does nothing)
+ * are shown row by row, if the display driver can: no flush then, which
+ * dib_show_end() tells. Nothing else may draw on it meanwhile. */
+void dib_show(const wsurf *s);
+int  dib_show_end(void);
 /* rop2: R2_* ; rop3: the ROP3 index byte (high word of a raster op). */
 int  dib_rop2_to_rop3(int rop2);          /* pen/brush as P, ignores S */
 void dib_fill_rect(wsurf *s, const wclip *c, const RECT *rc, const wfill *f, int rop3);
@@ -125,10 +130,10 @@ void dib_stretch(wsurf *d, const wclip *c, int dx, int dy, int dw, int dh,
  * in color; bold adds a second pass one pixel to the right. */
 void dib_glyph8(wsurf *s, const wclip *c, int x, int y, const uint8_t *rows,
                 int h, int w, int skip_left, uint8_t color, int bold);
-/* ... any glyph: w x h, rows of pitch bytes (bit 7 the leftmost), each
- * pixel scale x scale; base > y: italic, slanted about that line */
+/* ... any glyph: w x h, the bytes of a row (bit 7 the leftmost) next apart,
+ * the rows pitch, each pixel scale x scale; base > y: italic, slanted about that line */
 #define DIB_UPRIGHT (-0x7FFFFFFF)       /* base: not slanted, also above the surface's top */
-void dib_glyph(wsurf *s, const wclip *c, int x, int y, const uint8_t *rows, int pitch,
+void dib_glyph(wsurf *s, const wclip *c, int x, int y, const uint8_t *rows, int pitch, int next,
                int w, int h, int scale, int base, uint8_t color);
 
 /* ---------------------------------------------------------------- GDI */

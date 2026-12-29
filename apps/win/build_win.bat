@@ -54,14 +54,17 @@ set "SDK_ARGS="
 if defined PICO_SDK_PATH set "SDK_ARGS=!SDK_ARGS! "-DPICO_SDK_PATH=%PICO_SDK_PATH%""
 if defined PICO_TOOLCHAIN_PATH set "SDK_ARGS=!SDK_ARGS! "-DPICO_TOOLCHAIN_PATH=%PICO_TOOLCHAIN_PATH%""
 
-rem elf2ez turns the linked modules into EZ files
-if not exist "%ROOT%\tools\elf2ez.exe" (
+rem elf2ez turns the linked modules into EZ files. None there, or one from
+rem before --thumb2: build it.
+"%ROOT%\tools\elf2ez.exe" 2>nul | findstr /c:"--thumb2" >nul
+if errorlevel 1 (
     echo == elf2ez ^(host tool^)
     pushd "%ROOT%\apps\elf2ez"
     call build-host.bat
     popd
-    if not exist "%ROOT%\tools\elf2ez.exe" (
-        echo elf2ez could not be built 1>&2
+    "%ROOT%\tools\elf2ez.exe" 2>nul | findstr /c:"--thumb2" >nul
+    if errorlevel 1 (
+        echo tools\elf2ez.exe is missing or too old, and apps\elf2ez\build-host.bat did not build it 1>&2
         exit /b 1
     )
 )

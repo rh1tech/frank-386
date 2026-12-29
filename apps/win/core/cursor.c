@@ -19,12 +19,33 @@ static unsigned wait_depth;
 static const uint8_t *wait_and, *wait_xor;
 static int wait_hx, wait_hy;
 
-static void cur_rect(RECT *r)
+/* The part of the 32x32 that is not all screen: mostly a quarter of it. */
+static RECT box;
+
+/* a row of a mask, bit 31 the leftmost pixel */
+static uint32_t mask_row(const uint8_t *mask, int y)
 {
-    r->left = win_sys.cur_x - win_sys.cur_hot_x;
-    r->top = win_sys.cur_y - win_sys.cur_hot_y;
-    r->right = r->left + 32;
-    r->bottom = r->top + 32;
+    const uint8_t *b = mask + 4 * y;
+    return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+}
+
+static void find_box(void)
+{
+    uint32_t any = 0;
+    box = (RECT){ 0, 0, 0, 0 };
+    for (int y = 0; win_sys.cur_and && y < 32; y++) {
+        uint32_t drawn = ~mask_row(win_sys.cur_and, y) | mask_row(win_sys.cur_xor, y);
+        if (!drawn)
+            continue;
+        if (!any)
+            box.top = y;
+        box.bottom = y + 1;
+        any |= drawn;
+    }
+    if (any) {
+        box.left = __builtin_clz(any);
+        box.right = 32 - __builtin_ctz(any);
+    }
 }
 
 static void flush(const RECT *r)
@@ -40,15 +61,14 @@ static void cur_erase(void)
         return;
     wsurf *s = &win_sys.screen;
     const RECT *r = &win_sys.cur_rect;
-    for (int y = r->top; y < r->bottom; y++) {
-        if (y < 0 || y >= s->height)
-            continue;
-        for (int x = r->left; x < r->right; x++)
-            if (x >= 0 && x < s->width)
-                s->bits[y * s->pitch + x] = win_sys.cur_save[(y - r->top) * 32 + (x - r->left)];
-    }
+    RECT all = { 0, 0, s->width, s->height }, v;
     win_sys.cur_drawn = 0;
-    flush(r);
+    if (!IntersectRect(&v, r, &all))
+        return;
+    for (int y = v.top; y < v.bottom; y++)
+        memcpy(s->bits + y * s->pitch + v.left,
+               win_sys.cur_save + (y - r->top) * 32 + (v.left - r->left), (size_t)(v.right - v.left));
+    flush(&v);
 }
 
 static void cur_draw(void)
@@ -56,27 +76,27 @@ static void cur_draw(void)
     if (win_sys.cur_drawn || win_sys.cur_shown < 0 || !win_sys.cur_and || !win_sys.screen_ok)
         return;
     wsurf *s = &win_sys.screen;
-    RECT r;
-    cur_rect(&r);
+    int dx = win_sys.cur_x - win_sys.cur_hot_x, dy = win_sys.cur_y - win_sys.cur_hot_y;
+    RECT r = { box.left + dx, box.top + dy, box.right + dx, box.bottom + dy };
+    RECT all = { 0, 0, s->width, s->height }, v;
     win_sys.cur_rect = r;
-    for (int y = r.top; y < r.bottom; y++) {
-        int my = y - r.top;
-        if (y < 0 || y >= s->height)
-            continue;
-        uint8_t *row = s->bits + y * s->pitch;
-        for (int x = r.left; x < r.right; x++) {
-            int mx = x - r.left;
-            if (x < 0 || x >= s->width)
+    win_sys.cur_drawn = 1;
+    if (!IntersectRect(&v, &r, &all))
+        return;
+    int skip = v.left - r.left, n = v.right - v.left;
+    for (int y = v.top; y < v.bottom; y++) {
+        int row = y - r.top;
+        uint32_t a = mask_row(win_sys.cur_and, box.top + row) << (box.left + skip);
+        uint32_t x = mask_row(win_sys.cur_xor, box.top + row) << (box.left + skip);
+        uint8_t *px = s->bits + y * s->pitch + v.left, *save = win_sys.cur_save + row * 32 + skip;
+        memcpy(save, px, (size_t)n);
+        for (int k = 0; k < n; k++, a <<= 1, x <<= 1) {
+            if (!(~a >> 31 | x >> 31))
                 continue;
-            uint8_t d = row[x];
-            win_sys.cur_save[my * 32 + mx] = d;
-            int bit = 7 - (mx & 7), o = my * 4 + (mx >> 3);
-            int a = (win_sys.cur_and[o] >> bit) & 1, xo = (win_sys.cur_xor[o] >> bit) & 1;
-            row[x] = (uint8_t)((a ? d : 0) ^ (xo ? 0xFF : 0));
+            px[k] = (uint8_t)((a >> 31 ? save[k] : 0) ^ (x >> 31 ? 0xFF : 0));
         }
     }
-    win_sys.cur_drawn = 1;
-    flush(&r);
+    flush(&v);
 }
 
 void cursor_exclude(const RECT *rc)
@@ -122,6 +142,7 @@ void cursor_set_shape(const uint8_t *and_mask, const uint8_t *xor_mask, int hx, 
     win_sys.cur_xor = xor_mask;
     win_sys.cur_hot_x = hx;
     win_sys.cur_hot_y = hy;
+    find_box();
     if (!exclude_depth)
         cur_draw();
 }

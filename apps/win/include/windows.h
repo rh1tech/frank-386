@@ -461,6 +461,8 @@ typedef struct tagBITMAP {
     LPVOID bmBits;
 } BITMAP, *LPBITMAP;
 
+/* packed: programs give one from the middle of a file or a record, at any
+ * address; LDRD and LDM would fault there (the layout is the same) */
 typedef struct tagBITMAPINFOHEADER {
     DWORD biSize;
     LONG  biWidth, biHeight;
@@ -468,7 +470,7 @@ typedef struct tagBITMAPINFOHEADER {
     DWORD biCompression, biSizeImage;
     LONG  biXPelsPerMeter, biYPelsPerMeter;
     DWORD biClrUsed, biClrImportant;
-} BITMAPINFOHEADER, *LPBITMAPINFOHEADER;
+} __attribute__((packed)) BITMAPINFOHEADER, *LPBITMAPINFOHEADER;
 
 typedef struct tagBITMAPCOREHEADER {
     DWORD bcSize;
@@ -482,7 +484,7 @@ typedef struct tagRGBQUAD {
 typedef struct tagBITMAPINFO {
     BITMAPINFOHEADER bmiHeader;
     RGBQUAD bmiColors[1];
-} BITMAPINFO, *LPBITMAPINFO;
+} __attribute__((packed)) BITMAPINFO, *LPBITMAPINFO;
 
 typedef struct tagPALETTEENTRY {
     BYTE peRed, peGreen, peBlue, peFlags;

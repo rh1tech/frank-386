@@ -141,6 +141,15 @@ OWSYS: Windows' own DLLs, WINN's: MMSYSTEM (no devices, MCI none,
     LoadLibrary, GetModuleHandle, GetProcAddress by name and ordinal the
     import's function, one it has not, FreeLibrary)
 
+OWSPEED: the speed of the processor, the memory and Windows in about 20 s,
+    each test for 0.6 s at least, so a slow machine gets its figures too:
+    instructions a second (registers, memory, far pointers and calls, 32 KB
+    of code), copies, a sieve, floating point, API calls, messages, boxes,
+    texts, bitmaps; those of the processor also as the clock of a 386DX
+    that would take as long (by Intel's clock counts). OWSPEED.TXT beside
+    it has them as text; at the end a console of murm386's COMMAND.COM
+    shows JITMODE and them on one screen (OWSPEED.BAT, deleted at the exit)
+
 OWFONT: a raster font file's faces (WINNTEST.FON beside it, mkfon.py:
     "Winn Test" 12 and 24 bold; AddFontResource): each size, the nearest
     for 20, twice 24, bold and italic made, underlined and struck out; the
@@ -13811,6 +13820,792 @@ PROGRAMS = {
             '0000000000000000000000000000000000000000000000000000000000000000391a391a00000e1c0e1c0000'
             '00000000000000000000000000000000000000000000000000000000000000000000000000207a0c00000020'
             'd71d0000'
+        )),
+    'OWSPEED': (
+        # wcc -bt=windows -ms -3 -fpi87 -ox owspeed.c; wlink @owspeed.lnk
+        # ---- owspeed.c
+        #     #include <windows.h>
+        #     #include <toolhelp.h>
+        #     #include <string.h>
+        #
+        #     /* The speed of the processor, the memory and Windows, in about 20 s: each
+        #      * test for a set time, so that a slow machine gets its figures too, and
+        #      * only fewer rounds. The clocks are those of the 80386 Programmer's
+        #      * Reference Manual (no wait states): the last column is the 386DX that
+        #      * would take as long. Space or a click: once more. The figures are in
+        #      * OWSPEED.TXT too, beside the program. */
+        #     #define ROWS 16
+        #     #define ENOUGH 600                      /* ms of a measurement, at least */
+        #
+        #     typedef unsigned long u32;
+        #
+        #     static struct { char name[26], value[20], as[8]; } row[ROWS];
+        #     static int at = -1;                     /* the row being measured; ROWS: done */
+        #     static HWND wnd;
+        #     static HINSTANCE inst;
+        #     static HGLOBAL big[2];
+        #     static BYTE __huge *from, __huge *to;
+        #     #define BIG 0x40000ul                   /* of each: 256 KB */
+        #
+        #     static u32 ms(void)
+        #     {
+        #         TIMERINFO ti;
+        #         ti.dwSize = sizeof(ti);
+        #         TimerCount(&ti);
+        #         return ti.dwmsSinceStart;
+        #     }
+        #
+        #     /* ---- the processor: n rounds of 100 passes of a loop; a jump taken is 7
+        #      * clocks and one for each part of the instruction it goes to */
+        #
+        #     /* 8 instructions, 23 clocks: 5 * 2, 3, dec 2, jnz 8 (32 bits: 9) */
+        #     static void regs16(unsigned n)
+        #     {
+        #         _asm {
+        #             pusha
+        #             mov dx, n
+        #             mov ax, 1234h
+        #             mov bx, 5
+        #             mov si, 77h
+        #         again:
+        #             mov cx, 100
+        #         pass:
+        #             inc di
+        #             add ax, bx
+        #             xor si, ax
+        #             shl di, 3
+        #             sub bx, si
+        #             and ax, 7fffh
+        #             dec cx
+        #             jnz pass
+        #             dec dx
+        #             jnz again
+        #             popa
+        #         }
+        #     }
+        #
+        #     static void regs32(unsigned n)
+        #     {
+        #         _asm {
+        #             pushad
+        #             mov dx, n
+        #             mov eax, 12345678h
+        #             mov ebx, 5
+        #             mov esi, 77h
+        #         again:
+        #             mov cx, 100
+        #         pass:
+        #             inc edi
+        #             add eax, ebx
+        #             xor esi, eax
+        #             shl edi, 3
+        #             sub ebx, esi
+        #             and eax, 7fffffffh
+        #             dec cx
+        #             jnz pass
+        #             dec dx
+        #             jnz again
+        #             popad
+        #         }
+        #     }
+        #
+        #     static WORD table[2048];
+        #
+        #     /* 7 instructions, 30 clocks: 4, 8, 3, 2, 2, 2, 9; within 4 KB */
+        #     static void near16(unsigned n)
+        #     {
+        #         _asm {
+        #             pusha
+        #             mov dx, n
+        #             lea bx, table
+        #             xor si, si
+        #         again:
+        #             mov cx, 100
+        #         pass:
+        #             mov ax, [bx+si]
+        #             add [bx+si+2], ax
+        #             mov [bx+si+4], cx
+        #             add si, 6
+        #             and si, 07ffh
+        #             dec cx
+        #             jnz pass
+        #             dec dx
+        #             jnz again
+        #             popa
+        #         }
+        #     }
+        #
+        #     /* over a whole segment, every read 1 KB from the last: past a small cache.
+        #      * 5 instructions, 22 clocks: 6, 2, 2, 2, 10 */
+        #     static void scattered(unsigned n)
+        #     {
+        #         WORD sel = SELECTOROF(from);
+        #         _asm {
+        #             pusha
+        #             push es
+        #             mov dx, n
+        #             mov es, sel
+        #             xor si, si
+        #         again:
+        #             mov cx, 100
+        #         pass:
+        #             add ax, es:[si]
+        #             add si, 1026
+        #             xor bx, ax
+        #             dec cx
+        #             jnz pass
+        #             dec dx
+        #             jnz again
+        #             pop es
+        #             popa
+        #         }
+        #     }
+        #
+        #     /* two far pointers: 5 instructions, 60 clocks: 22, 4, 22, 2, 10 */
+        #     static void __far *pointers[2];
+        #     static void farptr(unsigned n)
+        #     {
+        #         pointers[0] = (void __far *)table;
+        #         pointers[1] = (void __far *)from;
+        #         _asm {
+        #             pusha
+        #             push es
+        #             mov dx, n
+        #         again:
+        #             mov cx, 100
+        #         pass:
+        #             les bx, pointers
+        #             mov ax, es:[bx]
+        #             les si, pointers+4
+        #             dec cx
+        #             jnz pass
+        #             dec dx
+        #             jnz again
+        #             pop es
+        #             popa
+        #         }
+        #     }
+        #
+        #     /* a far procedure called: 6 instructions, 88 clocks: 2, 39, 35, 2, 2, 8 */
+        #     static void __far nothing(void) { }
+        #     static void (__far *farproc)(void);
+        #     static void farcall(unsigned n)
+        #     {
+        #         farproc = nothing;
+        #         _asm {
+        #             pusha
+        #             mov dx, n
+        #         again:
+        #             mov cx, 100
+        #         pass:
+        #             push ax
+        #             call dword ptr farproc
+        #             add sp, 2
+        #             dec cx
+        #             jnz pass
+        #             dec dx
+        #             jnz again
+        #             popa
+        #         }
+        #     }
+        #
+        #     /* 32 KB of code, all of it each round, as large programs have it (a small
+        #      * loop stays in a cache, or in what an emulator has translated): 2048
+        #      * times 8 instructions, 24 clocks: 2, 2, 2, 2, 9 (always taken), 2, 2, 3 */
+        #     #define CODE 32768u
+        #     static HGLOBAL hcode;
+        #     static UINT code_sel;
+        #     static void (__far *code)(void);
+        #
+        #     static int make_code(void)
+        #     {
+        #         static const BYTE part[16] = {
+        #             0x01, 0xd8,                     /* add ax, bx */
+        #             0x31, 0xc6,                     /* xor si, ax */
+        #             0x29, 0xf3,                     /* sub bx, si */
+        #             0x25, 0xff, 0x7f,               /* and ax, 7fffh */
+        #             0x79, 0x00,                     /* jns the next */
+        #             0x47,                           /* inc di */
+        #             0x89, 0xc2,                     /* mov dx, ax */
+        #             0xd1, 0xe7                      /* shl di, 1 */
+        #         };
+        #         BYTE __far *p;
+        #         unsigned i;
+        #         hcode = GlobalAlloc(GMEM_FIXED, CODE + 16);
+        #         p = GlobalLock(hcode);
+        #         if (!p)
+        #             return 0;
+        #         for (i = 0; i < CODE; i += 16)
+        #             _fmemcpy(p + i, part, 16);
+        #         p[CODE] = 0xcb;                     /* retf */
+        #         code_sel = AllocDStoCSAlias(SELECTOROF(p));
+        #         code = (void (__far *)(void))MAKELP(code_sel, OFFSETOF(p));
+        #         return code_sel != 0;
+        #     }
+        #
+        #     static void bigcode(unsigned n)
+        #     {
+        #         while (n--)
+        #             _asm {
+        #                 pusha
+        #                 call dword ptr code
+        #                 popa
+        #             }
+        #     }
+        #
+        #     /* ---- the memory */
+        #
+        #     static void copy2k(unsigned n)          /* 2 KB in the data segment */
+        #     {
+        #         _asm {
+        #             pusha
+        #             push es
+        #             push ds
+        #             pop es
+        #             mov dx, n
+        #             cld
+        #         again:
+        #             lea si, table
+        #             lea di, table+2048
+        #             mov cx, 1024
+        #             rep movsw
+        #             dec dx
+        #             jnz again
+        #             pop es
+        #             popa
+        #         }
+        #     }
+        #
+        #     static void copy_seg(void __far *t, void __far *f)      /* 32 KB */
+        #     {
+        #         _asm {
+        #             pusha
+        #             push ds
+        #             push es
+        #             les di, t
+        #             lds si, f
+        #             mov cx, 4000h
+        #             cld
+        #             rep movsw
+        #             pop es
+        #             pop ds
+        #             popa
+        #         }
+        #     }
+        #
+        #     static void copybig(unsigned n)         /* 256 KB */
+        #     {
+        #         u32 o;
+        #         while (n--)
+        #             for (o = 0; o < BIG; o += 0x8000ul)
+        #                 copy_seg(to + o, from + o);
+        #     }
+        #
+        #     /* ---- a compiler's code: the sieve of BYTE's benchmark */
+        #     static char flags[8191];
+        #     static int primes;
+        #     static void sieve(unsigned n)
+        #     {
+        #         while (n--) {
+        #             int i, k, prime, count = 0;
+        #             for (i = 0; i <= 8190; i++)
+        #                 flags[i] = 1;
+        #             for (i = 0; i <= 8190; i++)
+        #                 if (flags[i]) {
+        #                     prime = i + i + 3;
+        #                     for (k = i + prime; k <= 8190; k += prime)
+        #                         flags[k] = 0;
+        #                     count++;
+        #                 }
+        #             primes = count;
+        #         }
+        #     }
+        #
+        #     /* 100 passes of 4 operations: load, multiply, add, store */
+        #     static double fx = 1.0, fy = 0.999, fz = 0.001;
+        #     static void fpu(unsigned n)
+        #     {
+        #         _asm {
+        #             pusha
+        #             mov dx, n
+        #         again:
+        #             mov cx, 100
+        #         pass:
+        #             fld fx
+        #             fmul fy
+        #             fadd fz
+        #             fstp fx
+        #             dec cx
+        #             jnz pass
+        #             dec dx
+        #             jnz again
+        #             fwait
+        #             popa
+        #         }
+        #     }
+        #
+        #     /* ---- Windows */
+        #
+        #     static void api(unsigned n)
+        #     {
+        #         static DWORD sum;
+        #         while (n--)
+        #             sum += GetSysColor(COLOR_WINDOW);
+        #     }
+        #
+        #     static void messages(unsigned n)
+        #     {
+        #         while (n--)
+        #             SendMessage(wnd, WM_USER, n, 0);
+        #     }
+        #
+        #     static HDC dc, mem;
+        #     static int below;                       /* where the drawing goes */
+        #
+        #     static void boxes(unsigned n)
+        #     {
+        #         while (n--)
+        #             PatBlt(dc, (n & 15) * 4, below, 100, 80, n & 1 ? BLACKNESS : WHITENESS);
+        #     }
+        #
+        #     static void texts(unsigned n)
+        #     {
+        #         while (n--)
+        #             TextOut(dc, 180, below + (n & 3) * 16, "The quick brown fox", 19);
+        #     }
+        #
+        #     static void blits(unsigned n)
+        #     {
+        #         while (n--)
+        #             BitBlt(dc, 400 + (n & 15) * 4, below, 100, 80, mem, 0, 0, SRCCOPY);
+        #     }
+        #
+        #     typedef struct {
+        #         char *name, *brief, *unit;
+        #         void (*run)(unsigned);
+        #         u32 per;                            /* instructions, KB, operations or calls in a round */
+        #         int kind;                           /* millions of them, MB, or just their number a second */
+        #         u32 clocks;                         /* a round's on a 386; 0: not compared */
+        #     } test;
+        #     enum { MILLIONS, MBYTES, NUMBER };
+        #
+        #     static test tests[ROWS] = {
+        #         { "Registers, 16 bits", "Registers 16", "MIPS", regs16, 800, MILLIONS, 2300 },
+        #         { "Registers, 32 bits", "Registers 32", "MIPS", regs32, 800, MILLIONS, 2400 },
+        #         { "Memory, 4 KB", "Memory 4 KB", "MIPS", near16, 700, MILLIONS, 3000 },
+        #         { "Memory, over 64 KB", "Memory 64 KB", "MIPS", scattered, 500, MILLIONS, 2200 },
+        #         { "Far pointers (LES)", "LES", "MIPS", farptr, 500, MILLIONS, 6000 },
+        #         { "Far calls", "Far calls", "MIPS", farcall, 600, MILLIONS, 8800 },
+        #         { "Code, 32 KB", "Code 32 KB", "MIPS", bigcode, 16384, MILLIONS, 49152ul },
+        #         { "Copy, 2 KB blocks", "Copy 2 KB", "MB/s", copy2k, 2, MBYTES, 4118 },
+        #         { "Copy, 256 KB", "Copy 256 KB", "MB/s", copybig, 256, MBYTES, 524328ul },
+        #         { "Sieve (compiled C)", "Sieve", "/s", sieve, 1, NUMBER, 0 },
+        #         { "Floating point", "FPU", "MFLOPS", fpu, 200, MILLIONS, 0 },
+        #         { "API calls", "API calls", "/s", api, 1, NUMBER, 0 },
+        #         { "Messages sent", "Messages", "/s", messages, 1, NUMBER, 0 },
+        #         { "Boxes 100x80", "Boxes", "/s", boxes, 1, NUMBER, 0 },
+        #         { "Texts, 19 letters", "Texts", "/s", texts, 1, NUMBER, 0 },
+        #         { "Bitmaps 100x80", "Bitmaps", "/s", blits, 1, NUMBER, 0 },
+        #     };
+        #
+        #     /* a * b / c, the product too large for 32 bits */
+        #     static u32 muldiv(u32 a, u32 b, u32 c)
+        #     {
+        #         u32 r;
+        #         _asm {
+        #             mov eax, a
+        #             mul b
+        #             cmp edx, c
+        #             jb fits
+        #             mov eax, 0ffffffffh
+        #             jmp done
+        #         fits:
+        #             div c
+        #         done:
+        #             mov r, eax
+        #         }
+        #         return r;
+        #     }
+        #
+        #     static void measure(int i)
+        #     {
+        #         test *t = &tests[i];
+        #         unsigned n = 1;
+        #         u32 took, v;
+        #         HBITMAP bm = 0, old = 0;
+        #         if (t->run == fpu && !(GetWinFlags() & WF_80x87)) {
+        #             lstrcpy(row[i].value, "no FPU");
+        #             return;
+        #         }
+        #         if (t->run == boxes || t->run == texts || t->run == blits) {
+        #             dc = GetDC(wnd);
+        #             mem = CreateCompatibleDC(dc);
+        #             bm = CreateCompatibleBitmap(dc, 100, 80);
+        #             old = SelectObject(mem, bm);
+        #             PatBlt(mem, 0, 0, 100, 80, WHITENESS);
+        #             PatBlt(mem, 10, 10, 80, 60, BLACKNESS);
+        #         }
+        #         for (;;) {                          /* as many rounds as it takes */
+        #             const u32 start = ms();
+        #             t->run(n);
+        #             took = ms() - start;
+        #             if (took >= ENOUGH || n >= 0x8000u)
+        #                 break;
+        #             if (took < 60)
+        #                 n = n > 0x1000 ? 0x8000u : n * 8;
+        #             else
+        #                 n = (u32)n * (ENOUGH + 60) / took >= 0x8000ul ? 0x8000u :
+        #                     (unsigned)((u32)n * (ENOUGH + 60) / took) + 1;
+        #         }
+        #         if (bm) {
+        #             SelectObject(mem, old);
+        #             DeleteObject(bm);
+        #             DeleteDC(mem);
+        #             ReleaseDC(wnd, dc);
+        #         }
+        #         if (!took)
+        #             took = 1;
+        #         if (t->kind == NUMBER) {
+        #             wsprintf(row[i].value, "%lu ", muldiv(n * t->per, 1000, took));
+        #         } else {
+        #             v = t->kind == MBYTES ? muldiv(n * t->per, 100000ul, took * 1024) :
+        #                                     muldiv(n * t->per, 1, took * 10);
+        #             wsprintf(row[i].value, "%lu.%02u ", v / 100, (unsigned)(v % 100));
+        #         }
+        #         lstrcat(row[i].value, t->unit);
+        #         if (t->clocks) {                    /* MHz, tenths */
+        #             v = muldiv(n, t->clocks, took * 100);
+        #             wsprintf(row[i].as, "%lu.%u", v / 10, (unsigned)(v % 10));
+        #         }
+        #     }
+        #
+        #     /* a file beside the program */
+        #     static void beside(char *path, char *name)
+        #     {
+        #         int n = GetModuleFileName(inst, path, 128);
+        #         while (n && path[n - 1] != '\\')
+        #             n--;
+        #         lstrcpy(path + n, name);
+        #     }
+        #
+        #     static void save(void)
+        #     {
+        #         char path[144], line[80];
+        #         int i;
+        #         HFILE f;
+        #         beside(path, "OWSPEED.TXT");
+        #         f = _lcreat(path, 0);
+        #         if (f == HFILE_ERROR)
+        #             return;
+        #         for (i = 0; i < ROWS; i++) {
+        #             wsprintf(line, "%-22s%16s%10s\r\n", (LPSTR)row[i].name, (LPSTR)row[i].value,
+        #                      (LPSTR)row[i].as);
+        #             _lwrite(f, line, lstrlen(line));
+        #         }
+        #         _lclose(f);
+        #     }
+        #
+        #     /* All on one text screen: the counters of murm386's shell (JITMODE; its
+        #      * COMMAND.COM alone has it), into OWSPEED.TXT too, and the results below
+        #      * them, three in a line. WINN waits for a key then. */
+        #     static UINT started = 33;
+        #
+        #     static void console(void)
+        #     {
+        #         char path[144], line[200];
+        #         LPSTR e = GetDOSEnvironment(), shell = "COMMAND.COM";
+        #         int i;
+        #         HFILE f;
+        #         beside(path, "OWSPEED.BAT");
+        #         f = _lcreat(path, 0);
+        #         if (f == HFILE_ERROR)
+        #             return;
+        #         beside(path, "OWSPEED.TXT");
+        #         _lwrite(f, line, wsprintf(line, "@ECHO OFF\r\nJITMODE >> %s\r\nJITMODE\r\n", (LPSTR)path));
+        #         for (i = 0; i < ROWS; i++) {
+        #             _lwrite(f, line, wsprintf(line, "%s%-13s%12s%s", (LPSTR)(i % 3 ? " " : "ECHO "),
+        #                                       (LPSTR)tests[i].brief, (LPSTR)row[i].value,
+        #                                       (LPSTR)(i % 3 == 2 || i == ROWS - 1 ? "\r\n" : "")));
+        #         }
+        #         _lclose(f);
+        #         for (; *e; e += lstrlen(e) + 1)
+        #             if (!_fmemcmp(e, "COMSPEC=", 8))
+        #                 shell = e + 8;
+        #         beside(path, "OWSPEED.BAT");
+        #         wsprintf(line, "%s /C %s", shell, (LPSTR)path);
+        #         started = WinExec(line, SW_SHOWNORMAL);
+        #     }
+        #
+        #     static void begin(void)
+        #     {
+        #         int i;
+        #         for (i = 0; i < ROWS; i++) {
+        #             lstrcpy(row[i].name, tests[i].name);
+        #             row[i].value[0] = row[i].as[0] = 0;
+        #         }
+        #         at = 0;
+        #         InvalidateRect(wnd, NULL, TRUE);
+        #         SetTimer(wnd, 1, 50, NULL);
+        #     }
+        #
+        #     long FAR PASCAL WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+        #     {
+        #         PAINTSTRUCT ps;
+        #         TEXTMETRIC tm;
+        #         HDC d;
+        #         char line[80];
+        #         int i;
+        #         switch (msg) {
+        #         case WM_USER:
+        #             return wp;
+        #         case WM_TIMER:                      /* a test each time: Windows' turn between them */
+        #             KillTimer(h, 1);
+        #             if (at < 0)
+        #                 return 0;
+        #             if (at >= ROWS) {               /* the window shows them all by now */
+        #                 console();
+        #                 InvalidateRect(h, NULL, TRUE);
+        #                 return 0;
+        #             }
+        #             measure(at++);
+        #             if (at == ROWS)
+        #                 save();
+        #             SetTimer(h, 1, at < ROWS ? 50 : 500, NULL);
+        #             InvalidateRect(h, NULL, at == ROWS);
+        #             return 0;
+        #         case WM_CHAR:
+        #         case WM_LBUTTONDOWN:
+        #             if (at == ROWS)
+        #                 begin();
+        #             return 0;
+        #         case WM_PAINT:
+        #             d = BeginPaint(h, &ps);
+        #             SelectObject(d, GetStockObject(SYSTEM_FIXED_FONT));
+        #             GetTextMetrics(d, &tm);
+        #             TextOut(d, 8, 4, line, wsprintf(line, "%-22s%16s%14s", (LPSTR)"Test", (LPSTR)"Result",
+        #                                             (LPSTR)"as a 386DX"));
+        #             for (i = 0; i < ROWS; i++)
+        #                 TextOut(d, 8, 8 + (i + 1) * tm.tmHeight, line,
+        #                         wsprintf(line, "%-22s%16s%10s%s", (LPSTR)row[i].name,
+        #                                  (LPSTR)(i == at ? "..." : row[i].value), (LPSTR)row[i].as,
+        #                                  (LPSTR)(row[i].as[0] ? " MHz" : "    ")));
+        #             below = 16 + (ROWS + 1) * tm.tmHeight;
+        #             if (at == ROWS)
+        #                 TextOut(d, 8, below, line, started >= 32 ?
+        #                         wsprintf(line, "Done: OWSPEED.TXT. Space: once more") :
+        #                         wsprintf(line, "Done: OWSPEED.TXT. No console: error %u", started));
+        #             EndPaint(h, &ps);
+        #             return 0;
+        #         case WM_DESTROY: {
+        #             OFSTRUCT of;
+        #             char path[144];
+        #             beside(path, "OWSPEED.BAT");
+        #             OpenFile(path, &of, OF_DELETE);
+        #             PostQuitMessage(0);
+        #             return 0;
+        #         }
+        #         }
+        #         return DefWindowProc(h, msg, wp, lp);
+        #     }
+        #
+        #     int PASCAL WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR cmd, int show)
+        #     {
+        #         WNDCLASS wc;
+        #         MSG m;
+        #         inst = hInstance;
+        #         _fmemset(&wc, 0, sizeof(wc));
+        #         wc.lpfnWndProc = WndProc;
+        #         wc.hInstance = hInstance;
+        #         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        #         wc.hbrBackground = GetStockObject(WHITE_BRUSH);
+        #         wc.lpszClassName = "OwSpeed";
+        #         if (!hPrev)
+        #             RegisterClass(&wc);
+        #         big[0] = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, BIG);
+        #         big[1] = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, BIG);
+        #         from = (BYTE __huge *)GlobalLock(big[0]);
+        #         to = (BYTE __huge *)GlobalLock(big[1]);
+        #         if (!from || !to || !make_code()) {
+        #             MessageBox(NULL, "550 KB of memory are needed", "Speed test", MB_ICONSTOP);
+        #             return 1;
+        #         }
+        #         wnd = CreateWindow("OwSpeed", "Speed test", WS_OVERLAPPEDWINDOW, 0, 0, 600, 400, NULL, NULL,
+        #                            hInstance, NULL);
+        #         ShowWindow(wnd, show);
+        #         UpdateWindow(wnd);
+        #         begin();
+        #         while (GetMessage(&m, NULL, 0, 0)) {
+        #             TranslateMessage(&m);
+        #             DispatchMessage(&m);
+        #         }
+        #         FreeSelector(code_sel);
+        #         GlobalUnlock(hcode);
+        #         GlobalFree(hcode);
+        #         GlobalUnlock(big[0]);
+        #         GlobalUnlock(big[1]);
+        #         GlobalFree(big[0]);
+        #         GlobalFree(big[1]);
+        #         return m.wParam;
+        #     }
+        # ---- owspeed.lnk
+        #     system windows
+        #     name owspeed.exe
+        #     file owspeed.o
+        #     library toolhelp.lib
+        bytes.fromhex(
+            '4d5a80000100000004000000ffff0000b8000000000000004000000000000000000000000000000000000000'
+            '00000000000000000000000000000000800000000e1fba0e00b409cd21b8014ccd2154686973206973206120'
+            '57696e646f77732031362d6269742065786563757461626c650d0a240000000000000000000000004e450501'
+            '7d0002000000000002030200000400208e0e010000000200020004000f004000500050005b006300ff000000'
+            '000001000000020000000000000000038700fe10400dfe107f0a3605410cd038074f57535045454400000001'
+            '000a00110016000008544f4f4c48454c50064b45524e454c04555345520347444900000b6f7773706565642e'
+            '657865000000ccebfd90909090005589e5535183ec0c8d56f01ec746f00c0052c746f200009affff00008b46'
+            'f48b56f68d66fceb345589e5535152565750608b96f4ffb83412bb0500be7700b964004703c333f0c1e7032b'
+            'de25ff7f4975f04a75ea618d66f65f5e5a595b5dc35589e553515256575066608b96f4ff66b87856341266bb'
+            '0500000066be77000000b9640066476603c36633f066c1e703662bde6625ffffff7f4975e84a75e26661ebb3'
+            '5589e5535152565750608b96f4ff8d1e3e0533f6b964008b0001400289480483c60681e6ff074975ee4a75e8'
+            '61eb845589e5535152565783ec0250a1ac188946f460068b96f2ff8e86f4ff33f6b9640026030481c6020433'
+            'd84975f44a75ee0761e94fff5589e5535152565750c70636053e05a1aa188b16ac188c1e3805a33a0589163c'
+            '0560068b96f4ffb96400c41e3605268b07c4363a054975f24a75ec0761e90fffcb5589e5535152565750c706'
+            'a218ffffc706a418ffff608b96f4ffb9640050ff1ea21883c4024975f54a75ef61e9dffe5589e55351525657'
+            '83ec04666a006810809affff000050a3ba189affff000089d18946f28ee285d2750485c0745689c2894ef431'
+            'db8e46f4b81000be0c038cd989d71e57918ed8d1e9f3a513c9f3a45f1f83c31083c21081fb008072db8b5ef2'
+            '0fa064c6870080cb9affff00008b5ef2a3bc18a3a018891e9e1885c00f95c030e4e95bfe31c0e956fe5589e5'
+            '535152565750ff4ef4837ef4ff0f8442fe60ff1e9e1861ebed5589e553515256575060061e078b96f4fffc8d'
+            '363e058d3e3e0db90004f3a54a75f00761e913fe5589e5565783ec088946f48956f6895ef8894efa601e06c4'
+            'bef4ffc5b6f8ffb90040fcf3a5071f618d66fc5f5e5dc35589e5535152565783ec0450ff4ef0837ef0ff0f84'
+            'cdfd31ff31f6a1aa188b16ac1889fb89f1e8f50a8946f28956f489fb89f1a1a6188b16a818e8e10a8b5ef28b'
+            '4ef4e88bff81c7008083d60083fe0477ba75c7ebb6535152565789c74f83ffff744131d231db43c687c11801'
+            '81fbfe1f7ef431f630c93a8cc218741789f001f089f305030001c381fbfe1f7f13888fc218ebf24681fefe1f'
+            '7edc8916b818ebbc42ebf05f5e5a595bc35589e5535152565750608b96f4ffb96400dd061e03dc0e2603dc06'
+            '2e03dd1e1e034975ed4a75e79b61e90efd5351525689c64e83feff74c36a059affff00000106c1381116c338'
+            'ebe95351525689c64e83feff74a6ff36c01868000456666a009affff0000ebe85351525689c64e83feff7488'
+            '89f0250f00ff36b218c1e00250ff36b6186a646a50f7c60100740eba420031c050529affff0000ebd1ba6200'
+            'b8ff00ebef5351525689c64e83feff0f8449ff89f0250300ff36b218c1e00468b4000306b618501e6899016a'
+            '139affff0000ebd75351525689c64e83feff0f841aff89f0250f00c1e002ff36b21805900150ff36b6186a64'
+            '6a50ff36b418666a0068cc006a209affff0000ebcd5589e5565783ec0c8946f08956f2895ef8894efa668b86'
+            'f0ff66f7a6f8ff663b9604000f82090066b8ffffffffe9050066f7b60400668986f4ff8b46f48b56f68d66fc'
+            '5f5e5dc204005589e5535152565783ec10506bf812be010031c081c736038946f08946ec817d06230374678b'
+            '45063d8a030f858000ff36c0189affff000050a3b2189affff0000ff36b2186a646a50a3b4189affff0000ff'
+            '36b418508946f09affff0000ff36b418666a006a646a5068ff006a628946ec9affff0000ff36b4186a0a6a0a'
+            '6a506a3c666a429affff0000eb519affff0000f6c404758f6b56e43681c23e151e83c21a521e68ad019affff'
+            '0000e936fb3dc7030f8479ff3df6030f8472ffeb1e81fe0080733e85d20f85e6003d3c000f83df0081fe0010'
+            '0f86d100be0080e8b0fa8946e689f089d3ff5506e8a3fa2b46e619da8946e88956f485d2770775c13d580272'
+            'bc837ef000742aff36b418ff76ec9affff0000ff76f09affff0000ff36b4189affff0000ff36c018ff36b218'
+            '9affff00008b46f40b46e87508c746e801008946f48b450c3d02000f858e00ff76f489f08b5d088b4d0aff76'
+            'e831d2e8d007bbe80331c9e84ffe526b56e436501e68b40181c23e151e83c21a529affff000083c40c6b46e4'
+            '36bb3e1501c31e895eea8d571a521e8b5504529affff00008b45100b450e0f85c400e93afac1e603e92cffbb'
+            '940289f031d231c9e873078b5ee88b4ef4e8cb0785d20f870eff75073d00800f8305ff89c646e902ff3d0100'
+            '75688b46e88b56f4b90a00d1e0d1d2e2fa8b5d08528b4d0a5031d289f0e83207bba086b90100e8b0fd8946f2'
+            '8956ee8b46f28b56eebb640031c9e876078b46f28b56ee5331c9bb6400e86707526b56e436501e68b90181c2'
+            '3e151e83c21a529affff000083c40ee93bff8b46e88b56f4bb0a0031c9e8da06528b5d088b4d0a5031d289f0'
+            'e8cb06bb010031c9eb988b46e88b56f4bb640031c9e8b606528b5d0e8b4d105031d289f0e82efdbb0a0089c6'
+            '31c989d7e8fc065389f089fa31c9bb0a00e8ef0652501e68c3018b56ea1e83c22e529affff000083c40ee92a'
+            'f95351565789c689d7ff36be181e506880009affff000089c301f385c0740a807fff5c74044b48ebf21e01c6'
+            '561e579affff00005f5e595bc35589e5535152565781ece400baca018d8612ffe8b2ff1e8d9612ff526a009a'
+            'ffff00008946f23dffff0f84c5f8b83e15bf3e1531f6051a0083c72e8946f46bc6361e571eff76f4ba3e151e'
+            '01c2521e68d6011e8d56a2529affff000083c414ff76f21e8d56a2521e83c736528346f4369affff00005046'
+            '9affff000083fe107cbdff76f29affff0000e966f85589e5535152565781ec64019affff00008946f28956f4'
+            'baf2018d865affe81bff1e8d965aff52c746ece6016a008c5eee9affff000089c18946ea3dffff0f8424f8ba'
+            'ca018d865affe8f0fe511e8d9692fe521e8d965aff521e68fe011e8d9692fe529affff000083c40c509affff'
+            '0000b83e1531f6051a0031ff8946f0ff76ea1e8d8692fe5089f0b9030099f7f983fa020f858800b822021e50'
+            '1eff76f01e8b8538035089f0b9030099f7f985d20f847800ba26021e521e682e021e8d9692fe528346f0369a'
+            'ffff000083c41883c71250469affff000083fe107ca1ff76ea9affff0000c476f226803c007453b80800bf3c'
+            '028cda8b4ef48ec21e918ed80bc9f3a6740519c983d9ff1f85c9742166ff76f29affff0000400146f2ebc783'
+            'fe0f0f8471ffb82502e96effba2802eb868b76f28b46f483c6088946ee8976ecebcebaf2018d865affe8f1fd'
+            '1e8d965aff5266ff76ec1e6845021e8d9692fe529affff000083c4101e8d9692fe526a019affff0000a35604'
+            'e9ecf65589e5535152565783ec04c746f20000c746f43e1531ff6b76f2361eff76f41e8b9536035283c7129a'
+            'ffff000030c08346f43688846c15ff46f288845815837ef2107cd3ff36c01830e450506a01a31c039affff00'
+            '00ff36c0186a016a32666a009affff0000e983f61e58905589e51e8ed8565781ecac018b460c3d020173363d'
+            '0f000f84cf003d02000f85f601baf2018d864efee82afd1e8d9e4efe531e8d9edefe536800029affff00006a'
+            '009affff0000e97900770c833e1c03107570e83effeb6b3d00040f8474003d010274e83d13010f85ad01ff76'
+            '0e6a019affff0000a11c0385c07c473d10007d5789c343891e1c03e810fa833e1c03107503e8f9fcff760e6a'
+            '01833e1c03107d44b8320050666a009affff0000ff760e666a00833e1c03100f94c030e4509affff000031c0'
+            '31db89da8d66fa5f5e1f5dca0a008b460aebede83ffdff760e666a006a01ebd9b8f401ebbaff760e1e8d5eb6'
+            '539affff00005089c66a108946f89affff0000509affff0000561e8d5ed6539affff0000566a086a041e8d9e'
+            '66ff531e684e021e6859021e6860021e6865021e539affff000083c414509affff0000b83e15bf3e15052e00'
+            '31f68946f68d44010faf46d66bde36ff76f86a08050800501e8d8666ff5080bf6c15000f848b00bb73021e53'
+            '1eff76f63b361c030f858000bb7d021e531e571e6881021e8d9e66ff538346f6369affff000083c418465083'
+            'c7369affff000083fe107ca18b46d6c1e0040346d6051000a3b618833e1c03107528ff76f86a08508d9e66ff'
+            '1ea15604533d200072301e6891021e539affff000083c408509affff0000ff760e1e8d5eb6539affff0000e9'
+            'c8febb7802e972ff8d5d1ae97dff501e68b5021e539affff000083c40aebcdff760e5066ff7608ff76069aff'
+            'ff000089d3e99afe5589e55783ec2c8b460cb91a008d7ed28cdaa3be188ec230c0578ae0d1e9f3ab13c9f3aa'
+            '5fc746d4ffff6a00c746d6ffff6a008b460c68007f8946dc9affff00006a008946e09affff0000c746e8dd02'
+            '8946e28c5eea837e0a00750a1e8d56d2529affff00006a426a046a009affff00006a426a046a00a3ae189aff'
+            'ff0000ff36ae18a3b0189affff0000ff36b018a3aa188916ac189affff00008b1eaa188b3eac18a3a6188916'
+            'a81885ff750485db747485d2750485c0746ce8b7f485c074651e68dd021e68e50268cf00666a006a00685802'
+            '689001666a00ff760c666a009affff000050ff7604a3c0189affff0000ff36c0189affff0000e86afc1e8d56'
+            'ec52666a006a009affff000085c074321e8d56ec529affff00001e8d56ec529affff0000ebd76a001e68f002'
+            '1e68e5026a109affff0000b801008d66fe5f5dc20a00ff36bc189affff0000ff36ba189affff0000ff36ba18'
+            '9affff0000ff36ae189affff0000ff36b0189affff0000ff36ae189affff0000ff36b0189affff00008b46f0'
+            'ebb4f7d9f7db83d90003c383d1008bd98a0e6504d3e303d3c3009350920bc07402f7e2910bc07404f7e303c8'
+            '58f7e303d1c30bd278160bc97941f7d9f7db83d900e83700f7daf7d883da00c3f7daf7d883da000bc97912f7'
+            'd9f7db83d900e81a00f7d9f7db83d900c3e80f00f7d9f7db83d900f7daf7d883da00c30bc9751a4b7416433b'
+            'da77098bc88bc22bd2f7f391f7f38bda8bd12bc9c33bca721a75103bd8770c2bc38bd82bc92bd2b80100c32b'
+            'c92bdb9387cac355562bf68bee03db13c97211453bca72f577043bd876eff813f64d7820d1d9d1db2bc319ca'
+            'f572f003f64d780cd1e9d1db03c313d173f1ebdf03c313d18bd88bca8bc633d25e5dc300eb0203009affff00'
+            '000bc0750e5033c0ba0f00e8fc0158b44ccd218c065c04575606535253bec538893677048c1e7904268a0788'
+            '04464384c075f589360a005b2bc0509affff000057579affff0000fc1e07b9c538bf36052bcf32c0f3aab8d8'
+            '0fa37304b8ffffa37504b430cd21a25e0488265f049affff0000a260048826610486e0a3620454583bc47512'
+            '0f01e0a90100740ab001a26404b003a265041ebf7f0457b89000509affff0000b87f04893e7b048c1e7d04b8'
+            'ff00e8fd00e8bcfce98b004f70656e20576174636f6d20432f432b2b31362052756e2d54696d652073797374'
+            '656d2e20436f7079726967687420286329204f70656e20576174636f6d20436f6e7472696275746f72732032'
+            '3030322d323032362e20506f7274696f6e7320436f7079726967687420284329205379626173652c20496e63'
+            '2e20313938382d323030322e00c3cb00c3c3535289c3833e3405007404ff163405ff161005baff00b81000e8'
+            'a800ff161005ff16120589d8e996fe5289c2ff161005ff16120589d0e986fe5589e5535289c3833f0075078d'
+            '66fc5a5b5dc31eff171febf35589e5535289c38b47028b1785c0750485d274df1eff1f1febd95589e5535152'
+            '565789c11ee881ffbf360589fabb360589fe88c839fb7316803f02750583c306ebf23a470172f689de8a4701'
+            'ebef39fe74158d4402803c007508e88affc60402ebcbe89bffebf61f8d66f65f5e5a595b5dc35589e5535156'
+            '5789c11ee82aff88d5bf360589fabb360589fe88c839fb7316803f02750583c306ebf23a470177f689de8a47'
+            '01ebef39fe741c3a6c017305c60402ebd18d4402803c007505e827ffebeee83bffebe91f8d66f85f5eeb9f00'
+            '5e000301010c03006b000500320c0100da090200390c0100da090301470c0300ad000301510c040057000301'
+            '6c0c030039000301770c02000f000301850c02000f000301910c020012000301a10c020012000301eb0c0300'
+            '29000301f70c03002a000301000d03007c000301120d03006c000301200d0300710003012a0d030072000301'
+            '3d0d030001000301510d0200b00003015a0d020013000301630d0200110003016c0d020013000301750d0200'
+            '130003017e0d020011000301870d020011000301930e02005b000301d20e02001e000301d90e030005000200'
+            'f30e01008e0e0301040f020003000301360f02003100030120000100500005005c0101004e01020062010100'
+            '4e010301900102000f0003019901020012000301e7010200ab0003015e030300b4000301840303006f000301'
+            'b90304001d000301f0030400210003012904040022000301ac04030042000301b504040034000301c5040400'
+            '33000301d20404002d000301ea0404001d000301fe0404001d00030105050200840003012005020058000301'
+            '890504002d00030191050400450003019a05040044000301a705030044000301f4050300a401030112060200'
+            '59000301b6060300a401030129070300a4010301450702003100030162070200580003018a07020053000301'
+            'c3070300a4010301dc0702005a000301e307020056000301f007020051000301040802008300030129080200'
+            '530003015b080300a40103016408020056000301be080300a4010301cb08020056000301d808020051000301'
+            '0b0902005a00030157090300a401030167090200a60003019a09020058000301c30903007d000301d3090300'
+            '0a000301190a02004a000301200a0300060003014e0a03000c000301860a03000a0003019c0a03007d000301'
+            'd00a030027000301dd0a040057000301e30a04002d000301ee0a04005d000301100b0300a4010301190b0400'
+            '21000301740b0300a4010301810b040021000301bb0b0300a4010301c40b040021000301d10b030028000301'
+            'ec0b0300a401000000000500000000000000000000005265676973746572732c203136206269747300526567'
+            '697374657273203136004d495053005265676973746572732c20333220626974730052656769737465727320'
+            '3332004d656d6f72792c2034204b42004d656d6f72792034204b42004d656d6f72792c206f76657220363420'
+            '4b42004d656d6f7279203634204b420046617220706f696e7465727320284c455329004c4553004661722063'
+            '616c6c7300436f64652c203332204b4200436f6465203332204b4200436f70792c2032204b4220626c6f636b'
+            '7300436f70792032204b42004d422f7300436f70792c20323536204b4200436f707920323536204b42005369'
+            '6576652028636f6d70696c6564204329005369657665002f7300466c6f6174696e6720706f696e7400465055'
+            '004d464c4f5053004150492063616c6c73004d657373616765732073656e74004d6573736167657300426f78'
+            '65732031303078383000426f7865730054657874732c203139206c657474657273005465787473004269746d'
+            '61707320313030783830004269746d6170730054686520717569636b2062726f776e20666f78006e6f204650'
+            '5500256c752000256c752e253032752000256c752e2575004f5753504545442e54585400252d323273253136'
+            '73253130730d0a00434f4d4d414e442e434f4d004f5753504545442e42415400404543484f204f46460d0a4a'
+            '49544d4f4445203e3e2025730d0a4a49544d4f44450d0a000d0a000020004543484f20002573252d31337325'
+            '313273257300434f4d535045433d002573202f43202573006173206120333836445800526573756c74005465'
+            '737400252d323273253136732531347300204d487a0020202020002e2e2e00252d3232732531367325313073'
+            '257300446f6e653a204f5753504545442e5458542e2053706163653a206f6e6365206d6f726500446f6e653a'
+            '204f5753504545442e5458542e204e6f20636f6e736f6c653a206572726f72202575004f7753706565640053'
+            '70656564207465737400353530204b42206f66206d656d6f727920617265206e65656465640001d831c629f3'
+            '25ff7f79004789c2d1e7ffff000000000000f03f2b8716d9cef7ef3ffca9f1d24d62503f1000230030002f00'
+            '200300000000fc080000350048003000670020030000000060090000550062003000aa00bc0200000000b80b'
+            '00006e0081003000d900f40100000000980800008e00a10030000e01f4010000000070170000a500a5003000'
+            '4f0158020000000060220000af00bb003000070200400000000000c00000c600d800e2002302020000000100'
+            '16100000e700f400e200790200010000010028000800000113011901cf02010000000200000000001c012b01'
+            '2f012303c80000000000000000003601360119014f030100000002000000000040014e0119016c0301000000'
+            '0200000000005701640119018a03010000000200000000006a017c011901c703010000000200000000008201'
+            '91011901f603010000000200000000002100ffff00000000000000000000000c000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+            '0000000000000000000000000000000000000000000000000000db0fdb0f0000000000000000000000000000'
+            '0000000000000000000000000000000000000000'
         )),
 }
 

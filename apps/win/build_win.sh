@@ -37,8 +37,9 @@ for d in "$ROOT"/apps/windrv/*/ "$ROOT"/apps/windll/*/ "$ROOT"/apps/winapps/*/; 
     [[ -f "$d/CMakeLists.txt" ]] && PROJECTS+=("${d%/}")
 done
 
-# elf2ez turns the linked modules into EZ files
-if [[ ! -x "$ROOT/tools/elf2ez" ]]; then
+# elf2ez turns the linked modules into EZ files. None there, or one from
+# before --thumb2: build it.
+if [[ "$("$ROOT/tools/elf2ez" 2>/dev/null || true)" != *--thumb2* ]]; then
     echo "== elf2ez (host tool)"
     (cd "$ROOT/apps/elf2ez" && ./build-host.sh)
 fi

@@ -1746,7 +1746,7 @@ void xlat_native_guests(void)
     if (!gap_rt) disabled = false;
 #if FAST16_STATS
     (void)jit16_memory(0);              /* in JITMODE 1 too */
-    fast16_stats_reset(false);
+    fast16_stats_reset(true);           /* JITMODE in a console of WINN: its counters, not the last program's */
 #endif
 #endif
 }

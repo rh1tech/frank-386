@@ -51,7 +51,7 @@ typedef struct {
 
 /* A partial goes round: x -= f y, y += f x, f the angle of a sample as
  * 2 sin(half of it) of 2 to the 15th; every TURN samples both are fall
- * smaller. (32-bit products: the DLLs are built for a Cortex-M0+.) */
+ * smaller. */
 #define TURN 32u
 
 static void start(voice *v, const note *n)

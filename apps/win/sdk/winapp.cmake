@@ -23,6 +23,7 @@ set(WIN_SDK_DIR "${CMAKE_CURRENT_LIST_DIR}")
 set(WIN_DIR "${WIN_SDK_DIR}/..")
 set(WIN_APPS_ROOT "${WIN_DIR}/../..")
 include("${WIN_SDK_DIR}/../../api/ez-publish.cmake")
+include("${WIN_SDK_DIR}/../../api/cortex-m33.cmake")
 
 # one .icon file as "{ {xor bytes}, {and bytes} }" in VAR
 function(win_app_icon_bytes ICON VAR)
@@ -133,6 +134,7 @@ function(win_app NAME)
         target_compile_options(${target} PUBLIC -fno-jump-tables -Wall -Wno-unused-parameter)
     endif ()
     target_compile_definitions(${target} PRIVATE ELF_MODE)
+    ez_cortex_m33(${target})
     if(W_STACK)
         target_compile_definitions(${target} PRIVATE WINAPP_STACK=${W_STACK}u)
     endif()
@@ -146,5 +148,5 @@ function(win_app NAME)
             -DALLOW_UNRESOLVED=__ez_preinit_array_start,__ez_preinit_array_end,__ez_init_array_start,__ez_init_array_end,__ez_fini_array_start,__ez_fini_array_end
             -P ${WIN_DIR}/check_unresolved.cmake
     )
-    ez_publish(${target} "${COMPILED_WIN}/${NAME}.exe")
+    ez_publish(${target} "${COMPILED_WIN}/${NAME}.exe" --thumb2)
 endfunction()

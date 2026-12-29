@@ -16,8 +16,8 @@
 #include <stdint.h>
 
 /* 2 added description and colors to the display driver,
- * 3 track to the input driver */
-#define WINDDI_VERSION 3
+ * 3 track to the input driver, 4 fill and put to the display driver */
+#define WINDDI_VERSION 4
 
 /* A framebuffer or memory bitmap. bpp: 1 (MSB = leftmost pixel) or 8
  * (palette index). pitch is in bytes. */
@@ -48,6 +48,12 @@ typedef struct win_display_driver {
     /* version 2 */
     const char *description;          /* e.g. "VGA 800x600 16 colours" */
     int         colors;               /* colours the device shows (16, 256) */
+    /* version 4, both or none: what the core has just written into the
+     * surface, inside of it, to be shown as by flush. A rectangle of one
+     * colour, and n pixels from (x, y) on, which are at px, too. A driver
+     * with a shadow copy need not read that back from its slow memory. */
+    void (*fill)(int left, int top, int right, int bottom, uint8_t color);
+    void (*put)(int x, int y, int n, const uint8_t *px);
 } win_display_driver;
 
 /* Key and mouse events go into the core through these calls. */
