@@ -25,29 +25,11 @@ extern void win_free(void *);
 static const win_ne_guest_segment *lookup_segment(
     const win_ne_guest_api_context *ctx, uint16_t selector)
 {
-    if (!ctx || !ctx->image || !ctx->image->segments)
-        return NULL;
-    const win_ne_guest_image *g = ctx->image;
-    for (uint16_t i = 1; i <= g->info.segment_count; i++)
-        if ((g->segments[i].selector & ~3u) == (selector & ~3u)) {
-            if (g->segments[i].vm & WIN_NE_VM_ABSENT)       /* in memory first */
-                win_ne_guest_present((win_ne_guest_image *)g, selector);
-            return &g->segments[i];
-        }
-    if (g->psp.selector && (g->psp.selector & ~3u) == (selector & ~3u))
-        return &g->psp;
-    for (unsigned i = 0; i < WIN_NE_GUEST_GLOBALS; i++)     /* GlobalAlloc's */
-        if (g->globals[i].linear && (g->globals[i].selector & ~3u) == (selector & ~3u))
-            return &g->globals[i];
-    for (unsigned i = 0; i < g->dll_segment_count; i++) {   /* its DLLs' */
-        const win_ne_guest_segment *s = &g->dll_segments[i];
-        if ((s->selector & ~3u) != (selector & ~3u) || (!s->linear && !(s->vm & WIN_NE_VM_ABSENT)))
-            continue;
-        if (s->vm & WIN_NE_VM_ABSENT)
-            win_ne_guest_present((win_ne_guest_image *)g, selector);
-        return s->linear ? s : NULL;
-    }
-    return NULL;
+    win_ne_guest_image *g = ctx ? (win_ne_guest_image *)ctx->image : NULL;
+    const win_ne_guest_segment *s = win_ne_guest_find(g, selector);
+    if (s && s->vm & WIN_NE_VM_ABSENT)      /* in memory first */
+        win_ne_guest_present(g, selector);
+    return s && (s->linear || !(s->vm & WIN_NE_VM_ABSENT)) ? s : NULL;
 }
 
 /* Bounds are those of the segment, not of the complete DOS memory map. */
@@ -190,6 +172,12 @@ static int frame_get(win_ne_guest_api_context *ctx, win_ne_regs *cpu, int at, ui
         return 0;
     *v = (uint16_t)(b[0] | b[1] << 8);
     return 1;
+}
+/* some of them that follow each other, from at on */
+static int frame_words(win_ne_guest_api_context *ctx, win_ne_regs *cpu, int at, uint16_t *v,
+                       unsigned n)
+{
+    return ctx->read && cpu->frame && ctx->read(ctx->opaque, (uint32_t)(cpu->frame + at), v, 2u * n);
 }
 
 static int frame_set(win_ne_guest_api_context *ctx, win_ne_regs *cpu, int at, uint16_t v)
@@ -559,12 +547,14 @@ __attribute__((weak)) int win_ne_guest_selector_live(const win_ne_guest_image *g
  * Windows' KERNEL does; else loading it would fault */
 static void forget_dead(win_ne_guest_api_context *ctx, win_ne_regs *cpu)
 {
-    static const int at[2] = { FR_DS, FR_ES };
-    for (int i = 0; cpu->frame && i < 2; i++) {
-        uint16_t v;
-        if (frame_get(ctx, cpu, at[i], &v) && v && !win_ne_guest_selector_live(ctx->image, v))
-            frame_set(ctx, cpu, at[i], 0);
-    }
+    uint16_t v[2];                      /* ES, DS */
+    if (!frame_words(ctx, cpu, FR_ES, v, 2))
+        return;
+    const int dead = v[1] && !win_ne_guest_selector_live(ctx->image, v[1]);
+    if (dead)
+        frame_set(ctx, cpu, FR_DS, 0);
+    if (v[0] == v[1] ? dead : v[0] && !win_ne_guest_selector_live(ctx->image, v[0]))
+        frame_set(ctx, cpu, FR_ES, 0);
 }
 
 void win_ne_forget_selector(win_ne_guest_api_context *ctx, win_ne_regs *cpu, uint16_t sel)
@@ -655,14 +645,16 @@ void win_ne_vm_return(void *opaque, win_ne_regs *cpu, uint16_t service)
     if (!ctx || !ctx->image || !cpu || !cpu->frame)
         return;
     win_ne_guest_image *g = (win_ne_guest_image *)ctx->image;
-    static const int segs[4] = { FR_DS, FR_ES, FR_FS, FR_GS };
-    uint16_t v;
-    for (int i = 0; i < 4; i++)
-        if (frame_get(ctx, cpu, segs[i], &v) && (v & ~3u)) {
-            win_ne_guest_present(g, v);
+    enum { GS, FS, FLAGS, ES, DS, SEGS };           /* as they are there, from FR_GS */
+    uint16_t v, in[SEGS];
+    if (frame_words(ctx, cpu, FR_GS, in, SEGS))
+        for (int i = 0; i < SEGS; i++) {
+            if (i == FLAGS || !(in[i] & ~3u) || (i == DS && in[DS] == in[ES]))
+                continue;
+            win_ne_guest_present(g, in[i]);
             /* a selector freed meanwhile (DPMI's): none */
-            if (segs[i] <= FR_FS && !win_ne_guest_selector_live(g, v))
-                frame_set(ctx, cpu, segs[i], 0);
+            if (i <= FS && !win_ne_guest_selector_live(g, in[i]))
+                frame_set(ctx, cpu, FR_GS + 2 * i, 0);
         }
     int at = service == WIN_NE_SERVICE_INT21 || service == WIN_NE_SERVICE_YIELD ? 4 :
              service == WIN_NE_SERVICE_BIOS ? 6 :

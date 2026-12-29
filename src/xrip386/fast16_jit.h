@@ -89,6 +89,7 @@ void jit16_move(uint8_t *arena, uint32_t size);         /* forgets all; from her
 void jit16_protected_start(uint8_t *arena, uint32_t size);      /* they are of 16-bit protected mode now, */
 void jit16_protected_stop(void);                        /* and are not any more: jit16_ready() */
 bool jit16_protected_ready(uint32_t extended);          /* before fast16_run() */
+void jit16_protected_tick(uint32_t ran);                /* as jit16_tick(), but how many have run */
 void jit16_wrote(uint32_t linear, uint32_t size);       /* near their code; */
 bool jit16_full(void);                  /* they could use more */
 

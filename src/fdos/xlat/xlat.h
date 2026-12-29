@@ -498,7 +498,8 @@ extern uint32_t fast32_ran[2];          /* instructions since the last look, by 
 #ifndef FAST32_MANY
 #define FAST32_MANY 150000u
 #endif
-void fast32_look(void);
+extern uint32_t fast32_sixteen_many;    /* so many of 16-bit code before its variant comes */
+void fast32_look(void);                 /* when fast32_ran has them */
 void fast32_tables_away(void);
 static inline bool fast32_variant(bool paged)
 {

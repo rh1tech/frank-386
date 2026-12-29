@@ -1006,15 +1006,17 @@ was reported in the captured benchmark round.
   at 800x600x16, before and after: boxes 576 and 1032/s, texts 1033 and
   1077, bitmaps 377 and 584, API calls 8209 and 10727, messages 1887 and
   2289.
-- [ ] Try on a board: descriptor tables in upper memory (DOS=UMB) for
-  fast16's segment loads and its traces. Until then no Win16 program had
-  either: LES 1.85 MIPS, far calls 1.91, memory within 4 KB 6.44, sieve 43/s.
-- [ ] An API call takes some 47000 clocks on a board, by the model of the
-  cache 3000 to 7000; messages and drawing are behind it alike. OWSPEED has
-  the cache misses of each test now (INT 2Fh AX=E30Eh) and the pauses
-  between 2000 calls: whether it waits for the memory or for something else.
+- [x] Descriptor tables in upper memory (DOS=UMB) for fast16's segment loads
+  and its traces: until then no Win16 program had either. On a board, before
+  and after: registers 9.46 and 34.65 MIPS, LES 1.85 and 15.53, far calls
+  1.91 and 13.92, memory within 4 KB 6.44 and 27.79, sieve 43 and 126/s.
+- [ ] Try on a board: calls of WINN that keep to a few KB of the cache, and a
+  Win16 program's turns by the clock (docs/FDOS-JIT-architecture.md, 81.2).
+  Before, OWSPEED: API calls 16484/s, messages 2679, boxes 1005, texts 1027,
+  bitmaps 586, sieve 126. By the model of the whole image: 55000, 9500, 2400,
+  2100, 1080, 530.
 - [ ] Win16 code's 32-bit instructions (66h) mostly leave fast16 for XRIP:
-  OWSPEED's regs32 0.96 MIPS, regs16 9.39.
+  OWSPEED's regs32 0.84 MIPS on a board, regs16 34.65. Its FPU test: 0.50.
 - [ ] A busy program's menu bar, scroll bars and MDI child windows still
   wait until it looks at its messages.
 - [ ] A click on a minimized program's icon does not open its system menu

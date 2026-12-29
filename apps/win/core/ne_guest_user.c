@@ -82,35 +82,38 @@ ne_user *ne_user_of(HTASK task)
     return NULL;
 }
 
+/* which of the program's classes a window's is; -1: none. Its name mostly is
+ * as the program registered it. */
+static int own_class(const ne_user *u, const wwnd *w)
+{
+    for (int i = 0; i < u->ncls; i++)
+        if (u->cls[i].proc && !strcmp(u->cls[i].name, w->cls->name))
+            return i;
+    char name[32];
+    lstrcpyn(name, w->cls->name, sizeof(name));
+    for (int i = 0; i < u->ncls; i++)
+        if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, name))
+            return i;
+    return -1;
+}
+
 /* a window of one of the program's classes */
 int ne_own_window(ne_user *u, HWND h)
 {
-    char name[32];
-    if (GetWindowTask(h) != u->task || !GetClassName(h, name, sizeof(name)))
-        return 0;
-    for (int i = 0; i < u->ncls; i++)
-        if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, name))
-            return 1;
-    return 0;
+    const wwnd *w = user_wnd(h);
+    return w && w->task == u->task && own_class(u, w) >= 0;
 }
 
 /* The native window procedure of every class a program registers: its own
  * procedure, found by the window's task and class name. */
 static LRESULT CALLBACK ne_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    HTASK task = GetWindowTask(h);
-    char name[32];
-    GetClassName(h, name, sizeof(name));
-    for (ne_user *u = programs; u; u = u->next) {
-        if (u->task != task)
-            continue;
-        win_ne_guest_api_context *c = u->ctx;
-        if (c->dead || c->exited || c->stopped)
-            break;
-        for (int i = 0; i < u->ncls; i++)
-            if (u->cls[i].proc && !lstrcmpi(u->cls[i].name, name))
-                return ne_message(u, u->cls[i].proc, h, msg, wp, lp);
-        break;
+    const wwnd *w = user_wnd(h);
+    ne_user *u = w ? ne_user_of(w->task) : NULL;
+    if (u && !u->ctx->dead && !u->ctx->exited && !u->ctx->stopped) {
+        int i = own_class(u, w);
+        if (i >= 0)
+            return ne_message(u, u->cls[i].proc, h, msg, wp, lp);
     }
     return DefWindowProc(h, msg, wp, lp);
 }

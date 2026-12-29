@@ -616,7 +616,16 @@ static void arm_app_fix_next_prev(const fdos_psram_span *span,
     next->prev_size = arm_app_block_size(block);
 }
 
-static void arm_app_split_allocated(const fdos_psram_span *span,
+/* A free block, or one that took in its free neighbour, where the search for a
+ * free one starts now: free_from is always the start of a block */
+static void arm_app_free_from(fdos_psram_span *span, const arm_app_heap_block *block)
+{
+  ULONG offset = (ULONG)((uintptr_t)block - arm_app_span_begin(span));
+  if (offset < span->free_from)
+    span->free_from = offset;
+}
+
+static void arm_app_split_allocated(fdos_psram_span *span,
                                     arm_app_heap_block *block, ULONG wanted)
 {
   ULONG old_size = arm_app_block_size(block);
@@ -630,6 +639,7 @@ static void arm_app_split_allocated(const fdos_psram_span *span,
     block->size_flags = wanted;
     arm_app_init_block(tail, remainder, wanted);
     arm_app_fix_next_prev(span, tail);
+    arm_app_free_from(span, tail);
   } else {
     block->size_flags = old_size;
     arm_app_fix_next_prev(span, block);
@@ -677,16 +687,23 @@ static void *arm_app_psram_malloc_for(UWORD owner, size_t size)
 
   while ((span = fdos_native_span_next(owner, span)) != NULL) {
     arm_app_heap_block *last = NULL;
-    for (block = (arm_app_heap_block *)arm_app_span_begin(span);
+    ULONG begin = (ULONG)arm_app_span_begin(span), free_from = UINT32_MAX;
+    for (block = (arm_app_heap_block *)(begin + span->free_from);
          block; block = arm_app_next(span, block)) {
       if (!arm_app_block_valid(span, block))
         return NULL;
-      if (arm_app_block_is_free(block) && arm_app_block_size(block) >= wanted) {
+      last = block;
+      if (!arm_app_block_is_free(block))
+        continue;
+      if (free_from == UINT32_MAX)
+        span->free_from = free_from = (ULONG)(uintptr_t)block - begin;
+      if (arm_app_block_size(block) >= wanted) {
         arm_app_split_allocated(span, block, wanted);
         return block + 1;
       }
-      last = block;
     }
+    if (free_from == UINT32_MAX)
+      span->free_from = (ULONG)(uintptr_t)last - begin;
 
     ULONG old_size = span->size;
     ULONG tail = arm_app_block_is_free(last) ? arm_app_block_size(last) : 0;
@@ -772,6 +789,7 @@ static void arm_app_psram_free(fdos_psram_span *span, void *ptr)
     fdos_native_span_set_size(span, 0);
     return;
   }
+  arm_app_free_from(span, block);
   block->size_flags = size | ARM_APP_BLOCK_FREE;
   arm_app_fix_next_prev(span, block);
   if (!arm_app_next(span, block))
@@ -787,8 +805,10 @@ static void *arm_app_psram_realloc(fdos_psram_span *span,
 
   ULONG available = arm_app_block_size(block);
   arm_app_heap_block *next = arm_app_next(span, block);
-  if (wanted > available && next && arm_app_block_is_free(next))
+  if (wanted > available && next && arm_app_block_is_free(next)) {
     available += arm_app_block_size(next);
+    arm_app_free_from(span, block);
+  }
 
   if (wanted > available) {
     ULONG old_size = span->size;

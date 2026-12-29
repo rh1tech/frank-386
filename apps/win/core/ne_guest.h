@@ -122,6 +122,7 @@ typedef struct {
  * offset; cs 0 none) and local heap's size; when it was loaded completely
  * (its dependencies first: the order its entries are called in), whether
  * that has been done. */
+#define WIN_NE_GUEST_FOUND 32u
 #define WIN_NE_GUEST_DLLS 32u
 #define WIN_NE_GUEST_DLL_SEGMENTS 256u   /* Delphi with OLE 2: 218 in 16 DLLs */
 typedef struct {
@@ -171,6 +172,8 @@ typedef struct {
      * segment its loader is loading (0: none), the loader's stack (a
      * global block) */
     uint16_t module_db, loading, loader_stack;
+    /* where win_ne_guest_find() found a selector last, by its low bits */
+    uint16_t found[WIN_NE_GUEST_FOUND];
 } win_ne_guest_image;
 
 /* The service of a guest without a program (win_ne_guest_load's path NULL):
@@ -339,6 +342,8 @@ uint32_t win_pe_task_callback(void *pe, uint32_t proc, const uint16_t *words, in
  * the one at n freed */
 uint32_t win_pe_task_alloc(void *pe, uint32_t n, int free_it);
 int win_ne_guest_present(win_ne_guest_image *g, uint16_t sel);
+/* the segment of a selector, in memory or not; NULL: none of the program's */
+win_ne_guest_segment *win_ne_guest_find(win_ne_guest_image *g, uint16_t sel);
 uint32_t win_ne_guest_discardable(void);
 uint32_t win_ne_guest_compact(uint32_t bytes);
 

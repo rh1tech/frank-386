@@ -73,9 +73,10 @@ const char *win_pe_service_name(uint16_t service, char *buf, size_t cap);
 extern void (*win_ne_trace_enter)(uint16_t service);
 extern void (*win_ne_trace_call)(uint16_t service, uint16_t cs, uint16_t ip, uint32_t result);
 extern void (*win_ne_trace_turn)(uint16_t cs, uint16_t ip);
-/* WINN's win_busy, after each call a program makes: nonzero, input has
- * waited, the program yields there (as it does every 64 calls anyway).
- * NULL: only the count. */
-extern int (*win_ne_busy)(void);
+/* WINN's user_turn_due, after each call a program makes, and after a burst of
+ * its computing: nonzero, the last turn is some ms ago, the program yields.
+ * Only a look at the clock, as the CPU can be in the program. NULL: each
+ * burst, and every 64 calls. */
+extern int (*win_ne_turn)(void);
 
 #endif

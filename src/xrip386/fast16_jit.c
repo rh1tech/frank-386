@@ -2655,17 +2655,45 @@ void jit16_protected_stop(void)
     jit32_code_size = 0;
     jit16_unmarked();
 }
-/* Before fast16_run(): are there traces? so much extended memory */
-bool jit16_protected_ready(uint32_t size)
+/* What a call of WINN runs each time: behind that variant of fast32 (whose
+ * place in SRAM nobody else can have while `prot`), as f16s_gate(). */
+#if defined(NO_PAGING) && defined(__ARM_ARCH_8M_MAIN__)
+#define IN_SIXTEEN __attribute__((noinline, section(".fast32s.text")))
+#else
+#define IN_SIXTEEN __attribute__((noinline))
+#endif
+static __attribute__((noinline)) void other_things(uint32_t size)
 {
-    if (!prot) return false;
     if (size != extended) { extended = size; jit16_stale = true; }
     if (jit16_stale) jit16_reset();
     if (xlat_write_hi) jit16_code_written();
+    if (memcmp(tables_now, &xrip_protection, sizeof(tables_now))) other_context();
+}
+/* Before fast16_run(): are there traces? so much extended memory */
+bool IN_SIXTEEN jit16_protected_ready(uint32_t size)
+{
+    if (!prot) return false;
     const uint32_t *const now = &xrip_protection.gdt.base;
-    if ((now[0] ^ tables_now[0]) | (now[1] ^ tables_now[1]) | (now[2] ^ tables_now[2]) | (now[3] ^ tables_now[3])) other_context();
+    if ((size ^ extended) | jit16_stale | xlat_write_hi | (now[0] ^ tables_now[0]) | (now[1] ^ tables_now[1]) |
+        (now[2] ^ tables_now[2]) | (now[3] ^ tables_now[3]))
+        other_things(size);
     cpu_state.f16.killed = 0;
     return true;
+}
+/* jit16_tick() for these: so many have run */
+static __attribute__((noinline)) void protected_period(void)
+{
+    ticks = PERIOD;
+    jit16_tick(1);
+}
+void IN_SIXTEEN jit16_protected_tick(uint32_t ran)
+{
+    static uint32_t some;
+    some += ran;
+    if (some < 1024u) return;
+    ticks += some / 1024u;
+    some %= 1024u;
+    if (ticks >= PERIOD) protected_period();
 }
 /* jit32_written() for these traces */
 void jit16_wrote(uint32_t linear, uint32_t size)

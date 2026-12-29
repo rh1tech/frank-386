@@ -3243,10 +3243,10 @@ f16_movzx_m:
     blo     f16_protected_op
 83: PBASE
 .endm
-.macro PCODE                    /* the same level, 16 bits; the base in r9 */
+.macro PCODE other=f16_protected_op     /* the same level, 16 bits; the base in r9 */
     and     r9, lr, #0x9D00     /* present, code, not conforming, used before */
     cmp     r9, #0x9900
-    bne     f16_protected_op
+    bne     \other
     tst     lr, #0x400000
     bne     f16_protected_op
     push    {r0}
@@ -3407,7 +3407,11 @@ f16_fast_far:              /* the same with the address in the code: 9A EA */
     bics    r9, r12, #3
     beq     f16_protected_op
     PDESCRIPTOR
+#if FAST16_JIT
+    PCODE   .Lp_gate
+#else
     PCODE
+#endif
     cmp     r2, #0xEA
     beq     .Lp_code
     ldr     r3, [r6, #S_CBASE]
@@ -3454,6 +3458,27 @@ f16_fast_far:              /* the same with the address in the code: 9A EA */
     uxth    r2, r2
     PUSH2
     b       .Lp_code
+#if FAST16_JIT
+.Lp_gate:                       /* a call gate of the 286: a call of WINN */
+    and     r9, lr, #0x9F00
+    cmp     r9, #0x8400
+    it      eq
+    cmpeq   r2, #0x9A
+    bne     f16_protected_op
+    push    {r1, r2}
+    ldr     r1, [r6, #S_CBASE]
+    subs    r1, r4, r1
+    adds    r1, r1, #4
+    mov     r0, r12
+    bl      f16s_gate
+    pop     {r1, r2}
+    cmp     r0, #1
+    blo     f16_protected_op    /* (nothing is done) */
+    ldr     r0, [r6, #S_IP]
+    add     lr, r7, #T_EA
+    beq.w   .Lrebase
+    b.w     .Lleave
+#endif
 /* x87 instructions, WAIT, LAHF and SAHF: XRIP would have them one by one */
     .thumb_func
     .global f16_fast_x87_r, f16_fast_x87_m

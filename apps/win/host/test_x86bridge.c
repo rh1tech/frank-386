@@ -26,7 +26,7 @@ static void original_out(void *io, int port, uint16_t value)
 
 static void fake_step(CPU *cpu, int count)
 {
-    assert(count == 4096);
+    assert(count == 65536);
     if (state.phase == 0) {
         cpu->cb.io_write16(cpu->cb.io, 0x1234, 0x4321);
         cpu->cb.io_write16(cpu->cb.io, WINX86_BRIDGE_PORT, 3);
@@ -63,7 +63,7 @@ static int reject_service(void *opaque, CPU *cpu, uint16_t id)
 
 static void fault_step(CPU *cpu, int count)
 {
-    assert(count == 4096);
+    assert(count == 65536);
     cpu->gprx[regbx].r16 = 6;
     cpu->cb.io_write16(cpu->cb.io, WINX86_BRIDGE_PORT, WINX86_BRIDGE_FAULT);
 }

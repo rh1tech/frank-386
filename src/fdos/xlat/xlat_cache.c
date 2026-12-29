@@ -751,7 +751,7 @@ static void fast32_traces_stop(void)
 }
 uint8_t fast32_asked;
 uint32_t fast32_ran[2];
-static uint32_t sixteen_many;           /* so many instructions of 16-bit code before its variant comes */
+uint32_t fast32_sixteen_many;
 bool fast32_other(unsigned variant)
 {
     /* Each time costs a copy of the code: not for a few instructions */
@@ -760,7 +760,7 @@ bool fast32_other(unsigned variant)
     fast32_tables_away();
     traces_room_back();
     fast32_traces_stop();
-    if (fast32_16 && sixteen_many < 64u * FAST32_MANY) sixteen_many *= 2u;      /* (it goes again) */
+    if (fast32_16 && fast32_sixteen_many < 64u * FAST32_MANY) fast32_sixteen_many *= 2u;  /* (it goes again) */
     fast32_paged = variant == FAST32_PAGED;
     fast32_16 = variant == FAST32_16;
     fast32_ran[0] = fast32_ran[1] = 0;
@@ -793,7 +793,7 @@ bool fast32_other(unsigned variant)
 void fast32_look(void)
 {
     const uint32_t other = fast32_ran[0], own = fast32_ran[1];
-    if (other / 8u + own < sixteen_many) return;
+    if (other / 8u + own < fast32_sixteen_many) return;
     fast32_ran[0] = fast32_ran[1] = 0;
     if (!fast32_16 && own / 7u > other) fast32_other(FAST32_16);
 }
@@ -823,7 +823,7 @@ bool fast32_load(uint32_t now)
 #endif
     fast32_paged = fast32_16 = false;
     fast32_ran[0] = fast32_ran[1] = 0;
-    sixteen_many = native_guests ? FAST32_MANY / 16u : FAST32_MANY;     /* (WINN: a Win16 program, most likely) */
+    fast32_sixteen_many = native_guests ? FAST32_MANY / 16u : FAST32_MANY;  /* (WINN: a Win16 program, most likely) */
     fast32_flat();
     room_wait_anew();
     return fast32_loaded = true;

@@ -242,10 +242,13 @@ static __attribute__((noinline)) int generic(args *a, ne_user *u, uint16_t servi
             break;
         case 'S': case 'B': case 'b': p.size += (raw[i + 1] & 0xffffu) + 4u; break;
         case 'A': p.size += (raw[i + 1] & 0xffffu) * sizeof(POINT) + 4u; break;
-        default: p.size += 16; break;
+        case 'R': case 'r': p.size += sizeof(RECT); break;
+        case 'p': p.size += sizeof(POINT); break;
+        case 'q': p.size += sizeof(int); break;
         }
     }
-    p.mem = (uint8_t *)win_alloc(p.size);
+    uint32_t few[16];                       /* (mostly: no walk through the heap) */
+    p.mem = p.size <= sizeof(few) ? (uint8_t *)few : (uint8_t *)win_alloc(p.size);
     if (!p.mem)
         return 1;
     for (int i = 0; i < n && !a->bad; i++) {
@@ -397,7 +400,8 @@ static __attribute__((noinline)) int generic(args *a, ne_user *u, uint16_t servi
         }
         }
     }
-    win_free(p.mem);
+    if (p.mem != (uint8_t *)few)
+        win_free(p.mem);
     *v = sig[0] == 'i' ? (uint16_t)res : sig[0] == 'w' ? (uint16_t)res : res;
     *dword = sig[0] == 'd';
     return 1;
@@ -2722,15 +2726,42 @@ static __attribute__((noinline)) int get_object(args *a, uint32_t *v)
     return 1;
 }
 
-int ne_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
+/* the services of the groups in the other files, and the large ones here */
+static __attribute__((noinline)) int group_call(args *a, ne_user *u, uint16_t service, uint32_t *v,
+                                                int *dword)
 {
-    win_ne_guest_api_context *c = a->ctx;
     if (service < 0x1000u && (local_service(a, u, service, v) || global_service(a, u, service, v, dword)))
         return 1;
-    if (ne_dos_service(a, u, service, v, dword) || text_service(a, service, v, dword) ||
-        bitmap_service(a, service, v, dword) || ne_kernel_service(a, u, service, v, dword) ||
-        ne_sys_service(a, u, service, v, dword) || ne_more_service(a, u, service, v, dword))
+    return ne_dos_service(a, u, service, v, dword) || text_service(a, service, v, dword) ||
+           bitmap_service(a, service, v, dword) || ne_kernel_service(a, u, service, v, dword) ||
+           ne_sys_service(a, u, service, v, dword) || ne_more_service(a, u, service, v, dword);
+}
+
+static int single_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword);
+
+int ne_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
+{
+    /* USER's and GDI's that no group has, each known from its first call on: a
+     * group has a service or not, whatever its arguments. Asking all of them
+     * is a walk through ten files, some 8000 clocks on the board */
+    static uint32_t no_group[2][0x400u / 32u];
+    const unsigned i = service & 0x3ffu;
+    uint32_t *no = (service & ~0x3ffu) == 0x1000u ? &no_group[0][i / 32u] :
+                   (service & ~0x3ffu) == 0x3000u ? &no_group[1][i / 32u] : NULL;
+    const uint32_t bit = 1u << i % 32u;
+    if (no && *no & bit)
+        return single_call(a, u, service, v, dword);
+    if (group_call(a, u, service, v, dword))
         return 1;
+    const int r = single_call(a, u, service, v, dword);
+    if (r && no)
+        *no |= bit;
+    return r;
+}
+
+static int single_call(args *a, ne_user *u, uint16_t service, uint32_t *v, int *dword)
+{
+    win_ne_guest_api_context *c = a->ctx;
     if (service == WIN_NE_SERVICE_KEYBOARD + 4u) { /* KEYBOARD.4 ToAscii */
         /* Microsoft RusLat (1992) uses private KEYBOARD.DRV virtual keys:
          * 88h selects Latin, 89h Russian, 8Ah queries the active layout.

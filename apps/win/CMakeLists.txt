@@ -87,4 +87,8 @@ endfunction()
 
 win_ez_target(winn winn.exe)
 win_ez_target(win_loader win.com)
+# WINN's functions in the order of call_path.ld
+target_compile_options(winn PRIVATE -ffunction-sections)
+target_link_options(winn PRIVATE -Wl,--script=${CMAKE_CURRENT_SOURCE_DIR}/call_path.ld)
+set_target_properties(winn PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/call_path.ld)
 add_dependencies(win_loader winn)
