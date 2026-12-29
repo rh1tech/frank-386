@@ -1947,7 +1947,7 @@ void xrip_abort_cpu(CPU *cpu, int code)
 }
 
 /* apps/api/cpu.h */
-void xrip_cpu_switch(CPU *cpu, cpu_switch_t *save, const cpu_switch_t *load)
+static inline __attribute__((always_inline)) void cpu_switch(CPU *cpu, cpu_switch_t *save, const cpu_switch_t *load)
 {
     flags_now();
     if (save) {
@@ -1970,7 +1970,7 @@ void xrip_cpu_switch(CPU *cpu, cpu_switch_t *save, const cpu_switch_t *load)
     }
     if (!load) return;
     for (unsigned i = 0; i < 8u; ++i) cpu->gprx[i].r32 = load->gpr[i];
-    set_cr0((cr0 & ~CR0_PE) | (load->cr0 & CR0_PE));
+    if ((cr0 ^ load->cr0) & CR0_PE) set_cr0(cr0 ^ CR0_PE);
     for (unsigned i = 0; i < 6u; ++i) {
         segregs[i] = (uint16_t)load->seg[i];
         segment_base[i] = load->base[i];
@@ -1987,6 +1987,20 @@ void xrip_cpu_switch(CPU *cpu, cpu_switch_t *save, const cpu_switch_t *load)
     cpu->ip = cpu->next_ip = load->ip;
     cpu->prefetch_base = (u32)-1;
     cpu->i286_irq_shadow = false;
+}
+#if FAST16_JIT && FAST32
+/* (twice in each call of WINN: f16s_gate()) */
+static void F32_SIXTEEN(cpu_switch_near)(CPU *cpu, cpu_switch_t *save, const cpu_switch_t *load) { cpu_switch(cpu, save, load); }
+#endif
+void xrip_cpu_switch(CPU *cpu, cpu_switch_t *save, const cpu_switch_t *load)
+{
+#if FAST16_JIT && FAST32
+    if (fast32_loaded && fast32_16) {
+        cpu_switch_near(cpu, save, load);
+        return;
+    }
+#endif
+    cpu_switch(cpu, save, load);
 }
 
 CPU *cpu_new(int gen, CPU_CB **callbacks)

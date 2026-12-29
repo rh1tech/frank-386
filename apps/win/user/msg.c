@@ -1092,6 +1092,12 @@ int win_busy(void)
     return now_ms() - last_pump >= TURN_MS;
 }
 
+/* A program that computes, or calls and calls, gives the others a turn (and
+ * the input, and what plays) so long after the last. The turn costs the
+ * board 0.5 ms and more. */
+#define PROGRAM_MS  8u
+int user_turn_due(void) { return now_ms() - last_pump >= PROGRAM_MS; }
+
 void win_ddi_mouse_track(int x, int y)
 {
     int sw = win_sys.screen.width, sh = win_sys.screen.height;

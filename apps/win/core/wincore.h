@@ -540,6 +540,7 @@ void   user_cursor_refresh(void);
  * waited long enough that the caller should give the tasks a turn, where
  * it can (Yield) */
 int    win_busy(void);
+int    user_turn_due(void);
 
 /* module.c: an EZ image loaded and relocated */
 winapp_info *win_ez_read_info(const char *path);        /* win_alloc'd or NULL */

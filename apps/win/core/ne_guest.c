@@ -1660,6 +1660,43 @@ static win_ne_guest_segment *vm_segment(win_ne_guest_image *g, uint16_t sel, int
     return NULL;
 }
 
+/* The segment of a selector: one of the program's, its PSP, a block of
+ * GlobalAlloc's, one of its DLLs'; one that is out of memory, too. NULL: none.
+ * Each word a call takes from its caller's stack comes here, and a program can
+ * have hundreds of them: the place where it was last is looked at first. */
+static win_ne_guest_segment *segment_at(win_ne_guest_image *g, unsigned at)
+{
+    if (at <= g->info.segment_count)
+        return at ? &g->segments[at] : NULL;
+    at -= g->info.segment_count + 1u;
+    if (!at)
+        return &g->psp;
+    if (--at < WIN_NE_GUEST_GLOBALS)
+        return g->globals[at].linear ? &g->globals[at] : NULL;
+    at -= WIN_NE_GUEST_GLOBALS;
+    return at < g->dll_segment_count &&
+           (g->dll_segments[at].linear || g->dll_segments[at].vm & WIN_NE_VM_ABSENT) ?
+           &g->dll_segments[at] : NULL;
+}
+
+win_ne_guest_segment *win_ne_guest_find(win_ne_guest_image *g, uint16_t sel)
+{
+    sel &= (uint16_t)~3u;
+    if (!g || !sel || !g->segments || sel == (g->thunk3_selector & ~3u))    /* (its calls') */
+        return NULL;
+    uint16_t *found = &g->found[(sel >> 3) % WIN_NE_GUEST_FOUND];
+    win_ne_guest_segment *s = segment_at(g, *found);
+    if (s && (s->selector & ~3u) == sel)
+        return s;
+    const unsigned n = g->info.segment_count + 2u + WIN_NE_GUEST_GLOBALS + g->dll_segment_count;
+    for (unsigned i = 1; i < n; i++)
+        if ((s = segment_at(g, i)) != NULL && (s->selector & ~3u) == sel) {
+            *found = (uint16_t)i;
+            return s;
+        }
+    return NULL;
+}
+
 /* its descriptor written to the program's GDT (the guest's and the host's
  * copy): present at linear, or not present */
 static int vm_descriptor(win_ne_guest_image *g, win_ne_guest_segment *s)
@@ -1714,16 +1751,24 @@ static int vm_discard_one(void)
     return 1;
 }
 
+static int load_absent(win_ne_guest_image *g, uint16_t sel);
+
 int win_ne_guest_present(win_ne_guest_image *g, uint16_t sel)
+{
+    win_ne_guest_segment *s = win_ne_guest_find(g, sel);
+    if (!s || !(s->vm & WIN_NE_VM_DEMAND))
+        return -1;
+    s->used = ++vm_clock;
+    return s->vm & WIN_NE_VM_ABSENT ? load_absent(g, sel) : 1;
+}
+
+static __attribute__((noinline)) int load_absent(win_ne_guest_image *g, uint16_t sel)
 {
     int dll;
     uint16_t segno;
     win_ne_guest_segment *s = vm_segment(g, sel, &dll, &segno);
     if (!s)
         return -1;
-    s->used = ++vm_clock;
-    if (!(s->vm & WIN_NE_VM_ABSENT))
-        return 1;
     /* its module's segments as they have their selectors (the fixups to
      * them), its file, its imports as they were resolved at the load */
     win_ne_info info;

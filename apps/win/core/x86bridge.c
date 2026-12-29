@@ -64,7 +64,9 @@ int winx86_run(CPU *cpu, winx86_service_fn service, void *opaque,
         cpu->native_done = false;
         winx86_frame *outer = active_frame;
         active_frame = &frame;
-        cpu->ext_accessors->step(cpu, 4096);
+        /* as DOS programs' (PC_STEP_OPS): 400 us end it, what is around a
+         * burst costs as much as thousands of instructions */
+        cpu->ext_accessors->step(cpu, 65536);
         active_frame = outer;
         if (!frame.pending) {
             if (cpu->native_done) {

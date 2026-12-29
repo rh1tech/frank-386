@@ -28,6 +28,13 @@ uint16_t win_ne_guest_dll_instance(const win_ne_guest_image *g, int dll)
     (void)g; (void)dll;
     return 0;
 }
+win_ne_guest_segment *win_ne_guest_find(win_ne_guest_image *g, uint16_t sel)
+{
+    for (uint16_t i = 1; i <= g->info.segment_count; i++)
+        if ((g->segments[i].selector & ~3u) == (sel & ~3u))
+            return &g->segments[i];
+    return NULL;
+}
 static CPU cpu;
 static PC pc = { &cpu };
 static CPU_ext_accessors_t ext;
@@ -113,8 +120,8 @@ int main(void)
     cpu.gprx[regbx].r32 = 0x11223344u;
     cpu.gprx[regsp].r16 = 0x7ff0;
     set_flags(&cpu, 0x202u, 0);
-    win_cpu_snapshot original;
-    save_cpu(&cpu, &original);
+    dos_context_t original;
+    keep_dos(&cpu, &original, NULL);
 
     for (unsigned i=0; i<6; ++i) selectors[i] = rm_cs;
     cpu.gprx[regbx].r32 = 0x55667788u;
@@ -152,7 +159,7 @@ int main(void)
     win_ne_guest_api_context api = { .image = &img, .read = read_guest, .path = "TEST.EXE", .show = 1 };
     win_ne_native_gate gate = { .dos_context = &original, .api = &api, .scratch_linear = scratch,
                                 .ring0_linear = ring0, .rm_segment = rm_cs, .ring0_selector = 0x68 };
-    assert(invoke_native(&gate, &cpu, 0x1001));
+    assert(invoke_native(&gate, &cpu, 0x1001, NULL));
     assert(modal_calls == 1 && !api.invalid_args);
     assert(cpu.gprx[regax].r16 == 1 && cpu.gprx[regdx].r16 == 0);
     assert(cpu.gprx[regbx].r32 == 0x55667788u);
@@ -163,9 +170,9 @@ int main(void)
     /* a call through the gate with no ring 3 caller's frame (the ring 0
      * stack's top), or a CALL_SP outside the ring 0 stack: refused */
     store16(scratch+WIN_NE_BOOT_CALL_SP_OFFSET, 0x2fcu);
-    assert(!invoke_native(&gate, &cpu, 0x1001));
+    assert(!invoke_native(&gate, &cpu, 0x1001, NULL));
     store16(scratch+WIN_NE_BOOT_CALL_SP_OFFSET, 0x10u);
-    assert(!invoke_native(&gate, &cpu, 0x1001) && modal_calls == 1);
+    assert(!invoke_native(&gate, &cpu, 0x1001, NULL) && modal_calls == 1);
     puts("ne RM native gate context: PASS");
     return 0;
 }

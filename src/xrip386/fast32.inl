@@ -197,9 +197,10 @@ static __attribute__((always_inline)) inline bool f16_code(uint16_t selector, ui
 static inline uint32_t f16_stack(void) { return SS_BASE + (stack32 ? dwordregs[regsp] & 0xFFFF0000u : 0u); }
 
 /* A far call through a gate to an inner level, 16-bit code (WINN: every call
- * of a Windows function). XRIP's far_call() does it, if nothing can fault;
- * else, or if it is something else, false. */
-static __attribute__((noinline)) bool f16_gate(uint16_t selector, uint32_t ip)
+ * of a Windows function), if nothing can fault; else, or if it is something
+ * else, false. fast16's tables stay: what they leave to XRIP at the outer
+ * level it can do at the inner one, and WINN's code there is one OUT. */
+static inline __attribute__((always_inline)) bool f16_through_gate(uint16_t selector, uint32_t ip)
 {
     descriptor_t gate, code, stack;
     if (cr0 & CR0_PG || !read_descriptor(selector, &gate)) return false;
@@ -209,14 +210,45 @@ static __attribute__((noinline)) bool f16_gate(uint16_t selector, uint32_t ip)
         descriptor_dpl(code) >= cpl)
         return false;
     const uint32_t level = descriptor_dpl(code);            /* as load_inner_stack() */
-    if (!read_descriptor(system_read16(tr.base + 4u + level * (tss32 ? 8u : 4u) + (tss32 ? 4u : 0u)), &stack) ||
-        !is_segment(stack) || !is_present(stack))
+    const uint16_t ss = system_read16(tr.base + 4u + level * (tss32 ? 8u : 4u) + (tss32 ? 4u : 0u));
+    if (!read_descriptor(ss, &stack) || !is_segment(stack) || !is_present(stack))
         return false;
-    XRIP_IP = ip;
-    far_call(selector, 0, false);
-    f16_tables(cpl <= iopl ? F16_PROTECTED : F16_NO_IO);
+    const uint16_t sp = tss32 || type != 4u || gate.high & 0x1Fu || stack32 || is_big(stack) ? 0u : system_read16(tr.base + 2u + level * 4u);
+    if (sp < 8u) {                                          /* a gate of the 386, with parameters, ... */
+        XRIP_IP = ip;
+        far_call(selector, 0, false);
+        return true;
+    }
+    const uint32_t base = descriptor_base(stack);
+    mem_write32(base + sp - 4u, (uint32_t)XRIP_SS << 16 | XRIP_SP);
+    mem_write32(base + sp - 8u, (uint32_t)XRIP_CS << 16 | (uint16_t)ip);
+    XRIP_SS = ss;
+    SS_BASE = base;
+    XRIP_SP = (uint16_t)(sp - 8u);
+    set_code_segment((uint16_t)(gate.low >> 16), code, (uint8_t)level, gate.low & 0xFFFFu);
     return true;
 }
+static __attribute__((noinline)) bool f16_gate(uint16_t selector, uint32_t ip) { return f16_through_gate(selector, ip); }
+#if FAST16_JIT
+/* The same for f16_fast_far, with the OUT that WINN has behind its gate: a
+ * call of Windows is over here, and nothing of it is in flash, where it and
+ * WINN would take the cache from each other. 0: nothing is done; 1: go on;
+ * 2: leave fast16_run(). */
+uint32_t F32_SIXTEEN(f16s_gate)(uint32_t selector, uint32_t ip)
+{
+    if (!f16_through_gate((uint16_t)selector, ip)) return 0;
+    const uint32_t out = stack32 || cpl > iopl ? 0u : mem_read16(CS_BASE + XRIP_IP);
+    cpu_state.f16.stack = f16_stack();
+    if ((out & 0xFFu) != 0xE7u) return stack32 ? 2u : 1u;
+    uint32_t kept[sizeof(f16_state_t) / 4u];    /* (who handles the port may run the guest: f16_out()) */
+    volatile uint32_t *const now = (volatile uint32_t *)&cpu_state.f16;
+    for (uint32_t k = 0; k < sizeof(kept) / 4u; ++k) kept[k] = now[k];
+    XRIP_IP += 2u;
+    port_write_sized((uint16_t)(out >> 8), XRIP_AX, 2);
+    for (uint32_t k = 0; k < sizeof(kept) / 4u; ++k) now[k] = kept[k];
+    return 2;
+}
+#endif
 
 /* An instruction that loads a segment register; ip: after its ModR/M and
  * displacement. 0: nothing is done, XRIP runs it; 2: SP is not enough any

@@ -11,6 +11,9 @@ typedef struct fdos_psram_span {
     uint16_t owner;
     uint8_t locks;
     uint8_t used;
+    /* task.c's: a block starts there, and none below it is free: where the
+     * next search for one begins, not at the first of hundreds in use */
+    uint32_t free_from;
 } fdos_psram_span;
 
 fdos_psram_span *fdos_native_span_next(uint16_t owner, fdos_psram_span *previous);

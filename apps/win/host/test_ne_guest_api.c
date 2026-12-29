@@ -65,6 +65,14 @@ static void port_io(uint16_t port, int bytes, int out, uint16_t *v)
         *v = bytes == 2 ? 0x5aa5 : 0xa5;
 }
 
+win_ne_guest_segment *win_ne_guest_find(win_ne_guest_image *g, uint16_t sel)
+{
+    for (uint16_t i = 1; g && i <= g->info.segment_count; i++)
+        if ((g->segments[i].selector & ~3u) == (sel & ~3u))
+            return &g->segments[i];
+    return NULL;
+}
+
 int main(void)
 {
     win_ne_regs cpu;

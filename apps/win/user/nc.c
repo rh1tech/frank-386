@@ -381,7 +381,7 @@ void user_nc_paint(wwnd *w) { nc_paint_ex(w, 0, NULL); }
  * back-to-front order. Reentrancy guard: painting an icon uses GDI itself. */
 static int icons_overlaying;
 
-static void overlay_icon_tree(wwnd *w, const RECT *damage, const wrgn *limit)
+static void overlay_icon_tree(wwnd *w, const RECT *damage, wrgn *limit)
 {
     if (!w)
         return;
@@ -390,8 +390,11 @@ static void overlay_icon_tree(wwnd *w, const RECT *damage, const wrgn *limit)
         return;
     if (w->style & WS_MINIMIZE) {
         RECT intersection;
-        if (IntersectRect(&intersection, &w->rc, damage))
+        if (IntersectRect(&intersection, &w->rc, damage)) {
+            if (!limit->n)              /* (each drawing comes here: no memory for nothing) */
+                wrgn_set_rect(limit, damage);
             nc_paint_ex(w, 0, limit);
+        }
     }
     overlay_icon_tree(w->child, damage, limit);
 }
@@ -405,7 +408,6 @@ void user_overlay_icons(HWND source, const RECT *damage)
         return;                         /* its own completed icon is handled above */
     wrgn limit;
     wrgn_init(&limit);
-    wrgn_set_rect(&limit, damage);
     icons_overlaying = 1;
     overlay_icon_tree(U.desktop->child, damage, &limit);
     icons_overlaying = 0;

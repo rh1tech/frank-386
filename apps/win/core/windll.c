@@ -21,6 +21,7 @@ typedef struct {
     const win_dll_info *info;
     void *raw;                      /* the image (on the target) */
     HANDLE h;                       /* its module handle */
+    void (*wave)(void);             /* MMSYSTEM's: what plays goes on */
     int users;                      /* the uses of all tasks */
     char path[128];
 } dslot;
@@ -189,6 +190,9 @@ int win_dll_load(const char *name)
         lstrcpy(s->name, m);
         s->info = info;
         s->h = win_handle_alloc(WOBJ_MODULE, s);
+        const win_dll_export *e = strcmp(m, "MMSYSTEM") ? NULL :
+            win_dll_export_of(i, 0, "WinWaveService");
+        s->wave = e ? (void (*)(void))e->native : NULL;
     }
     if (!ref(i)) {
         if (!slots[i].users)
@@ -288,11 +292,9 @@ const win_dll_export *win_dll_export_of(int slot, uint16_t ordinal, const char *
  * already owns MMSYSTEM, and the lookup tolerates it being unloaded. */
 void win_dll_audio_service(void)
 {
-    int slot = win_dll_find("MMSYSTEM");
-    const win_dll_export *e = slot >= 0 ?
-        win_dll_export_of(slot, 0, "WinWaveService") : NULL;
-    if (e && e->native)
-        ((void (*)(void))e->native)();
+    for (int i = 0; i < DLL_SLOTS; i++)
+        if (slots[i].wave)
+            slots[i].wave();
 }
 
 /* ---------------------------------------------------------------- KERNEL */

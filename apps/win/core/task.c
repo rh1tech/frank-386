@@ -273,7 +273,7 @@ void task_init(void)
     cur = &kernel_task;
     win_file_task_init(&kernel_task, NULL);
 #ifdef TASK_NE
-    win_ne_busy = win_busy;             /* a program's long run of calls */
+    win_ne_turn = user_turn_due;        /* a program's long run of calls */
     win_ne_reading = busy_reading;      /* its file read as it loads */
 #endif
 }

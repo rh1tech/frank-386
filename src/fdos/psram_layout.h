@@ -15,7 +15,7 @@
 
 /* Bottom of the native stack arena, outside the XMS and FatFs pools. */
 #define FDOS_NATIVE_SPANS 64u
-#define FDOS_NATIVE_SPAN_TABLE_SIZE 768u
+#define FDOS_NATIVE_SPAN_TABLE_SIZE 1024u
 
 /* The guest RAM limit excludes any Lo-tech EMS backing store. */
 static inline size_t fdos_native_stack_top(size_t usable, size_t guest)

@@ -1117,6 +1117,7 @@ static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
     fast16_retired += ran;
 #endif
     if (ran >= count) return count;
+    if (c->native_done) again = true;           /* a port's handler wants out */
     const uint32_t more = again ? 0u : f32_step(c, count - ran);
     if (again || more) {
         F16_STAT(fast16_stats.fast32_insns += more;)
@@ -1145,9 +1146,12 @@ static void F16_RUN(run_guest)(uint32_t count)
 #endif
 #if FAST32
     if (may && fast32_loaded) {
-        fast32_look();
-        if (fast32_16) jit16_tick(count);
-        else jit32_tick(count);
+        if (fast32_ran[0] / 8u + fast32_ran[1] >= fast32_sixteen_many) fast32_look();
+        if (fast32_16) {                        /* (of the count a call of WINN has only a few) */
+            static uint32_t seen;
+            jit16_protected_tick((uint32_t)retired - seen);
+            seen = (uint32_t)retired;
+        } else jit32_tick(count);
     }
 #endif
 #endif
