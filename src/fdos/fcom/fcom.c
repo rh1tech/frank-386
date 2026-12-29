@@ -1360,6 +1360,37 @@ static unsigned fcom_dir_write_entry(CPU *cpu, UWORD command_psp,
   return wide_column;
 }
 
+static int fcom_path_is_directory(CPU *cpu, UWORD command_psp,
+                                  const fcom_guest_ref &g,
+                                  const char *name);
+static const char *__hfa_func(fcom_copy_basename)(const char *name);
+
+/* What DIR is to look for: C:\ , A: and the name of a directory are all that
+ * is in there, a name without an extension is one with any. */
+static int __hfa_func(fcom_dir_pattern)(CPU *cpu, UWORD command_psp,
+                                        const fcom_guest_ref &g,
+                                        const char *name,
+                                        char *dst, size_t dst_size)
+{
+  size_t n = strlen(name);
+  const char *base = fcom_copy_basename(name);
+  const char *more = "";
+
+  if (*base == '\0')
+    more = "*.*";
+  else if (strchr(base, '*') == NULL && strchr(base, '?') == NULL &&
+           fcom_path_is_directory(cpu, command_psp, g, name))
+    more = "\\*.*";
+  else if (strchr(base, '.') == NULL)
+    more = ".*";
+
+  if (n + strlen(more) >= dst_size)
+    return 0;
+  memcpy(dst, name, n);
+  strcpy(dst + n, more);
+  return 1;
+}
+
 static void __hfa_func(builtin_dir)(CPU *cpu, UWORD command_psp,
                         const fcom_guest_ref &g, const char *args)
 {
@@ -1368,7 +1399,9 @@ static void __hfa_func(builtin_dir)(CPU *cpu, UWORD command_psp,
   unsigned wide_column = 0;
   int rc;
 
-  if (!fcom_parse_dir_options(g, args, &options)) {
+  if (!fcom_parse_dir_options(g, args, &options) ||
+      !fcom_dir_pattern(cpu, command_psp, g, options.pattern,
+                        g.path2(), decltype(g.path2())::size())) {
     dos_puts(cpu, command_psp, g, "Invalid DIR parameter.\r\n");
     return;
   }
@@ -1379,7 +1412,7 @@ static void __hfa_func(builtin_dir)(CPU *cpu, UWORD command_psp,
     return;
   }
 
-  rc = dos_find_first(cpu, command_psp, g, options.pattern);
+  rc = dos_find_first(cpu, command_psp, g, g.path2());
   if (rc < 0) {
     restore_default_dta(cpu, command_psp);
     dos_puts(cpu, command_psp, g, "File not found\r\n");
