@@ -4279,6 +4279,17 @@ f16p_datas:
     pop     {r0-r3, r12, lr}
     beq     f16j_step
     bx      lr
+/* IN AL, DX the same way */
+    FN      f16j_in8
+    push    {r0-r3, r12, lr}
+    uxth    r0, r3
+    bl      jit16_in
+    cmp     r0, #256
+    it      lo
+    strblo  r0, [sp, #4]        /* AL */
+    pop     {r0-r3, r12, lr}
+    bhs     f16j_step
+    bx      lr
 /* REP MOVS, REP STOS, CMPS, SCAS: r12 = the opcode | (1 REP, 2 REPNE) << 8 |
  * IP << 16, r0 = the source segment */
     FN      f16j_string

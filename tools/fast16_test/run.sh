@@ -10,6 +10,7 @@
 #   tools/fast16_test/run.sh --protected [programs per CPU] [seed]      fast16 in 16-bit protected mode
 #   tools/fast16_test/run.sh --protected-jit, --protected-frames, --protected-display [programs per CPU] [seed]      and as --jit, --frames, --display
 #   tools/fast16_test/run.sh --paging [programs per CPU] [seed]  the firmware with guest-RAM paging (paging_test.h)
+# Programs, not thousands of them: below some 2000 per CPU even gross mistakes stay unseen.
 #   tools/fast16_test/run.sh --bench     ARM instructions per x86 instruction
 # With EMS=1 in the environment as in a build with EMM=ON: D0000-DFFFF is no RAM.
 set -euo pipefail

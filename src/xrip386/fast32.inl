@@ -370,7 +370,14 @@ uint32_t F32_HOT(f32_out)(uint16_t port, uint32_t size, uint32_t ip)
 }
 
 /* For the traces (f32j_in8): ports that neither look at the CPU nor change it */
-uint32_t F32_HOT(jit32_in8)(uint32_t port) { return port_read_sized((uint16_t)port, 1); }
+uint32_t F32_HOT(jit32_in8)(uint32_t port)
+{
+#if FAST16_JIT
+    const uint32_t value = jit16_in(port);
+    if (value != ~0u) return value;
+#endif
+    return port_read_sized((uint16_t)port, 1);
+}
 void F32_HOT(jit32_out)(uint32_t port, uint32_t value, uint32_t size)
 {
 #if FAST16_JIT

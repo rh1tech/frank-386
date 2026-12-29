@@ -175,6 +175,22 @@ uint32_t F16_CODE(jit16_out)(uint32_t port, uint32_t value, uint32_t size)
 #endif
     return false;
 }
+/* A byte from a port of the display or the AdLib, which look at nothing of the
+ * CPU either; else ~0. Music drivers read the AdLib's status 41 times for each
+ * of its registers. */
+uint32_t F16_CODE(jit16_in)(uint32_t port)
+{
+#if F16_DISPLAY
+    const bool vga = port - 0x3C0u < 0x20u;
+    if ((vga || port - 0x388u < 4u) && likely(!(cpl > iopl)) && likely(!v86)) {
+#if FAST16_STATS
+        fast16_stats.ports++;
+#endif
+        return vga ? (uint8_t)vga_ioport_read(vga_lender, port) : (uint8_t)portin((uint16_t)port);
+    }
+#endif
+    return ~0u;
+}
 #endif
 
 /* Ports, with the IP where a device may look for it. A handler may run
@@ -192,6 +208,10 @@ uint32_t F16_CODE(jit16_out)(uint32_t port, uint32_t value, uint32_t size)
 #endif
 uint32_t F16_CODE(f16_in)(uint16_t port, uint32_t word, uint32_t ip)
 {
+#if FAST16_JIT && F16_DISPLAY
+    const uint32_t value = word ? ~0u : jit16_in(port);
+    if (value != ~0u) { XRIP_AL = (uint8_t)value; return 0; }
+#endif
     const __typeof__(F16_STATE) kept = F16_STATE;
     const uint32_t base = CS_BASE;
     F16_TABLES;

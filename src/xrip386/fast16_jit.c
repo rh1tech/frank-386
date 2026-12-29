@@ -51,7 +51,7 @@ enum { AX, CX, DX, BX, SP, BP, SI, DI };
 
 /* fast16_m33.S. _b: in traces that look for marks before they store */
 extern void f16j_refill(void), f16j_link(void), f16j_link_b(void), f16j_goto(void), f16j_goto_b(void), f16j_far(void), f16j_far_b(void),
-    f16j_interp(void), f16j_step(void), f16j_setsp(void), f16j_spcheck(void), f16j_string(void), f16j_out8(void), f16j_out16(void),
+    f16j_interp(void), f16j_step(void), f16j_setsp(void), f16j_spcheck(void), f16j_string(void), f16j_out8(void), f16j_out16(void), f16j_in8(void),
     f16j_setds(void), f16j_setds_b(void), f16j_setds_ba(void),
     f16j_eread8(void), f16j_eread16(void), f16j_eread32(void), f16j_ewrite8(void), f16j_ewrite16(void), f16j_dwrite8(void), f16j_dwrite16(void),
     f16j_adc8(void), f16j_adc16(void), f16j_sbb8(void), f16j_sbb16(void),
@@ -1635,11 +1635,13 @@ static void shift(const x86_insn_t *in)
         rejoin(rare);
         return;
     }
-    if (sub < 2u && (keep || kinds)) { step(); return; }
+    /* ROL, ROR: C is the bit that went around, V if it differs from its neighbour */
+    const bool ring = sub < 2u && (keep || kinds);
+    if (ring && (!imm || memory || kinds & ~K_B || !(n & (size - 1u)))) { step(); return; }
     /* V of a SHR by one: from the result, behind the store */
     const bool top = keep & F_O && sub == 5u && n == 1u;
     const bool easy = imm && !(top && !memory) && !(kinds & ~(K_B | K_Z | K_S)) && (sub != 4u || s + (int)n < 32);
-    const bool flags = keep || kinds;
+    const bool flags = (keep || kinds) && !ring;
     if (flags && !easy && memory) { step(); return; }
     if (memory) { m = locate(in, S_CHANGE, size, &rare); access(LD(size), A_R12, m); }
     else T.r0 = R0_NONE;
@@ -1747,6 +1749,26 @@ static void shift(const x86_insn_t *in)
         rejoin(rare);
     } else if (size == 8) set8(r, home, !high);
     else wrote(g, high);
+    if (ring) {
+        const int d = reg_of[g], low = size == 8 && r >= 4u ? 8 : 0, c = sub ? low + (int)size - 1 : low;
+        if (keep) {                                     /* the others stay */
+            const bool v = keep & F_O;
+            T.quiet = true;
+            arm_ubfx(E, A_R12, d, c, 1);
+            if (v) {
+                arm_dp_reg(E, DP_EOR, 0, A_R0, d, d, sub ? SH_LSL : SH_LSR, sub ? 1 : (int)size - 1);
+                arm_ubfx(E, A_R0, A_R0, c, 1);
+                arm_dp_reg(E, DP_ORR, 0, A_R12, A_R0, A_R12, SH_LSL, 1);
+            }
+            state(LS_LDR, A_R0, S_NZ);
+            arm_bfi(E, A_R0, A_R12, v ? 28 : 29, v ? 2 : 1);
+            state(LS_STR, A_R0, S_NZ);
+        }
+        if (kinds) {
+            arm_dp_reg(E, DP_ORR, 1, A_R0, A_PC, d, SH_LSR, c + 1);
+            T.host = HOST_ADD;
+        }
+    }
     T.quiet = false;
 }
 
@@ -1761,18 +1783,33 @@ static exit_t *leave_if(int cond, unsigned kind, uint32_t ip)
     return x;
 }
 
+/* C and O of IMUL: does the product in p, of all 32 bits, fit? */
+static void fits(int p, unsigned size)
+{
+    sext(A_R0, p, (int)size);
+    arm_dp_reg(E, DP_SUB, 1, A_R0, A_R0, p, SH_LSL, 0);
+    arm_e16(E, 0xBF18);         /* IT NE */
+    arm_e16(E, 0x2003);         /* MOVNE r0, #3 */
+    state(LS_LDR, A_R12, S_NZ);
+    arm_bfi(E, A_R12, A_R0, 28, 2);
+    state(LS_STR, A_R12, S_NZ);
+}
+
 static void mul_div(const x86_insn_t *in)
 {
     const unsigned size = in->size, need = T.need[T.i];
     const bool is_mem = in->b.kind == OPD_MEM, sp = !is_mem && size == 16 && in->b.reg == SP;
     if (sp || (in->sub == MULDIV_IMUL3 && in->a.reg == SP) || (in->sub == 7 && size == 8) ||
-        ((in->sub == 4 || in->sub == 5 || in->sub == MULDIV_IMUL3) && need & (in->sub == 4 ? F_ALL : F_C | F_O))) { step(); return; }
+        (in->sub == 4 && need & F_ALL)) { step(); return; }
+    const bool flags = in->sub != 4 && need & (F_C | F_O);
     if (is_mem) load(in, size, A_R12);
     T.r0 = R0_NONE;
     if (in->sub == MULDIV_IMUL3) {
-        arm_mov32(E, A_R0, in->a.imm & 0xFFFFu);
-        arm_mul(E, reg_of[in->a.reg], is_mem ? A_R12 : reg_of[in->b.reg], A_R0);
+        if (flags) sext(A_R12, is_mem ? A_R12 : reg_of[in->b.reg], 16);
+        arm_mov32(E, A_R0, flags ? (uint32_t)(int16_t)in->a.imm : in->a.imm & 0xFFFFu);
+        arm_mul(E, reg_of[in->a.reg], is_mem || flags ? A_R12 : reg_of[in->b.reg], A_R0);
         wrote(in->a.reg, true);
+        if (flags) fits(reg_of[in->a.reg], 16);
         return;
     }
     if (in->sub == 4 || in->sub == 5) {
@@ -1792,6 +1829,7 @@ static void mul_div(const x86_insn_t *in)
             arm_dp_reg(E, DP_ORR, 1, reg_of[DX], A_PC, reg_of[AX], SH_LSR, 16);
             wrote(DX, false);
         }
+        if (flags) fits(reg_of[AX], size);
         return;
     }
     /* DIV, IDIV: what makes an exception is for the interpreter */
@@ -2337,10 +2375,10 @@ static void translate_insn(void)
         }
         break;
     case XO_IO:
-        if (in->sub != IO_OUT || !in->local) { step(); break; }
+        if (!in->local || (in->sub != IO_OUT && in->size != 8)) { step(); break; }
         sync_cs(state_of(T.i));                 /* perhaps the interpreter does it: f16j_out8 */
         arm_movw(E, A_R0, in->ip);
-        call_out(in->size == 8 ? f16j_out8 : f16j_out16, true);
+        call_out(in->sub != IO_OUT ? f16j_in8 : in->size == 8 ? f16j_out8 : f16j_out16, true);
         site_behind(T.i);
         T.host = HOST_NONE;
         break;

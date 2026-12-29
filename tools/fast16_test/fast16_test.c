@@ -564,6 +564,12 @@ static void display_instruction(void)
     const unsigned k = below(sizeof(index)), port = k < 5u ? 0x3C4 : 0x3CE, r = rnd();
     const uint8_t value = k < 4u ? (r & 1u ? 1u << (r >> 1 & 3u) : r >> 3 & 15u) : k == 4u ? (r & 1u ? 6 : 0x0E) :
                           index[k] == 5u ? (r & 3u ? r >> 2 & 3u : r >> 2 & 0x1Bu) : index[k] == 6u ? (r & 7u ? 5 : r >> 3 & 15u) : r & 1u ? (index[k] == 8u ? 255 : 0) : r >> 1;
+    if (!below(4)) {            /* MOV DX, a port to read; IN AL, DX (AX) */
+        static const uint16_t from[] = { 0x3DA, 0x3DA, 0x3C5, 0x3CF, 0x3C4, 0x3CE, 0x3C9, 0x3D5, 0x388, 0x388, 0x389, 0x38B, 0x387, 0x38C, 0x3BF, 0x3E0 };
+        put(0xBA); put16(from[below(16)]);
+        put(below(5) ? 0xEC : 0xED);
+        return;
+    }
     put(0xBA); put16(port);
     put(0xB8); put(index[k]); put(value);
     if (below(3)) { put(0xEF); return; }
@@ -1415,11 +1421,11 @@ static int flags_test(unsigned n, unsigned seed)
         code_len = 0;
         for (unsigned parts = 1 + below(5); parts--;) {
             const bool wide = below(4) != 0;
-            const unsigned what = (unsigned[]){ 2, 3, 3, 4, 5, 5, 7, 7 }[below(8)];
+            const unsigned what = (unsigned[]){ 2, 3, 3, 4, 5, 5, 7, 7, 0, 1, 1 }[below(11)];
             if (below(2)) { put(0x81); put(0x46); put(0xF0); put16(rnd()); }    /* ADD [BP-16], x */
             if (below(3)) {                             /* by one, or by n (RCL, RCR and O: only by one is defined) */
                 put(wide ? 0xD1 : 0xD0); operand(what, wide);
-            } else if (what >= 4) { put(wide ? 0xC1 : 0xC0); operand(what, wide); put(1 + below(7)); }
+            } else if (what >= 4 || what < 2) { put(wide ? 0xC1 : 0xC0); operand(what, wide); put(1 + below(what < 2 ? 16 : 7)); }
             if (!below(3)) { put(0xD1); operand(what == 4 ? 2 : 3, true); }     /* the other half of a long */
             for (unsigned looks = below(6); looks--;) {
                 static const uint8_t tests[] = { 0x72, 0x73, 0x74, 0x75, 0x78, 0x79, 0x7A, 0x7B, 0x70, 0x71 };
