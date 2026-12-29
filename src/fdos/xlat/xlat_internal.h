@@ -278,8 +278,15 @@ enum { MISC_CBW = 0, MISC_CWD = 1, MISC_CLD = 2, MISC_STD = 3, MISC_NOT = 4,
                                              local: r32 <- r/m8 or r/m16 (size) */
 
 /* XO_MULDIV: sub 4-7 as F6/F7 /reg (b = the r/m operand); 8 IMUL r, r/m, imm
- * (a = destination register, a.imm = the immediate, b = r/m). */
+ * (a = destination register, a.imm = the immediate, b = r/m). Only behind 66h
+ * and from x86_decode_wide(): 9 IMUL r, r/m. */
 #define MULDIV_IMUL3 8
+#define MULDIV_IMUL2 9
+
+/* XO_SHIFT: sub as C1 /reg. Only from x86_decode_wide(): SHLD, SHRD a, sreg (a
+ * register), b.imm. */
+#define SHIFT_SHLD 8
+#define SHIFT_SHRD 9
 
 /* XO_STR operations (sub); rep: REP prefix (CX times, MOVS/STOS/LODS). */
 enum { STR_MOVS = 0, STR_STOS = 1, STR_LODS = 2, STR_CMPS = 3, STR_SCAS = 4 };
@@ -329,6 +336,7 @@ typedef struct x86_insn {
 
 /* Decode one instruction from code[0..15]. False: not in the supported subset. */
 bool x86_decode(const uint8_t *code, uint16_t ip, x86_insn_t *out);
+bool x86_decode_wide(const uint8_t *code, uint16_t ip, x86_insn_t *out);
 /* Any other instruction whose length is known: an XO_INTERP placeholder. */
 bool x86_decode_interp(const uint8_t *code, uint16_t ip, x86_insn_t *out);
 /* The first n NOP / FWAIT bytes of a padded instruction as one instruction

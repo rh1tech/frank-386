@@ -1060,14 +1060,18 @@ static __attribute__((noinline)) uint32_t jit16_protected_record(CPU *c, uint32_
     cpu_state.f16.armed = 0;
     bool stuck = false;
     while (done < count && !(c->intr && ifl) && !c->native_done && f16_protected_ready(c) && !stack32 && !(cr0 & CR0_PG)) {
-        if (!jit16_record_insn(CS_BASE, XRIP_IP))
+        const unsigned how = jit16_record_insn(CS_BASE, XRIP_IP);
+        if (!how)
             break;
-        cpu_state.f16.stack = SS_BASE;
-        cpu_state.f16.extended = extended_memory_size - 4u;
-        cpu_state.f16.upper = F16_UPPER;
-        const uint32_t ran = fast16_run(1, c);
-        cpu_state.f16.extended = cpu_state.f16.upper = 0;
-        retired += ran;
+        uint32_t ran;
+        if (how == 1u) {
+            cpu_state.f16.stack = SS_BASE;
+            cpu_state.f16.extended = extended_memory_size - 4u;
+            cpu_state.f16.upper = F16_UPPER;
+            ran = fast16_run(1, c);
+            cpu_state.f16.extended = cpu_state.f16.upper = 0;
+            retired += ran;
+        } else ran = f32_step(c, 1);
         if (!ran) {
             stuck = !(c->intr && ifl);
             break;

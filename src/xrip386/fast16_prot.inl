@@ -253,7 +253,7 @@ static void mark_protected(uint32_t lo, uint32_t hi)
 static bool record_protected(uint32_t at, uint32_t ip, x86_insn_t *in)
 {
     if (ip >= 0x10000u - JIT16_WINDOW || !(at < LIMIT8 - JIT16_WINDOW || at - 0x100000u < extended - JIT16_WINDOW) ||
-        !x86_decode(fast_memory + at, (uint16_t)ip, in)) return false;
+        !x86_decode_wide(fast_memory + at, (uint16_t)ip, in)) return false;
     if (in->pad) x86_decode_pad(fast_memory + at, (uint16_t)ip, 1, in);         /* one by one */
     switch (in->op) {
     case XO_LOOPCC: return false;

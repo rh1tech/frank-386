@@ -619,6 +619,9 @@ was reported in the captured benchmark round.
   40000275 after 40000274 (`fast16_test-jit32 2 40000274`). With the x87 set to
   24 bits (control word 007Fh) a result of fast32 with traces differs from
   XRIP's in its last bit: 436B9CF7h, not 436B9CF8h.
+- [ ] XLAT: tools/xlat_test with XLAT_KEEP=1, programs 2500, first seed 20000:
+  seed 22213 (9B DE E7, an x87 form that fpu.c refuses) ends with another
+  register and other memory than the reference.
 
 ## TODO: review findings (EXT HOST/SLAVE)
 
@@ -1010,13 +1013,14 @@ was reported in the captured benchmark round.
   and its traces: until then no Win16 program had either. On a board, before
   and after: registers 9.46 and 34.65 MIPS, LES 1.85 and 15.53, far calls
   1.91 and 13.92, memory within 4 KB 6.44 and 27.79, sieve 43 and 126/s.
-- [ ] Try on a board: calls of WINN that keep to a few KB of the cache, and a
-  Win16 program's turns by the clock (docs/FDOS-JIT-architecture.md, 81.2).
-  Before, OWSPEED: API calls 16484/s, messages 2679, boxes 1005, texts 1027,
-  bitmaps 586, sieve 126. By the model of the whole image: 55000, 9500, 2400,
-  2100, 1080, 530.
-- [ ] Win16 code's 32-bit instructions (66h) mostly leave fast16 for XRIP:
-  OWSPEED's regs32 0.84 MIPS on a board, regs16 34.65. Its FPU test: 0.50.
+- [x] Calls of WINN that keep to a few KB of the cache, and a Win16 program's
+  turns by the clock (docs/FDOS-JIT-architecture.md, 81.2). On a board, before
+  and after: API calls 16484 and 59148/s, messages 2679 and 9829, boxes 1005
+  and 2802, texts 1027 and 2174, bitmaps 586 and 973, sieve 126 and 518.
+- [ ] Try on a board: 32-bit instructions (66h) in fast16's traces (81.3).
+  OWSPEED's regs32 before: 0.80 MIPS; by the model 0.72, then 14.
+- [ ] Win16 code's x87 instructions go through fpu.c one by one, some 535
+  clocks each: OWSPEED's FPU test 0.46 MFLOPS.
 - [ ] A busy program's menu bar, scroll bars and MDI child windows still
   wait until it looks at its messages.
 - [ ] A click on a minimized program's icon does not open its system menu
