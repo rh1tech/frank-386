@@ -25,6 +25,16 @@ __attribute__((always_inline)) static inline void unaligned_store(void *p, T val
     reinterpret_cast<unaligned_value<T> *>(p)->value = value;
 }
 
+/* A field of a record of DOS (PSP, SFT, DPB, SDA, a register frame, ...). The
+ * translator hears nothing of it: no instruction is ever made this way, and
+ * what may be code later comes with a write that is noted. (The note is five
+ * instructions for each store, and INT 21h makes 50 of them at least.) */
+template <typename T>
+__attribute__((always_inline)) static inline void record_store(void *p, T value)
+{
+    reinterpret_cast<unaligned_value<T> *>(p)->value = value;
+}
+
 using linear_t = uint32_t;
 
 template <typename T>
@@ -66,6 +76,15 @@ protected:
             static_assert(sizeof(V) == 4, "guest scalar must be 1, 2 or 4 bytes");
             pstore32(a, static_cast<uint32_t>(value));
         }
+#else
+        record_store<V>(native_ + off, value);
+#endif
+    }
+    /* Bytes of a program. */
+    template <typename V>
+    __attribute__((always_inline)) void noted_store(std::size_t off, V value) const {
+#if !defined(NO_PAGING)
+        scalar_store<V>(off, value);
 #else
         unaligned_store<V>(native_ + off, value);
 #endif
@@ -170,7 +189,7 @@ public:
         else if constexpr (sizeof(V) == 2) pstore16(addr_, static_cast<uint16_t>(v));
         else { static_assert(sizeof(V) == 4, "guest scalar must be 1, 2 or 4 bytes"); pstore32(addr_, static_cast<uint32_t>(v)); }
 #else
-        unaligned_store<V>(ptr_, v);
+        record_store<V>(ptr_, v);
 #endif
         return *this;
     }
@@ -185,6 +204,15 @@ private:
     uint8_t *ptr_;
 #endif
 };
+
+__attribute__((always_inline)) static inline dos_far_ptr record_far_load(linear_t addr) {
+    const uint32_t x = scalar_proxy<uint32_t>(addr);
+    return MK_FP(x >> 16, x);
+}
+__attribute__((always_inline)) static inline void record_far_store(linear_t addr, dos_far_ptr v) {
+    scalar_proxy<uint32_t> at{addr};
+    at = static_cast<uint32_t>(FP_SEG(v)) << 16 | FP_OFF(v);
+}
 
 class flag_proxy {
 public:
@@ -226,6 +254,14 @@ public:
 #undef FDOS_CPU_REG_PROXY
     __attribute__((always_inline)) flag_proxy carry() const { return {addr_ + offsetof(CPU_regs, flags), 0x0001u}; }
     __attribute__((always_inline)) flag_proxy zero() const { return {addr_ + offsetof(CPU_regs, flags), 0x0040u}; }
+#if defined(NO_PAGING)
+    __attribute__((always_inline)) void save_cpu(const CPU *cpu) const {
+        cpu_save_regs(cpu, reinterpret_cast<CPU_regs *>(native_));
+    }
+    __attribute__((always_inline)) void restore_cpu(CPU *cpu) const {
+        cpu_restore_regs(cpu, reinterpret_cast<const CPU_regs *>(native_));
+    }
+#else
     __attribute__((always_inline)) void save_cpu(const CPU *cpu) const {
         for (unsigned i = 0; i < 8; ++i)
             r32(i) = cpu->gprx[i].r32;
@@ -245,6 +281,7 @@ public:
         for (unsigned i = 0; i < 8; ++i)
             cpu->gprx[i].r32 = r32(i);
     }
+#endif
 private:
     linear_t addr_;
 #if defined(NO_PAGING)
@@ -256,13 +293,10 @@ class psp_ref final {
 public:
     explicit constexpr psp_ref(seg s) : addr_(static_cast<linear_t>(s) << 4) {}
     __attribute__((always_inline)) dos_far_ptr stack() const {
-        const UWORD offset = scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_stack));
-        const UWORD segment = scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_stack) + sizeof(UWORD));
-        return MK_FP(segment, offset);
+        return record_far_load(addr_ + offsetof(psp, ps_stack));
     }
     __attribute__((always_inline)) void stack(dos_far_ptr v) const {
-        scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_stack)) = FP_OFF(v);
-        scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_stack) + sizeof(UWORD)) = FP_SEG(v);
+        record_far_store(addr_ + offsetof(psp, ps_stack), v);
     }
     __attribute__((always_inline)) UWORD max_files() const {
         return scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_maxfiles));
@@ -271,13 +305,10 @@ public:
         scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_maxfiles)) = v;
     }
     __attribute__((always_inline)) dos_far_ptr file_table() const {
-        const UWORD offset = scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_filetab));
-        const UWORD segment = scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_filetab) + sizeof(UWORD));
-        return MK_FP(segment, offset);
+        return record_far_load(addr_ + offsetof(psp, ps_filetab));
     }
     __attribute__((always_inline)) void file_table(dos_far_ptr v) const {
-        scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_filetab)) = FP_OFF(v);
-        scalar_proxy<UWORD>(addr_ + offsetof(psp, ps_filetab) + sizeof(UWORD)) = FP_SEG(v);
+        record_far_store(addr_ + offsetof(psp, ps_filetab), v);
     }
     __attribute__((always_inline)) UBYTE file_handle(UWORD index) const {
         const dos_far_ptr table = file_table();
@@ -319,13 +350,10 @@ public:
     __attribute__((always_inline)) scalar_proxy<UWORD> maxsecsize() const { return {addr_ + offsetof(lol, maxsecsize)}; }
 
     __attribute__((always_inline)) dos_far_ptr far_value(std::size_t off) const {
-        const UWORD offset = scalar_proxy<UWORD>(addr_ + static_cast<uint32_t>(off));
-        const UWORD segment = scalar_proxy<UWORD>(addr_ + static_cast<uint32_t>(off + sizeof(UWORD)));
-        return MK_FP(segment, offset);
+        return record_far_load(addr_ + static_cast<uint32_t>(off));
     }
     __attribute__((always_inline)) void far_value(std::size_t off, dos_far_ptr v) const {
-        scalar_proxy<UWORD>(addr_ + static_cast<uint32_t>(off)) = FP_OFF(v);
-        scalar_proxy<UWORD>(addr_ + static_cast<uint32_t>(off + sizeof(UWORD))) = FP_SEG(v);
+        record_far_store(addr_ + static_cast<uint32_t>(off), v);
     }
     __attribute__((always_inline)) dos_far_ptr sfthead() const { return far_value(offsetof(lol, sfthead)); }
     __attribute__((always_inline)) void sfthead(dos_far_ptr v) const { far_value(offsetof(lol, sfthead), v); }
@@ -356,9 +384,8 @@ public:
     __attribute__((always_inline)) UWORD flags() const { return scalar_load<UWORD>(offsetof(cds, cdsFlags)); }
     __attribute__((always_inline)) void flags(UWORD v) const { scalar_store<UWORD>(offsetof(cds, cdsFlags), v); }
     __attribute__((always_inline)) dos_far_ptr dpb() const {
-        const UWORD offset = scalar_load<UWORD>(offsetof(cds, cdsDpb));
-        const UWORD segment = scalar_load<UWORD>(offsetof(cds, cdsDpb) + sizeof(UWORD));
-        return MK_FP(segment, offset);
+        const uint32_t x = scalar_load<uint32_t>(offsetof(cds, cdsDpb));
+        return MK_FP(x >> 16, x);
     }
     __attribute__((always_inline)) WORD backslash_offset() const {
         return scalar_load<WORD>(offsetof(cds, cdsBackslashOffset));
@@ -426,13 +453,11 @@ public:
         return dcb();
     }
     __attribute__((always_inline)) dos_far_ptr dcb() const {
-        const UWORD offset = scalar_load<UWORD>(offsetof(sft, sft_dcb));
-        const UWORD segment = scalar_load<UWORD>(offsetof(sft, sft_dcb) + sizeof(UWORD));
-        return MK_FP(segment, offset);
+        const uint32_t x = scalar_load<uint32_t>(offsetof(sft, sft_dcb));
+        return MK_FP(x >> 16, x);
     }
     __attribute__((always_inline)) void dcb(dos_far_ptr v) const {
-        scalar_store<UWORD>(offsetof(sft, sft_dcb), FP_OFF(v));
-        scalar_store<UWORD>(offsetof(sft, sft_dcb) + sizeof(UWORD), FP_SEG(v));
+        scalar_store<uint32_t>(offsetof(sft, sft_dcb), static_cast<uint32_t>(FP_SEG(v)) << 16 | FP_OFF(v));
     }
     __attribute__((always_inline)) CLUSTER start_cluster() const { return scalar_load<CLUSTER>(offsetof(sft, sft_stclust)); }
     __attribute__((always_inline)) void start_cluster(CLUSTER v) const { scalar_store<CLUSTER>(offsetof(sft, sft_stclust), v); }
@@ -482,9 +507,8 @@ public:
     }
 
     __attribute__((always_inline)) dos_far_ptr next() const {
-        const UWORD offset = scalar_load<UWORD>(offsetof(sfttbl, sftt_next));
-        const UWORD segment = scalar_load<UWORD>(offsetof(sfttbl, sftt_next) + sizeof(UWORD));
-        return MK_FP(segment, offset);
+        const uint32_t x = scalar_load<uint32_t>(offsetof(sfttbl, sftt_next));
+        return MK_FP(x >> 16, x);
     }
 
     __attribute__((always_inline)) dos_far_ptr entry(UWORD index) const {
@@ -578,9 +602,8 @@ public:
 
 private:
     __attribute__((always_inline)) dos_far_ptr far_load(std::size_t off) const {
-        const UWORD offset = scalar_load<UWORD>(off);
-        const UWORD segment = scalar_load<UWORD>(off + sizeof(UWORD));
-        return MK_FP(segment, offset);
+        const uint32_t x = scalar_load<uint32_t>(off);
+        return MK_FP(x >> 16, x);
     }
 };
 
@@ -784,9 +807,9 @@ public:
     __attribute__((always_inline)) UBYTE byte(size_t off) const { return scalar_load<UBYTE>(off); }
     __attribute__((always_inline)) UWORD word(size_t off) const { return scalar_load<UWORD>(off); }
     __attribute__((always_inline)) ULONG dword(size_t off) const { return scalar_load<ULONG>(off); }
-    __attribute__((always_inline)) void byte(size_t off, UBYTE v) const { scalar_store<UBYTE>(off, v); }
-    __attribute__((always_inline)) void word(size_t off, UWORD v) const { scalar_store<UWORD>(off, v); }
-    __attribute__((always_inline)) void dword(size_t off, ULONG v) const { scalar_store<ULONG>(off, v); }
+    __attribute__((always_inline)) void byte(size_t off, UBYTE v) const { noted_store<UBYTE>(off, v); }
+    __attribute__((always_inline)) void word(size_t off, UWORD v) const { noted_store<UWORD>(off, v); }
+    __attribute__((always_inline)) void dword(size_t off, ULONG v) const { noted_store<ULONG>(off, v); }
     __attribute__((always_inline)) linear_t linear(size_t off = 0) const { return base_linear() + static_cast<linear_t>(off); }
     __attribute__((always_inline)) void read(size_t off, void *dst, size_t n) const { guest_read_block(linear(off), dst, n); }
     __attribute__((always_inline)) void write(size_t off, const void *src, size_t n) const { guest_write_block(base_linear() + static_cast<linear_t>(off), src, n); }
@@ -853,9 +876,8 @@ public:
         : ref_base<dhdr>((static_cast<linear_t>(FP_SEG(p)) << 4) + FP_OFF(p)) {}
 
     __attribute__((always_inline)) dos_far_ptr next() const {
-        const UWORD offset = scalar_load<UWORD>(offsetof(dhdr, dh_next));
-        const UWORD segment = scalar_load<UWORD>(offsetof(dhdr, dh_next) + sizeof(UWORD));
-        return MK_FP(segment, offset);
+        const uint32_t x = scalar_load<uint32_t>(offsetof(dhdr, dh_next));
+        return MK_FP(x >> 16, x);
     }
     __attribute__((always_inline)) UWORD attr() const {
         return scalar_load<UWORD>(offsetof(dhdr, dh_attr));
@@ -914,13 +936,10 @@ public:
     __attribute__((always_inline)) void prev_user_r(dos_far_ptr v) const { far_store(offsetof(dos_data,prev_user_r),v); }
 private:
     __attribute__((always_inline)) dos_far_ptr far_load(size_t off) const {
-        const UWORD offset = scalar_proxy<UWORD>(addr_ + static_cast<uint32_t>(off));
-        const UWORD segment = scalar_proxy<UWORD>(addr_ + static_cast<uint32_t>(off + sizeof(UWORD)));
-        return MK_FP(segment, offset);
+        return record_far_load(addr_ + static_cast<uint32_t>(off));
     }
     __attribute__((always_inline)) void far_store(size_t off, dos_far_ptr v) const {
-        scalar_proxy<UWORD>(addr_ + static_cast<uint32_t>(off)) = FP_OFF(v);
-        scalar_proxy<UWORD>(addr_ + static_cast<uint32_t>(off + sizeof(UWORD))) = FP_SEG(v);
+        record_far_store(addr_ + static_cast<uint32_t>(off), v);
     }
     linear_t addr_;
 };
@@ -998,13 +1017,11 @@ public:
 
 private:
     __attribute__((always_inline)) dos_far_ptr far_load(std::size_t off) const {
-        const UWORD offset = scalar_load<UWORD>(off);
-        const UWORD segment = scalar_load<UWORD>(off + sizeof(UWORD));
-        return MK_FP(segment, offset);
+        const uint32_t x = scalar_load<uint32_t>(off);
+        return MK_FP(x >> 16, x);
     }
     __attribute__((always_inline)) void far_store(std::size_t off, dos_far_ptr p) const {
-        scalar_store<UWORD>(off, FP_OFF(p));
-        scalar_store<UWORD>(off + sizeof(UWORD), FP_SEG(p));
+        scalar_store<uint32_t>(off, static_cast<uint32_t>(FP_SEG(p)) << 16 | FP_OFF(p));
     }
 };
 

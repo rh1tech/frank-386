@@ -159,6 +159,12 @@ static void __hfa_func(int21_store_guest_frame)(dos_far_ptr frame,
                                     UWORD ip, UWORD cs, UWORD flags)
 {
   const uint32_t base = ((uint32_t)FP_SEG(frame) << 4) + FP_OFF(frame);
+#if defined(NO_PAGING)
+  auto *const f = reinterpret_cast<struct int21_guest_iregs *>(X86_RAM_BASE + base);
+  *f = {regs.r16(regax), regs.r16(regbx), regs.r16(regcx), regs.r16(regdx),
+        regs.r16(regsi), regs.r16(regdi), regs.r16(regbp), regs.ds(), regs.es(),
+        ip, cs, flags};
+#else
   pstore16(base + offsetof(struct int21_guest_iregs, ax), regs.r16(regax));
   pstore16(base + offsetof(struct int21_guest_iregs, bx), regs.r16(regbx));
   pstore16(base + offsetof(struct int21_guest_iregs, cx), regs.r16(regcx));
@@ -171,6 +177,7 @@ static void __hfa_func(int21_store_guest_frame)(dos_far_ptr frame,
   pstore16(base + offsetof(struct int21_guest_iregs, ip), ip);
   pstore16(base + offsetof(struct int21_guest_iregs, cs), cs);
   pstore16(base + offsetof(struct int21_guest_iregs, flags), flags);
+#endif
 }
 
 #ifdef NO_HANDLER_DETECTOR

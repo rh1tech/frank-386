@@ -106,11 +106,15 @@ static bool native_vector(uint8_t vector)
 {
     uint32_t to = pload32(vector * 4u);
     uint32_t at = (to >> 16 << 4) + (uint16_t)to;
-    if (pload8(at) == 0xEAu) {                          /* (where a PC has INT 10h: a JMP to it) */
+    if (at != NATIVE_BIOS_STUB_PHYS + vector * NATIVE_BIOS_STUB_SIZE && pload8(at) == 0xEAu) {                          /* (where a PC has INT 10h: a JMP to it) */
         to = pload32(at + 1u);
         at = (to >> 16 << 4) + (uint16_t)to;
     }
     return at == NATIVE_BIOS_STUB_PHYS + vector * NATIVE_BIOS_STUB_SIZE && !active_cpu->int_hooks[vector];
+}
+bool cpu_native_vector(const CPU *cpu, uint8_t vector)
+{
+    return !cpu->bios && !protected_mode && native_vector(vector);
 }
 /* The vector in protected mode is as the host set it: its entries follow each
  * other at the same distance. */

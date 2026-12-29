@@ -5,6 +5,7 @@ extern "C" {
 #endif
 
 void ConIntr(dos_far_ptr rq);
+bool ConIdle(dos_far_ptr dev);
 void PrnIntr(dos_far_ptr rq);
 void AuxIntr(dos_far_ptr rq);
 void Lpt1Intr(dos_far_ptr rq);

@@ -54,6 +54,7 @@
 #include "hdrs.h"
 #include "request_guest.h"
 #include "bios/bios.h"
+#include "native_devices.h"
 
 extern const dos_far_ptr x86_szLine; /// TODO: ensure reusable
 extern CPU *cpu;
@@ -239,7 +240,7 @@ int StdinBusy(void)
   dos_far_ptr dev = sft_to_dev(sft_ptr);
 
   if (!far_is_null(dev))
-    return Busy(&dev);
+    return ConIdle(dev) || Busy(&dev);
 
   return chario_sft_position(sft_ptr) >= chario_sft_size(sft_ptr);
 }
@@ -514,6 +515,8 @@ void handle_break(dos_far_ptr *pdev, int sft_out)
 void DosIdle_int(void)
 {
   CPU_regs saved;
+  if (bios_direct(cpu, 0x28, 0))
+    return;                             /* nobody has it */
   /* INT 28h is advisory. Like upstream DosIdle_int(), preserve the
      DOS caller's complete register context around the hook. */
   cpu_save_regs(cpu, &saved);

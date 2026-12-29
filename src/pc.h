@@ -160,6 +160,7 @@ void pc_vga_step(void *o);
 #define PC_STEP_OPS 4096u
 #endif
 void pc_step(PC *pc, size_t max_ops);
+void pc_service_waiting(PC *pc);
 /* Service emulated devices without executing guest CPU instructions.
  * Used by cooperative native-ELF yield. */
 void pc_service(PC *pc);

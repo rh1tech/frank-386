@@ -39,6 +39,7 @@ bool bios_FFh(CPU*); // W/A BIOS callback
 bool set_bios_callback(CPU*, bios_callback_params_t*, bool reenter);
 bool drop_bios_callback(CPU*, bios_callback_params_t*);
 void bios_intcall(CPU*, uint8_t, const char*); // sync call
+bool bios_direct(CPU*, uint8_t intnum, uint8_t ah); // it would come to a handler of ours that returns at once
 
 #if XLAT
 /* Write scope and ability to dispatch are separate. A nonblocking service

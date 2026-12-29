@@ -2906,6 +2906,43 @@ uint8_t __not_in_flash_func(vga_mem_read)(VGAState *s, uint32_t addr)
     return ret;
 }
 
+/* Where vga_mem_write() would put n characters and their attributes: the low
+ * halves of n words, in the text mode mapping with planes 0 and 1 */
+static uint8_t *vga_text_cells(const VGAState *s, uint32_t at, uint32_t n, uint32_t *word)
+{
+#if defined(MURM_EXT_HOST) || defined(MURM_EXT_SLAVE)
+    (void)s; (void)at; (void)n; (void)word;
+    return NULL;
+#else
+    const unsigned map = (s->gr[VGA_GFX_MISC] >> 2) & 3;        /* 2: B0000, 3: B8000 */
+    if (map < 2 || (map == 3 && video_profile_is_tga()) || !(s->gr[VGA_GFX_MODE] & 0x10) ||
+        (s->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M) || (s->sr[VGA_SEQ_PLANE_WRITE] & 3) != 3 ||
+        (s->gr[VGA_GFX_PLANE_READ] & 2))
+        return NULL;
+    at -= map == 2 ? 0x10000u : 0x18000u;
+    if ((at & 1) || at >= 0x8000u || !n || n > (0x8000u - at) / 2u) return NULL;
+    const uint32_t first = vga_phys_offset(s, at * 2u), last = vga_phys_offset(s, at * 2u + 4u * (n - 1u));
+    if (last != first + 4u * (n - 1u)) return NULL;
+    uint8_t *const p = vga_at(s, first);
+    *word = first >> 2;
+    return vga_at(s, last) == p + (last - first) ? p : NULL;
+#endif
+}
+
+bool vga_text_row(VGAState *s, uint32_t to, uint32_t from, uint16_t cell, uint32_t n)
+{
+    uint32_t word, other;
+    uint8_t *d = vga_text_cells(s, to, n, &word);
+    const uint8_t *p = from == VGA_TEXT_FILL ? d : vga_text_cells(s, from, n, &other);
+    if (!d || !p) return false;
+    for (; n; --n, ++word, d += 4) {
+        if (from != VGA_TEXT_FILL) { cell = *(const uint16_t *)(const void *)p; p += 4; }
+        frank_overlay_erase(word);
+        *(uint16_t *)(void *)d = cell;
+    }
+    return true;
+}
+
 static void vga_initmode(VGAState *s);
 
 VGAState *vga_init(char *vga_ram, int vga_ram_size,

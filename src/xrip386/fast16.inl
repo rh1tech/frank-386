@@ -855,6 +855,79 @@ static const uint8_t no_code[0x100000u >> 9];
 #else
 #define F32_ON 0
 #endif
+/* INT n in real mode and what stands behind most vectors, our stub (0F FF n,
+ * bios_escape_impl()): 40 % of the time of a short DOS call went into the two
+ * bursts of XRIP for them, most of it into reading XRIP from flash. The same
+ * is done here in one piece. False: nothing is done, XRIP is to.
+ * (f16_ready() is true.) */
+#if defined(NO_PAGING) && !XLAT_STREAM_TRACE && !XLAT_WORKLOAD_PROFILE
+#define F16_INT 1
+bool rp2350_bios_handler(CPU *cpu, uint8_t intnum);
+static __attribute__((noinline)) bool f16_int(CPU *c)
+{
+    uint8_t *const ram = fast_memory;
+    const uint32_t ip = XRIP_IP;
+    uint32_t at = CS_BASE + ip;
+    bool done = false;
+    if (c->native_done || XLAT_CUT_PENDING() || (c->intr && ifl) || ip > 0xFFF0u || c->bios) return false;
+    if (at < F16_LIMIT - 1u && ram[at] == 0xCDu) {
+        const uint8_t vector = ram[at + 1u];
+        const uint32_t sp = XRIP_SP, stack = SS_BASE + sp - 6u;
+        if (c->int_hooks[vector] || idtr.base || sp < 6u || stack > F16_LIMIT - 6u) return false;
+        const uint16_t frame[3] = {(uint16_t)(ip + 2u), XRIP_CS, makeflagsword()};
+        __builtin_memcpy(ram + stack, frame, sizeof frame);
+        guest_note_write_n(stack, sizeof frame);
+        XRIP_SP = (uint16_t)(sp - 6u);
+        uint32_t to;
+        __builtin_memcpy(&to, ram + vector * 4u, sizeof to);
+        XRIP_IP = (uint16_t)to;
+        XRIP_CS = (uint16_t)(to >> 16);
+        CS_BASE = to >> 16 << 4;
+        ifl = tf = 0;
+        ++retired;
+        done = true;
+        at = CS_BASE + XRIP_IP;
+    } else if (at - NATIVE_BIOS_STUB_PHYS >= 256u * NATIVE_BIOS_STUB_SIZE)
+        return false;
+    const uint32_t stub = at - NATIVE_BIOS_STUB_PHYS, id = stub / NATIVE_BIOS_STUB_SIZE;
+    uint32_t code;
+    if (id > 255u) return done;                     /* a program has it: on with fast16 */
+    __builtin_memcpy(&code, ram + at, sizeof code);
+    if (id * NATIVE_BIOS_STUB_SIZE != stub || (code & 0xFFFFFFu) != (0xFF0Fu | id << 16))
+        return done;
+    ++retired;
+    pending_trap = false;
+    firstip = XRIP_IP;
+    first_esp = dwordregs[regsp];
+    c->ip = c->next_ip = XRIP_IP;
+#if FAST16_STATS
+    uint32_t t0;
+    const uint8_t ah = XRIP_AH;
+    const uint64_t noted = f16_native_begin(&t0);
+#endif
+    const bool iret = rp2350_bios_handler(c, (uint8_t)id);
+#if FAST16_STATS
+    f16_native_end((uint8_t)id, ah, t0, noted);
+#endif
+    XRIP_IP = c->next_ip;
+    if (!iret) return true;
+    const uint32_t sp = XRIP_SP, stack = SS_BASE + sp;
+    if (protected_mode || sp > 0xFFFAu || stack > F16_LIMIT - 6u) {
+        interrupt_return(false);
+        return true;
+    }
+    uint16_t frame[3];
+    __builtin_memcpy(frame, ram + stack, sizeof frame);
+    XRIP_SP = (uint16_t)(sp + 6u);
+    XRIP_IP = frame[0];
+    XRIP_CS = frame[1];
+    CS_BASE = (uint32_t)frame[1] << 4;
+    set_flags(frame[2], 0x7FD5);
+    return true;
+}
+#else
+#define F16_INT 0
+#endif
 /* n instructions by XRIP. False: the burst ends here. */
 F16_STAT(static bool f16_far;)   /* they are protected-mode code that neither interpreter takes */
 static __attribute__((noinline)) bool F16_RUN(run_left)(CPU *c, uint32_t *count, uint32_t n)
@@ -866,6 +939,9 @@ static __attribute__((noinline)) bool F16_RUN(run_left)(CPU *c, uint32_t *count,
              const uint64_t insns0 = f16_noted_insns();)
 #ifdef F32_LEFT                 /* tools/fast16_test */
     if (protected_mode) F32_LEFT(c, &n);
+#endif
+#if F16_INT
+    if (!f16_ready(c) || !f16_int(c))
 #endif
     run_instructions(n);
     const uint32_t done = (uint32_t)(retired - before);

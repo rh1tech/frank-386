@@ -21,12 +21,55 @@ static bool intcall_waiter(CPU* cpu, bios_callback_params_t* params) {
     return false; // in a loop on the same CS:IP, no IRET required there
 }
 
+/* An INT of our own code that comes to our own handler, one which returns at
+ * once, can be a call of a function. The way through the guest - a callback
+ * for the return address, the INT, a burst of the interpreter for each of the
+ * two stubs - took half of the time of a DOS call which asks for a key.
+ * False: something is to run on the way, or to be waited for; also an IRQ that
+ * waits, for code that calls DOS with the IRQs disabled. */
+extern handler_t handlers[256];
 extern struct PC* pc;
+void pc_service_waiting(struct PC* pc);
+static bool no_handler(CPU* cpu);
+bool bios_direct(CPU* cpu, uint8_t intnum, uint8_t ah) {
+#if BIOS_DEBUG || PDB_DEBUG || defined(NO_HANDLER_DETECTOR)
+    return false;
+#endif
+    handler_t own;
+    switch (intnum) {
+    case 0x10: own = bios_10h; break;
+    case 0x16: own = (ah & 0xEFu) ? bios_16h : NULL; break;     /* (00h, 10h: wait for a key) */
+    case 0x1C: own = no_handler; break;
+    case 0x28: own = fdos_28h; break;
+    case 0x2F: own = ah == 0x10 || ah == 0x11 ? fdos_2fh : NULL; break;     /* SHARE, redirector */
+    default: return false;
+    }
+    if (!own || handlers[intnum] != own || !cpu_native_vector(cpu, intnum)) return false;
+    pc_service_waiting(pc);
+    return !(cpu->intr && ifl);
+}
+static bool bios_call(CPU* cpu, uint8_t intnum) {
+    if (!bios_direct(cpu, intnum, CPU_AH)) return false;
+    if (intnum == 0x1C || intnum == 0x28) return true;          /* they do nothing */
+    const uint16_t sp = CPU_SP;
+    const uint32_t at = ((uint32_t)CPU_SS << 4) + (uint16_t)(sp - 6u) + 4u;     /* FLAGS for IRET */
+    writew86(at, cpu_getflags(cpu));
+    CPU_SP = (uint16_t)(sp - 6u);
+    ifl = 0;
+    tf = 0;
+    handlers[intnum](cpu);
+    const uint16_t flags = readw86(at);
+    CPU_SP = sp;
+    cpu_setflags(cpu, flags, (uint16_t)~flags);
+    return true;
+}
+
 void pc_step_guest(struct PC* pc, size_t max_ops, bool continuation);
 /* proto.h (fdos) not included here - forward-declare the terminate probe. */
 extern bool terminate_requested(void);
 
 void bios_intcall(CPU* cpu, uint8_t intnum, const char* owner) {
+    if (bios_call(cpu, intnum)) return;
     uint16_t entry_ax = CPU_AX;
 #if WAIT_LOOPS_DETECTION
     uint32_t wait_loops = 0;

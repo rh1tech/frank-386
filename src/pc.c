@@ -1430,6 +1430,14 @@ void __not_in_flash_func(pc_service)(PC *pc)
     pc_service_impl(pc, true, true);
 }
 
+/* For what waits or asks in native code without a burst of the guest: the
+ * devices live as they would between bursts, see pc_step_impl(). */
+void pc_service_waiting(PC *pc)
+{
+    if ((uint32_t)(get_uticks() - pc_last_device_service) >= 1000u)
+        pc_service_due(pc);
+}
+
 /* Nonzero while native ELF or EZ application code runs (fdos/task.c). */
 extern volatile unsigned char arm_native_app_depth;
 

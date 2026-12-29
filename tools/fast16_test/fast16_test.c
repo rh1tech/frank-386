@@ -59,7 +59,18 @@ static uint32_t native_got[8], native_leaves[8];
 static uint8_t native_id;
 bool rp2350_bios_handler(CPU *cpu, uint8_t id)
 {
-    if (!native_calls) return false;
+    if (!native_calls) {                /* the random programs: half of the vectors, see main() */
+        uint16_t *const r = (uint16_t *)&cpu->gprx[id >> 1 & 3u];
+        if (!(id & 8u) && (*r & 1u)) {  /* it waits: the stub again */
+            *r >>= 1;
+            return false;
+        }
+        *r ^= (uint16_t)(id * 0x101u);
+        if (id & 16u) x86_flags.value ^= 0x51u;
+        if ((id & 0xE0u) != 0xE0u) return true;
+        cpu->next_ip = 0x500;           /* no IRET: on elsewhere */
+        return false;
+    }
     ++native_calls;
     native_id = id;
     memcpy(native_got, cpu->gprx, 32);
@@ -609,6 +620,9 @@ static void instruction(uint16_t cs)
 #endif
 #if FAST16_JIT
     if (own_code()) return;
+#endif
+#ifndef PROTECTED
+    if (!shifts && !below(20)) { put(0xCD); put((uint8_t)(rnd() | 1u)); return; }     /* a handler of ours */
 #endif
     if (pointers && !below(12)) { indirect(cs); return; }
     if (!below(7)) put((uint8_t[]){ 0x26, 0x2E, 0x36, 0x3E }[below(4)]);
@@ -1702,6 +1716,14 @@ int main(int argc, char **argv)
     /* every vector: NOP, HLT in the BIOS segment, which fast16 enters and leaves */
     for (unsigned v = 0; v < 256; ++v) { const uint32_t e = 0xF0000500u; memcpy(ram + 4 * v, &e, 4); }
     ram[0xF0500] = 0x90; ram[0xF0501] = 0xF4;
+#ifndef PROTECTED
+    for (unsigned v = 0; v < 256; ++v) {        /* or a call of a handler, and back */
+        const uint8_t stub[3] = {0x0F, 0xFF, (uint8_t)v};
+        const uint32_t e = 0xF000C700u + 3u * v;
+        memcpy(ram + 0xFC700u + 3u * v, stub, 3);
+        if (v & 1u) memcpy(ram + 4 * v, &e, 4);
+    }
+#endif
 #ifdef PROTECTED
     a20_enabled = 1;
     cpu->fpu = fpu_new();

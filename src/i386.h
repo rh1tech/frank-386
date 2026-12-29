@@ -286,6 +286,8 @@ void cpu_intcall(CPU* cpu, uint8_t intnum);
  * там это состояние всегда false и запись игнорируется.
  */
 bool cpu_pending_trap(void);
+/* Real mode, and this INT comes to our own handler (bios_intcall.c) at once. */
+bool cpu_native_vector(const CPU *cpu, uint8_t vector);
 void cpu_pending_trap_set(bool v);
 
 /* One-instruction maskable-IRQ inhibit after STI/MOV SS/POP SS. */

@@ -65,6 +65,16 @@ extern "C" void fdos_x86_dhdr_entries(dos_far_ptr dhp,
     *interrupt = dh.interrupt();
 }
 
+/* The device is our CON, and no key waits? As the C_NDREAD below finds out,
+ * without a request and an INT 16h: programs ask thousands of times a second.
+ * False: it is to be asked. */
+extern "C" bool ConIdle(dos_far_ptr dev)
+{
+    const dhdr_ref dh(dev);
+    return (dh.attr() & ATTR_NATIVE) && dh.native_interrupt() == ConIntr && !con_scan_code &&
+           pload16(0x41Au) == pload16(0x41Cu) && bios_direct(cpu, 0x16, 0x01);
+}
+
 extern "C" void ConIntr(dos_far_ptr rq_far)
 {
     request_ref rq(rq_far);
