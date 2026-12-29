@@ -109,6 +109,7 @@
 #define S_KNOWN   224           /* SS and DS that S_MODE is for */
 #define S_SSCLEAN 232
 #define S_EDGE    236
+#define S_FPU     748           /* for x87_fast.inl, or 0: XRIP does it */
 
 #include "fast16_jit.h"
 
@@ -1677,6 +1678,82 @@ fast16_run:
     GO      flags_in, bl
     add     lr, r7, #T_EA
     NEXT
+#if HAS_COLD
+/* x87 instructions and WAIT: x87_fast.inl has them. XRIP does the rest of
+ * them, and all of them with TS or EM in CR0. */
+.Lo_wait:
+    ldr     r3, [r6, #S_FPU]
+    cmp     r3, #0
+    beq     1f
+    NEXT
+1:  GO      fallback
+.macro X87_STORES to            /* the group in r9: go to \to if there is no store (r3 lost) */
+    lsls    r3, r2, #31
+    bpl     \to
+    movs    r3, #0x8C           /* FST, FSTP; FNSTCW, FNSTSW, FISTP m64 */
+    lsr     r3, r3, r9
+    lsls    r3, r3, #31
+    bpl     \to
+.endm
+.macro X87_CODE_AT to           /* is there code near the 8 bytes at r0? (r3, r12, lr lost) */
+    ldr     r12, [r6, #S_MAP]
+    ubfx    r3, r0, #9, #11
+    ldrb    r3, [r12, r3]
+    add     lr, r0, #4
+    ubfx    lr, lr, #9, #11
+    ldrb    lr, [r12, lr]
+    orrs    r3, r3, lr
+    bne     \to
+.endm
+.Lm_x87:                        /* the operand at r0 */
+    cmp     r0, #LIMIT16
+    bhs     8f
+    ubfx    r9, r1, #3, #3
+    X87_STORES 1f
+    X87_CODE_AT 8f
+1:  bfi     r9, r2, #3, #3
+    movw    r12, #:lower16:x87r_table
+    movt    r12, #:upper16:x87r_table
+    ldr     r3, [r12, r9, lsl #2]
+    ldr     r12, [r6, #S_FPU]
+    cbz     r3, 8f
+    cmp     r12, #0
+    beq     8f
+    add     r0, r0, r11
+    mov     r1, r12
+    mov     r2, r9
+    blx     r3
+    ldr     r9, [r6, #S_DS]
+    add     lr, r7, #T_EA
+    NEXT
+8:  ldr     r9, [r6, #S_DS]
+    GO      fallback_m
+.Lr_x87:
+    ldr     r12, [r6, #S_FPU]
+    cmp     r12, #0
+    beq     8b
+    orr     r9, r1, r2, lsl #8
+    ubfx    r0, r1, #3, #3
+    bfi     r0, r2, #3, #3
+    and     r1, r1, #7
+    orr     r2, r0, #64
+    orr     r2, r2, r1, lsl #8
+    movw    r3, #:lower16:(x87r_table + 256)
+    movt    r3, #:upper16:(x87r_table + 256)
+    ldr     r3, [r3, r0, lsl #2]
+    mov     r1, r12
+    movs    r0, #0
+    cbz     r3, 1f
+    mov     r0, r5
+    blx     r3
+1:  lsr     r2, r9, #8
+    uxtb    r1, r9
+    ldr     r9, [r6, #S_DS]
+    add     lr, r7, #T_EA
+    cmp     r0, #0
+    beq     8b
+    NEXT
+#endif
 /* The flags r12. NE: XRIP must do it (TF, IOPL and NT; and what has a prefix,
  * which ends without a look at the IRQs) */
 .Lnew_flags:
@@ -3483,9 +3560,73 @@ f16_fast_far:              /* the same with the address in the code: 9A EA */
     .thumb_func
     .global f16_fast_x87_r, f16_fast_x87_m
 f16_fast_x87_r:
+#if HAS_COLD
+    ldr     r12, [r6, #S_FPU]
+    cmp     r12, #0
+    beq     1f
+    orr     r9, r1, r2, lsl #8
+    ubfx    r0, r1, #3, #3
+    bfi     r0, r2, #3, #3
+    and     r1, r1, #7
+    orr     r2, r0, #64
+    orr     r2, r2, r1, lsl #8
+    ldr     r3, =x87p_table + 256
+    ldr     r3, [r3, r0, lsl #2]
+    mov     r1, r12
     movs    r0, #0
+    cbz     r3, 2f
+    mov     r0, r5
+    blx     r3
+2:  cmp     r0, #0
+    lsr     r2, r9, #8
+    uxtb    r1, r9
+    ldr     r9, [r6, #S_DS]
+    add     lr, r7, #T_EA
+    beq.w   .Lfallback_m
+    b.w     .Lnext
+1:
+#endif
+    movs    r0, #0
+    b       .Lx_slow
     .thumb_func
 f16_fast_x87_m:                      /* the operand at r0 */
+#if HAS_COLD
+    ldr     r12, [r6, #S_FPU]
+    ldr     lr, [r6, #S_EXT]
+    cmp     r12, #0
+    beq     .Lx_slow
+    sub     r3, r0, #0x100000   /* plain memory? */
+    subs    lr, lr, #4
+    ubfx    r9, r1, #3, #3
+    cmp     r3, lr
+    bhs     2f
+    X87_STORES 1f
+    ldr     r3, =jit32_range    /* (as .Lw_write, for 8 bytes) */
+    ldrd    r12, r3, [r3]
+    subs    r12, r12, #7
+    sub     r12, r0, r12
+    adds    r3, r3, #7
+    cmp     r12, r3
+    blo     3f
+1:  bfi     r9, r2, #3, #3
+    ldr     r3, =x87p_table
+    ldr     r3, [r3, r9, lsl #2]
+    cbz     r3, .Lx_slow
+    add     r0, r0, r11
+    ldr     r1, [r6, #S_FPU]
+    mov     r2, r9
+    blx     r3
+    ldr     r9, [r6, #S_DS]
+    add     lr, r7, #T_EA
+    b.w     .Lnext
+2:  cmp     r0, #LIMIT16
+    bhs     .Lx_slow
+    X87_STORES 1b
+3:  X87_CODE_AT .Lx_slow
+    b       1b
+#endif
+.Lx_slow:
+    ldr     r9, [r6, #S_DS]
     push    {r1, r2}
     bl      f16_x87
     pop     {r1, r2}
@@ -3496,6 +3637,11 @@ f16_fast_x87_m:                      /* the operand at r0 */
     .thumb_func
     .global f16_fast_wait
 f16_fast_wait:
+#if HAS_COLD
+    ldr     r12, [r6, #S_FPU]
+    cmp     r12, #0
+    bne.w   .Lnext
+#endif
     bl      f16_x87
     add     lr, r7, #T_EA
     cmp     r0, #0
@@ -4781,6 +4927,14 @@ fast16_state:
 .endm
 #define F fallback
 #define M o_modrm
+#if HAS_COLD
+.set .Lo_x87, .Lo_modrm
+#else
+.set .Lo_x87, .Lfallback
+.set .Lo_wait, .Lfallback
+.set .Lr_x87, .Lfallback_m
+.set .Lm_x87, .Lfallback_m
+#endif
 fast16_tables:
 .irp n, 0, 1, 2, 3, 4, 5, 6, 7
     TN      4, M
@@ -4815,7 +4969,7 @@ fast16_tables:
 /* 80 */ TN 16, M
 /* 90 */ T  o_nop
          TN 7, o_xchg_ax
-         T  o_cbw, o_cwd, o_callf, F, o_pushf, o_popf, o_sahf, o_lahf
+         T  o_cbw, o_cwd, o_callf, o_wait, o_pushf, o_popf, o_sahf, o_lahf
 /* A0 */ T  o_a0, o_a1, o_a2, o_a3, o_movsb, o_movsw, o_string, o_string
          T  o_a8, o_a9, o_stosb, o_stosw, o_lodsb, o_lodsw, o_string, o_string
 /* B0 */ TN 8, o_mov_r8
@@ -4823,7 +4977,7 @@ fast16_tables:
 /* C0 */ T  M, M, o_ret_iw, o_ret, M, M, M, M
          T  o_enter, o_leave, o_retf_iw, o_retf, F, F, F, o_iret
 /* D0 */ T  M, M, M, M, F, F, F, o_xlat
-         TN 8, F
+         TN 8, o_x87
 /* E0 */ T  o_loopz, o_loopz, o_loop, o_jcxz, o_in_ib, o_in_ib, o_out_ib, o_out_ib
          T  o_call, o_jmp16, o_jmpf, o_jmp8, o_in_dx, o_in_dx, o_out_dx, o_out_dx
 /* F0 */ T  F, F, p_rep, p_rep, F, o_cmc, M, M
@@ -4850,7 +5004,9 @@ fast16_tables:
     T       \p\()_c0, \p\()_c1, F, F, \p\()_c4, \p\()_c5, \p\()_c6, \p\()_c7
     TN      8, F
     T       \p\()_d0, \p\()_d1, \p\()_d2, \p\()_d3
-    TN      0x22, F             /* D4-F5 */
+    TN      4, F                /* D4-D7 */
+    TN      8, \p\()_x87
+    TN      0x16, F             /* E0-F5 */
     T       \p\()_f6, \p\()_f7
     TN      6, F
     T       \p\()_fe, \p\()_ff
@@ -4957,12 +5113,12 @@ fast16_own:
     P       T_MEM / 4 + 0xC4, m_c4, f16_fast_lfp
     P       T_MEM / 4 + 0xC5, m_c5, f16_fast_lfp
     P       T_MEM / 4 + 0xFF, m_ff, f16_fast_ff
-    P       0x9B, F, f16_fast_wait
+    PC      0x9B, o_wait, f16_fast_wait
     PC      0x9E, o_sahf, f16_fast_ahf
     PC      0x9F, o_lahf, f16_fast_ahf
-    P       0xD8, F, .Lo_modrm + 1, 7
-    P       T_REG / 4 + 0xD8, F, f16_fast_x87_r, 7
-    P       T_MEM / 4 + 0xD8, F, f16_fast_x87_m, 7
+    P       0xD8, o_x87, .Lo_modrm + 1, 7
+    P       T_REG / 4 + 0xD8, r_x87, f16_fast_x87_r, 7, IN_FLASH
+    P       T_MEM / 4 + 0xD8, m_x87, f16_fast_x87_m, 7, IN_FLASH
 fast16_own_end:
     .size fast16_own, . - fast16_own
 #endif
@@ -4972,3 +5128,6 @@ fast16_own_end:
 .set .Lr_8f, .Lfallback_m
 .set .Lr_c4, .Lfallback_m
 .set .Lr_c5, .Lfallback_m
+#if HAS_COLD
+#include "x87_quick.inc"
+#endif

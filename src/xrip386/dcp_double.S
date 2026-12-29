@@ -26,4 +26,16 @@ fpu_dsqrt:
     dcp_dsqrt_m r0, r1, r0, r1, r0, r1, r2, r3, r12
     bx      lr
     .size fpu_dsqrt, . - fpu_dsqrt
+#if FAST16 && FAST16_JIT && FAST32 && defined(NO_PAGING)
+/* and beside what x87_fast.inl has for 16-bit protected mode */
+    .section .fast32s.text.x87, "ax", %progbits
+    .balign 4
+    .global x87p_ddiv
+    .thumb_func
+    .type x87p_ddiv, %function
+x87p_ddiv:
+    dcp_ddiv_m r0, r1, r0, r1, r2, r3, r0, r1, r2, r3, r12
+    bx      lr
+    .size x87p_ddiv, . - x87p_ddiv
+#endif
 #endif

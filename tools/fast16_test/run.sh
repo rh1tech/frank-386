@@ -20,6 +20,7 @@ model=()
 [[ -z "${EMS:-}" ]] || model=(-DEMULATE_LTEMS=1 -DEMS_START=0xD0000ul -DEMS_END=0xE0000ul)
 build=(-g -O2 -mthumb -march=armv7ve+fp -mtune=cortex-m33 -static -no-pie -fno-pie -fno-stack-protector -w)
 flags=("${build[@]}" -DNO_PAGING -DFAST16=1 -DFAST32=1 -DFAST16_COUNT -Istub -I../../src "${model[@]}")
+[[ "${1:-}" == --*32 ]] || flags+=(-DFPU_TEST_POPS)     # fpu_state.h (fast32_m33.S has no such thing)
 sources=(fast16_test.c ../../src/xrip386/fast16_m33.S ../../src/xrip386/fast32_m33.S ../../src/xrip386/fast32p_m33.S ../../src/fpu.c)
 if [[ "${1:-}" == --paging ]]; then
     flags=("${build[@]}" -DFAST16=1 -DFAST16_COUNT -Istub_paging -Istub -I../../src "${model[@]}")

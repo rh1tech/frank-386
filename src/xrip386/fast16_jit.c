@@ -30,6 +30,11 @@
 #endif
 #include <string.h>
 
+#if FAST32 && defined(NO_PAGING)
+#define X87_TRACES 1            /* fast16_x87.inl; x87_fast.inl is there */
+#else
+#define X87_TRACES 0
+#endif
 #define JIT16_CODE  4096u       /* bytes of one trace, at most */
 #define JIT16_WINDOW 976u       /* MARGIN of fast16_m33.S */
 #define LIMIT8  0xA0000u
@@ -111,8 +116,9 @@ static void insn_flags(const x86_insn_t *in, unsigned *def, unsigned *use)
     case XO_STR:
         if (in->sub >= STR_CMPS && !in->rep) d = F_ALL;
         break;
-    case XO_INTERP: case XO_FPU: case XO_RET: case XO_IND: case XO_FAR: u = F_ALL; break;
-#if defined(JIT16_EXACT) || defined(JIT16_FRAMES)       /* and in protected mode these */
+    case XO_INTERP: case XO_RET: case XO_IND: case XO_FAR: u = F_ALL; break;
+#if defined(JIT16_EXACT) || defined(JIT16_FRAMES)       /* and in protected mode these; #NM, too */
+    case XO_FPU: u = F_ALL; break;
     case XO_IO: if (prot) u = F_ALL; break;
     case XO_SEG: if (prot && in->sub != SEG_PUSH && in->sub != SEG_STORE) u = F_ALL; break;
 #endif
@@ -232,7 +238,7 @@ typedef struct {
 /* and the rare ways of accesses */
 enum { V_REG, V_BYTE, V_IMM, V_SP, V_SELECTOR };    /* V_BYTE: bits 8 to 15 */
 typedef struct { uint8_t kind, reg; uint16_t imm; } value_t;
-enum { S_LOAD, S_STORE, S_MARKED, S_CHANGE };
+enum { S_LOAD, S_STORE, S_MARKED, S_CHANGE, S_READ };     /* S_READ: S_CHANGE that only loads */
 typedef struct {
     uint16_t at, back, disp;
     uint8_t cond, kind, size, i, reg, mem_direct, mem_rm;
@@ -240,6 +246,7 @@ typedef struct {
     uint8_t host;               /* back there: HOST_*, */
     uint8_t lr;                 /* T.lr, */
     bool no_es;                 /* r0 = 0 for ES, */
+    bool saved, x87_r1;         /* T.saved, T.x87_r1, */
     uint32_t cs;                /* and S_CS */
     value_t value;
     uint32_t wide;              /* V_WIDE_IMM */
@@ -267,6 +274,9 @@ struct translation {
     bool marks;                 /* KIND_MARKS */
     uint8_t lr;                 /* LR_* */
     bool es;                    /* S_ESH is not 0 */
+    /* fast16_x87.inl: r0 to r3 are on the stack; it was looked whether there is
+     * an x87, and at its CW; CW was one for x87_quick.inc; r1 = S_FPU */
+    bool saved, x87, x87_mode, doubles, x87_r1;
     uint8_t r0;                 /* R0_* */
     uint16_t r0_disp;
     uint32_t cs;                /* S_CS */
@@ -436,6 +446,7 @@ void jit16_code_written(void)
 
 /* ---- recording ---- */
 #define LOWSEG 0x8F000u         /* fast16_m33.S: DS and SS */
+static bool x87_ok(const x86_insn_t *in);               /* fast16_x87.inl */
 #if FAST32
 #include "fast16_prot.inl"
 #endif
@@ -488,7 +499,8 @@ static void mark(uint32_t lo, uint32_t hi)
 #if FAST32
     if (prot) { mark_protected(lo, hi); return; }
 #endif
-    for (uint32_t b = (lo > 3u ? lo - 3u : 0u) >> XLAT_CODE_BLOCK_SHIFT; b <= (hi - 1u) >> XLAT_CODE_BLOCK_SHIFT; ++b)
+    /* (what writes looks at its first byte only: up to 8 of them) */
+    for (uint32_t b = (lo > 7u ? lo - 7u : 0u) >> XLAT_CODE_BLOCK_SHIFT; b <= (hi - 1u) >> XLAT_CODE_BLOCK_SHIFT; ++b)
         xlat_code_map[b >> 3] |= (uint8_t)(1u << (b & 7u));
     jit16_marked(lo, hi);
 }
@@ -550,8 +562,10 @@ unsigned jit16_record_insn(uint32_t base, uint32_t ip)
 #endif
     unsigned how = 1;
     if (ip >= 0x10000u - JIT16_WINDOW || base + ip >= LIMIT8 - JIT16_WINDOW ||
-        !x86_decode_wide(fast_memory + base + ip, (uint16_t)ip, in) || in->pad || in->op == XO_FPU)
+        !x86_decode_wide(fast_memory + base + ip, (uint16_t)ip, in))
         return 0;
+    if (in->pad) x86_decode_pad(fast_memory + base + ip, (uint16_t)ip, 1, in);  /* one by one */
+    if (in->op == XO_FPU && !x87_ok(in)) return 0;
     if (is_wide(in)) {
         if (!wide_ok(in)) return 0;
         how = 2;
@@ -585,6 +599,8 @@ bool jit16_record_next(uint32_t base, uint32_t next)
     } else
 #endif
     {
+        /* #DE of a 32-bit one, which XRIP ran: this is the handler */
+        if (in->op == XO_MULDIV && (base != rec.cs[rec.n] || next != (uint16_t)(in->ip + in->len))) { rec.refused = true; return false; }
         const uint32_t es = cpu_state.selector[reges];
         rec.clean[rec.n] = es > cpu_state.t16.edge[es >> 8];
     }
@@ -853,6 +869,8 @@ static void rejoin(stub_t *s)
     s->lr = T.lr;
     s->host = T.host;
     s->no_es = T.r0 == R0_ES;
+    s->saved = T.saved;
+    s->x87_r1 = T.x87_r1;
     s->cs = T.cs;
 }
 /* r0 = ES as a host address; if it may have none: elsewhere */
@@ -865,8 +883,8 @@ static stub_t *es_base(unsigned kind, const x86_insn_t *in, unsigned size)
     return stub(C_EQ, kind, in, size);
 }
 /* The memory operand. How: S_LOAD, S_STORE; S_CHANGE: loaded and stored, and
- * the address leaves r12 alone. *s: the rare way, or NULL. The host's flags
- * are lost where there is one. */
+ * the address leaves r12 alone; S_READ: so, but only loaded. *s: the rare way,
+ * or NULL. The host's flags are lost where there is one. */
 static ea_t locate(const x86_insn_t *in, unsigned how, unsigned size, stub_t **s)
 {
     const unsigned seg = in->mem_seg;
@@ -878,12 +896,12 @@ static ea_t locate(const x86_insn_t *in, unsigned how, unsigned size, stub_t **s
         if (one) return AT_INDEX(A_R0, reg_of[(unsigned)ea_first[in->mem_rm]]);
         if (in->mem_direct) {
             if (in->disp < 4096u) return AT_DISP(A_R0, in->disp);
-            const int d = how == S_CHANGE ? A_R0 : A_R12;
+            const int d = how >= S_CHANGE ? A_R0 : A_R12;
             arm_dp_imm(E, DP_ADD, 0, d, A_R0, in->disp & 0xFF00u);
             if (d == A_R0) T.r0 = R0_NONE;
             return AT_DISP(d, in->disp & 0xFFu);
         }
-        if (how == S_CHANGE) {          /* (r12 has nothing yet) */
+        if (how >= S_CHANGE) {          /* (r12 has nothing yet) */
             offset_sum(A_R12, in);
             uxtah(A_R0, A_R0, A_R12);
             T.r0 = R0_NONE;
@@ -894,7 +912,7 @@ static ea_t locate(const x86_insn_t *in, unsigned how, unsigned size, stub_t **s
         return AT(A_R12);
     }
     /* (code's own segment has code) */
-    const bool look = how != S_LOAD && (seg == 1 || T.marks);
+    const bool look = how != S_LOAD && how != S_READ && (seg == 1 || T.marks);
     ea_t m;
     if (in->mem_direct) {
         const int32_t delta = (int32_t)in->disp - T.r0_disp;
@@ -2259,6 +2277,7 @@ static void stack_op(const x86_insn_t *in)
 }
 
 #include "fast16_wide.inl"
+#include "fast16_x87.inl"
 
 static void translate_insn(void)
 {
@@ -2267,6 +2286,10 @@ static void translate_insn(void)
     if (in->op != XO_JCC) T.late = 0;
     T.host = HOST_NONE;
     T.carry = false;
+#if X87_TRACES
+    if (in->op == XO_FPU) { x87(in); return; }
+    if (in->op != XO_NOP && in->op != XO_JMP) x87_restore();
+#endif
     const uint32_t fall = (uint16_t)(in->ip + in->len);
     if (!memory_ok(in, T.i)) { step(); return; }
     if (is_wide(in)) { wide_insn(in); return; }
@@ -2395,6 +2418,9 @@ static void translate_insn(void)
         T.host = HOST_NONE;
         break;
     case XO_FLAG: {
+#if X87_TRACES
+        if (in->sub == FL_SAHF) { sahf(); break; }
+#endif
         if (in->sub > FL_CMC) { step(); break; }
         if (!(T.need[T.i] & F_C)) break;
         static const uint8_t op[3] = { [FL_CLC] = DP_BIC, [FL_STC] = DP_ORR, [FL_CMC] = DP_EOR };
@@ -2563,10 +2589,13 @@ static void emit_stub(const stub_t *s)
         site_behind(s->i);
         break;
     default:
+        if (s->saved) arm_e16(E, 0xBC00u | SAVED);
         sync_cs(state_of(s->i));
         arm_movw(E, A_R0, rec.in[s->i].ip);
         call_out(f16j_step, true);
         site_behind(s->i);
+        if (s->saved) arm_e16(E, 0xB400u | SAVED);
+        if (s->x87_r1) state(LS_LDR, A_R1, S_FPU);
         sync_cs(s->cs);
         break;
     }
@@ -2780,6 +2809,9 @@ bool jit16_record_end(bool stuck)
     call_out(f16j_refill, true);
     for (T.i = 0; T.i < T.n; ++T.i)
         translate_insn();
+#if X87_TRACES
+    x87_restore();
+#endif
     uint32_t loop_at = UINT32_MAX;
     if (!T.left) {
         clean_all(T.high);

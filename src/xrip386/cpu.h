@@ -163,6 +163,7 @@ typedef struct {
                 uint32_t level;
             } prot;
         };
+        uint32_t fpu; // the FPU if x87_fast.inl may run its instructions now, or 0 (x87_ready())
     } t16;
 #endif
 } cpu_state_t;
@@ -219,7 +220,8 @@ _Static_assert(__builtin_offsetof(cpu_state_t, t16.es_host) == 208 &&
                __builtin_offsetof(cpu_state_t, t16.cpu) == 216 &&
                __builtin_offsetof(cpu_state_t, t16.known) == 224 &&
                __builtin_offsetof(cpu_state_t, t16.ss_clean) == 232 &&
-               __builtin_offsetof(cpu_state_t, t16.edge) == 236,
+               __builtin_offsetof(cpu_state_t, t16.edge) == 236 &&
+               __builtin_offsetof(cpu_state_t, t16.fpu) == 748,
                "fast16_m33.S uses these offsets");
 #endif
 #endif

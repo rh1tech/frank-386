@@ -12,4 +12,8 @@
 #define FPU_RAW   112           /* with 80 bits (12 bytes each); */
 #define FPU_TAGR  208           /* FPU_ST has it, from FPU_RAW; */
 #define FPU_TAGW  209           /* FPU_ST has it, and FPU_RAW not */
+/* An empty register's value is any: tools/fast16_test wants the same one of all ways to pop */
+#ifdef FPU_TEST_POPS
+#define FPU_POPPED 0x40800000
+#endif
 #endif

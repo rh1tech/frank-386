@@ -206,6 +206,17 @@ uint32_t F16_CODE(jit16_in)(uint32_t port)
 #define F16_TABLES (void)0
 #define F16_TABLES_GONE 0
 #endif
+/* May fast16 run x87 instructions and WAIT now (x87_fast.inl)? CR0 stays as it
+ * is while it runs. */
+#if FAST16_JIT && FAST32 && defined(NO_PAGING)
+#define F16_X87(plain) (cpu_state.t16.fpu = cr0 & 0x0Cu || !(plain) ? 0u : (uint32_t)(uintptr_t)active_cpu->fpu)
+#define F16_X87_KEPT const uint32_t fpu = cpu_state.t16.fpu     /* (a handler may run the guest) */
+#define F16_X87_BACK (cpu_state.t16.fpu = fpu)
+#else
+#define F16_X87(plain) (void)0
+#define F16_X87_KEPT (void)0
+#define F16_X87_BACK (void)0
+#endif
 uint32_t F16_CODE(f16_in)(uint16_t port, uint32_t word, uint32_t ip)
 {
 #if FAST16_JIT && F16_DISPLAY
@@ -215,12 +226,14 @@ uint32_t F16_CODE(f16_in)(uint16_t port, uint32_t word, uint32_t ip)
     const __typeof__(F16_STATE) kept = F16_STATE;
     const uint32_t base = CS_BASE;
     F16_TABLES;
+    F16_X87_KEPT;
     XRIP_IP = ip;
     if (word) XRIP_AX = (uint16_t)port_read_sized(port, 2);
     else XRIP_AL = (uint8_t)port_read_sized(port, 1);
     F16_WRITTEN();
     const uint32_t killed = F16_STATE.killed;
     F16_STATE = kept;
+    F16_X87_BACK;
     F16_GONE();
     F16_STATE.killed |= killed;
     return XRIP_IP != ip || CS_BASE != base || active_cpu->native_done || F16_TABLES_GONE;
@@ -234,12 +247,14 @@ uint32_t F16_CODE(f16_out)(uint16_t port, uint32_t word, uint32_t ip)
     const __typeof__(F16_STATE) kept = F16_STATE;
     const uint32_t base = CS_BASE;
     F16_TABLES;
+    F16_X87_KEPT;
     XRIP_IP = ip;
     if (word) port_write_sized(port, XRIP_AX, 2);
     else port_write_sized(port, XRIP_AL, 1);
     F16_WRITTEN();
     const uint32_t killed = F16_STATE.killed;
     F16_STATE = kept;
+    F16_X87_BACK;
     F16_GONE();
     F16_STATE.killed |= killed;
     return XRIP_IP != ip || CS_BASE != base || protected_mode != was || active_cpu->native_done || F16_TABLES_GONE;
@@ -823,6 +838,7 @@ static __attribute__((noinline)) uint32_t jit16_record(CPU *c, uint32_t count)
         const unsigned long before = retired;
         cpu_state.f16.stack = SS_BASE;
         cpu_state.f16.upper = F16_UPPER;
+        F16_X87(true);
         if (how == 1u) retired += fast16_run(1, c);
         else run_instructions(1);
         if (retired == before) {
@@ -1068,6 +1084,7 @@ static __attribute__((noinline)) uint32_t jit16_protected_record(CPU *c, uint32_
             cpu_state.f16.stack = SS_BASE;
             cpu_state.f16.extended = extended_memory_size - 4u;
             cpu_state.f16.upper = F16_UPPER;
+            F16_X87(extended_memory_size);
             ran = fast16_run(1, c);
             cpu_state.f16.extended = cpu_state.f16.upper = 0;
             retired += ran;
@@ -1166,6 +1183,7 @@ static uint32_t F32_HOT(run_protected)(CPU *c, uint32_t count, uint32_t *n)
         cpu_state.f16.armed = 0;
         cpu_state.f16.extended = extended_memory_size ? extended_memory_size - 4u : 0u;     /* (none with paging) */
         cpu_state.f16.upper = extended_memory_size ? F16_UPPER : 0u;
+        F16_X87(extended_memory_size && !(cr0 & CR0_PG));
 #if FAST16_JIT
         cpu_state.f16.table = NULL;
         cpu_state.f16.killed = 0;
@@ -1290,6 +1308,7 @@ static void F16_RUN(run_guest)(uint32_t count)
         F16_STAT(const uint32_t t0 = timer_hw->timerawl;)
         F16_STATE.stack = SS_BASE;
         F16_STATE.upper = F16_UPPER;
+        F16_X87(true);
 #if defined(NO_PAGING)
         const uint32_t ran = fast16_run(count, c);
 #else

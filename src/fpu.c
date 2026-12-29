@@ -235,7 +235,7 @@ _Static_assert(offsetof(struct FPU, mode) == FPU_MODE && offsetof(struct FPU, wi
 	       offsetof(struct FPU, rawst) == FPU_RAW && sizeof(F80) == 12 && offsetof(struct FPU, rawtagr) == FPU_TAGR &&
 	       offsetof(struct FPU, rawtagw) == FPU_TAGW, "fpu_state.h");
 
-static void setcw(FPU *fpu, u16 cw)
+static inline __attribute__((always_inline)) void setcw(FPU *fpu, u16 cw)
 {
 	fpu->cw = cw;
 	fpu->precise = cw >> 8 & 3;
@@ -407,6 +407,9 @@ static void fppush(FPU *fpu, double val)
 static void fppop(FPU *fpu)
 {
 	fpu->wide &= ~(1u << fpu->top);		/* it is empty now */
+#ifdef FPU_POPPED
+	fpu->f[fpu->top] = (union union32){ .i = FPU_POPPED }.f;
+#endif
 	fpu->top = (fpu->top + 1) & 7;
 	// set tw
 }
@@ -431,7 +434,7 @@ static int rounding(const FPU *fpu) { return fpu->cw >> 10 & 3; }
  * (overflow, underflow, division by 0, an invalid operation; with more than
  * 24 bits: a result that is not exact). */
 #if defined(__ARM_FP)
-static bool host_arith(const FPU *fpu, int group, float a, float b, float *res)
+static inline __attribute__((always_inline)) bool host_arith(const FPU *fpu, int group, float a, float b, float *res)
 {
 	uint32_t flags;
 	float c;
@@ -588,7 +591,7 @@ static bool fploadbcd(void *cpu, int seg, uword addr, double *res)
 	return true;
 }
 
-static bool fpstoref32(FPU *fpu, void *cpu, int seg, uword addr)
+static uint32_t fpsingle(FPU *fpu)
 {
 	union union32 u;
 	if (fpu->wide >> fpu->top & 1) {
@@ -598,7 +601,12 @@ static bool fpstoref32(FPU *fpu, void *cpu, int seg, uword addr)
 	} else {
 		u.f = fpu->f[fpu->top];
 	}
-	return cpu_store32(cpu, seg, addr, u.i);
+	return u.i;
+}
+
+static bool fpstoref32(FPU *fpu, void *cpu, int seg, uword addr)
+{
+	return cpu_store32(cpu, seg, addr, fpsingle(fpu));
 }
 
 static bool fpstoref64(void *cpu, int seg, uword addr, double val)
@@ -1515,6 +1523,10 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 	}
 	return true;
 }
+
+#if FAST16 && FAST16_JIT && FAST32 && defined(NO_PAGING)
+#include "xrip386/x87_fast.inl"
+#endif
 
 #ifdef I386_ENABLE_MMX
 #define MMX_fpu_c

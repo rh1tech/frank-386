@@ -257,7 +257,7 @@ static bool record_protected(uint32_t at, uint32_t ip, x86_insn_t *in)
     if (in->pad) x86_decode_pad(fast_memory + at, (uint16_t)ip, 1, in);         /* one by one */
     switch (in->op) {
     case XO_LOOPCC: return false;
-    case XO_FPU: return false;          /* (the interpreter has them; the way there and back costs more than the rest of the trace gains) */
+    case XO_FPU: return x87_ok(in);
     case XO_MISC: return in->sub != MISC_STD;
     case XO_IO: return in->sub != IO_OUT || in->local || in->a.imm != 0xE7u;    /* (a call of WINN, which may start programs) */
     default: return true;
