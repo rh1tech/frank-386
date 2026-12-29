@@ -6896,6 +6896,20 @@ COUNT DosComLoader(dos_far_ptr namep, exec_blk * exp, COUNT mode, COUNT fd)
   return SUCCESS;
 }
 
+/* EXEPACK's header ends with RB right before the entry. Its code takes
+   segments up to 64 KB below its data and counts on addresses that wrap at
+   1 MB: with A20 on, as it always is here, a program below 64 KB stops with
+   "Packed file is corrupt". */
+static int exe_is_exepack(COUNT fd)
+{
+  return EXE_U16(exRelocItems) == 0 && EXE_U16(exInitIP) >= 2 &&
+      SftSeek(fd, ((LONG) EXE_U16(exHeaderSize) + EXE_U16(exInitCS)) * 16 +
+                  EXE_U16(exInitIP) - 2, SEEK_SET) == SUCCESS &&
+      DosRWSft(fd, sizeof(UWORD), task_sec_path_far(TASK_RELOC_OFF),
+               XFR_READ) == sizeof(UWORD) &&
+      task_sec_read16(TASK_RELOC_OFF) == 0x4252;
+}
+
 COUNT DosExeLoader(dos_far_ptr namep, exec_blk * exp, COUNT mode, COUNT fd)
 {
   UWORD mem, env = 0, start_seg, asize = 0;
@@ -6927,8 +6941,17 @@ COUNT DosExeLoader(dos_far_ptr namep, exec_blk * exp, COUNT mode, COUNT fd)
 
     rc = ChildEnvGuest(exp, &env, namep);
 
+    /* Above 64 KB if there is room */
+    UWORD held = rc == SUCCESS && exe_is_exepack(fd) ? DosMemHoldLow() : 0;
+
     if (rc == SUCCESS)
       rc = ExecMemLargest(&asize, exe_size);
+    if (rc != SUCCESS && held)
+    {
+      DosMemFreeHeld(held);
+      held = 0;
+      rc = ExecMemLargest(&asize, exe_size);
+    }
 
     exe_size = image_size + EXE_U16(exMaxAlloc);
     if (exe_size > asize || exe_size < image_size)
@@ -6941,6 +6964,7 @@ COUNT DosExeLoader(dos_far_ptr namep, exec_blk * exp, COUNT mode, COUNT fd)
 
     if (rc == SUCCESS)
       rc = ExecMemAlloc(exe_size, &mem, &asize);
+    DosMemFreeHeld(held);
     if (rc != SUCCESS)
       DosMemFree(env);
 

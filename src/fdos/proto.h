@@ -279,6 +279,8 @@ ULONG DosMemBlockSize(UWORD para);
 COUNT DosMemChange(UWORD para, UWORD size, UWORD * maxSize);
 COUNT DosMemCheck(void);
 COUNT FreeProcessMem(UWORD ps);
+UWORD DosMemHoldLow(void);
+void DosMemFreeHeld(UWORD held);
 COUNT DosGetLargestBlock(UWORD * block);
 VOID show_chain(void);
 void DosUmbLink(unsigned n);

@@ -185,13 +185,10 @@ int fcom_is_command_com(const char *name)
 #define FCOM_DIR_STACK_BYTES   1024u
 #define FCOM_ALIAS_BYTES       1024u
 #define FCOM_HISTORY_BYTES     2048u
-#define FCOM_LOADFIX_SLOTS     256u
-#define FCOM_LOADFIX_BYTES     (FCOM_LOADFIX_SLOTS * sizeof(UWORD))
 #define FCOM_DIR_STACK_OFFSET  FCOM_ALIGN16(FCOM_DATA_END)
 #define FCOM_ALIAS_OFFSET      (FCOM_DIR_STACK_OFFSET + FCOM_DIR_STACK_BYTES)
 #define FCOM_HISTORY_OFFSET    (FCOM_ALIAS_OFFSET + FCOM_ALIAS_BYTES)
-#define FCOM_LOADFIX_OFFSET    (FCOM_HISTORY_OFFSET + FCOM_HISTORY_BYTES)
-#define FCOM_BATCH_CONTEXT_OFFSET   FCOM_ALIGN16(FCOM_LOADFIX_OFFSET + FCOM_LOADFIX_BYTES)
+#define FCOM_BATCH_CONTEXT_OFFSET   FCOM_ALIGN16(FCOM_HISTORY_OFFSET + FCOM_HISTORY_BYTES)
 
 /*
  * Reserve a real two-byte guest entry point after all persistent FCOM data.
@@ -420,11 +417,6 @@ static inline __attribute__((always_inline)) uint32_t fcom_alias_addr(UWORD comm
 static inline __attribute__((always_inline)) uint32_t fcom_history_addr(UWORD command_psp)
 {
   return fcom_guest_linear(command_psp, FCOM_HISTORY_OFFSET);
-}
-
-static inline __attribute__((always_inline)) uint32_t fcom_loadfix_addr(UWORD command_psp)
-{
-  return fcom_guest_linear(command_psp, FCOM_LOADFIX_OFFSET);
 }
 
 #define FCOM_ENTRY_BYTES       2u
@@ -6855,63 +6847,6 @@ static void __hfa_func(builtin_memory)(CPU *cpu, UWORD command_psp,
 
 
 
-static void fcom_loadfix_release(UWORD command_psp, unsigned count)
-{
-  const uint32_t blocks = fcom_loadfix_addr(command_psp);
-
-  while (count != 0) {
-    UWORD mcb_seg = fcom_guest_read16(blocks + (uint32_t)(--count * sizeof(UWORD)));
-    if (mcb_seg != 0)
-      (void)DosMemFree(mcb_seg);
-  }
-}
-
-static int fcom_loadfix_prepare(UWORD command_psp, unsigned *count)
-{
-  const uint32_t blocks = fcom_loadfix_addr(command_psp);
-
-  *count = 0;
-
-  for (;;) {
-    seg mcb_seg = 0;
-    UWORD largest = 0;
-    UWORD data_seg;
-    UWORD wanted;
-    UWORD maximum = 0;
-    COUNT rc;
-
-    /*
-     * The original FreeCOM LOADFIX consumes every free conventional-memory
-     * fragment below linear address 10000h.  A subsequently EXECed program
-     * therefore cannot be loaded into the first 64 KiB.
-     */
-    rc = DosMemAlloc(1, FIRST_FIT, &mcb_seg, &largest);
-    if (rc < SUCCESS)
-      return SUCCESS;
-
-    data_seg = (UWORD)(mcb_seg + 1u);
-    if (data_seg >= 0x1000u) {
-      (void)DosMemFree(mcb_seg);
-      return SUCCESS;
-    }
-
-    if (*count >= FCOM_LOADFIX_SLOTS) {
-      (void)DosMemFree(mcb_seg);
-      return DE_NOMEM;
-    }
-
-    wanted = (UWORD)(0x1000u - data_seg);
-    rc = DosMemChange(data_seg, wanted, &maximum);
-    if (rc < SUCCESS) {
-      (void)DosMemFree(mcb_seg);
-      return rc;
-    }
-
-    fcom_guest_write16(blocks + (uint32_t)(*count * sizeof(UWORD)), mcb_seg);
-    ++*count;
-  }
-}
-
 static int execute_command_line(CPU *cpu, UWORD command_psp,
                                 const fcom_guest_ref &g, char *line);
 static int execute_command_line_body(CPU *cpu, UWORD command_psp,
@@ -6953,25 +6888,15 @@ static int parse_exit_code(char *args, int *batch_only, UWORD *code)
 static int __hfa_func(builtin_loadfix)(CPU *cpu, UWORD command_psp,
                            const fcom_guest_ref &g, char *args)
 {
-  unsigned block_count = 0;
-  int rc;
-
   args = skip_space(args);
   if (*args == '\0') {
     dos_puts(cpu, command_psp, g, "Required parameter missing.\r\n");
     return 0;
   }
 
-  rc = fcom_loadfix_prepare(command_psp, &block_count);
-  if (rc < SUCCESS) {
-    fcom_loadfix_release(command_psp, block_count);
-    dos_puts(cpu, command_psp, g,
-             "Unable to reserve the first 64K of memory.\r\n");
-    return 0;
-  }
-
-  rc = execute_command_line(cpu, command_psp, g, args);
-  fcom_loadfix_release(command_psp, block_count);
+  const UWORD held = DosMemHoldLow();
+  const int rc = execute_command_line(cpu, command_psp, g, args);
+  DosMemFreeHeld(held);
   return rc;
 }
 
@@ -7750,10 +7675,8 @@ resolved:
  *                   (first fit high) when a usable UMB exists.
  *
  * DosExec()'s ExecMemAlloc honours mem_access_mode (task.c), so the child
- * really lands in the UMB.  LOADFIX keeps its earlier separate port
- * (builtin_loadfix/fcom_loadfix_prepare); upstream funnels both commands
- * through lh_lf(), the difference being only *_prepare() - noted, not
- * unified here to avoid touching the proven LOADFIX path.
+ * really lands in the UMB.  LOADFIX is apart (builtin_loadfix): it takes
+ * the memory below 64 KB by DosMemHoldLow(), as the loader does for EXEPACK.
  *
  * Bookkeeping arrays were malloc()ed in FreeCOM's private heap - equally
  * invisible to other guest programs - so native static storage is a
@@ -10840,8 +10763,6 @@ UBYTE fcom_process_main(CPU *cpu, UWORD command_psp)
                   0, FCOM_ALIAS_BYTES);
   fcom_guest_fill(fcom_guest_linear(command_psp, FCOM_HISTORY_OFFSET),
                   0, FCOM_HISTORY_BYTES);
-  fcom_guest_fill(fcom_guest_linear(command_psp, FCOM_LOADFIX_OFFSET),
-                  0, FCOM_LOADFIX_BYTES);
   fcom_guest_fill(fcom_guest_linear(command_psp, FCOM_BATCH_CONTEXT_OFFSET),
                   0, FCOM_BATCH_CONTEXT_BYTES);
 

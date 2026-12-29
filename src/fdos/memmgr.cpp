@@ -451,6 +451,41 @@ extern "C" COUNT DosMemChange(UWORD para, UWORD size, UWORD *maxSize)
   return SUCCESS;
 }
 
+/* Takes every free block that begins below 64 KB, up to there or up to its
+   end: what is allocated next lies above. Each has the MCB of the one before
+   in its first word; returns the last one's, 0 for none. */
+extern "C" UWORD DosMemHoldLow(void)
+{
+  UWORD held = 0;
+  for (;;)
+  {
+    seg mcb;
+    UWORD largest;
+
+    if (DosMemAlloc(1, FIRST_FIT, &mcb, &largest) != SUCCESS)
+      return held;
+    if (mcb + 1u >= 0x1000u)
+    {
+      DosMemFree(mcb);
+      return held;
+    }
+    /* A hole that ends below 64 KB is all taken by the attempt */
+    DosMemChange((UWORD)(mcb + 1u), (UWORD)(0xfffu - mcb), nullptr);
+    pstore16((mcb + 1u) << 4, held);
+    held = mcb;
+  }
+}
+
+extern "C" void DosMemFreeHeld(UWORD held)
+{
+  while (held)
+  {
+    const UWORD before = pload16((held + 1u) << 4);
+    DosMemFree(held);
+    held = before;
+  }
+}
+
 extern "C" COUNT DosMemCheck(void)
 {
   seg pseg = (UWORD)guest_lol.first_mcb();

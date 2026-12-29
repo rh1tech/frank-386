@@ -85,6 +85,7 @@ static char scan_to_ascii(uint8_t scan, bool shift, bool ctrl, bool caps)
     case 0x37: return '*';
     case 0x4A: return '-';
     case 0x4E: return '+';
+    case 0x56: return shift ? '|' : '\\';  /* left of Z on an ISO keyboard */
     default: break;
     }    
     if (ctrl) {

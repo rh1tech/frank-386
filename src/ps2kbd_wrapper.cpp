@@ -91,6 +91,8 @@ static int hid_to_linux_keycode(uint8_t hid_code) {
         case 0x2F: return 26;  // Left Bracket
         case 0x30: return 27;  // Right Bracket
         case 0x31: return 43;  // Backslash
+        case 0x32: return 43;  // the same key of an ISO keyboard, beside Enter
+        case 0x64: return 86;  // the ISO keyboard's key left of Z
         case 0x33: return 39;  // Semicolon
         case 0x34: return 40;  // Apostrophe
         case 0x35: return 41;  // Grave (backtick)
