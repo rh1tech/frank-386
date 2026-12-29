@@ -7,6 +7,7 @@
 #include "fdos.h"
 #include "i8254.h"
 #include "core0_stack.h"
+#include "boot_watch.h"
 
 #define printf(...) dos_printf(__VA_ARGS__)
 CPU* cpu;
@@ -2834,6 +2835,7 @@ void kernel(CPU* _cpu) {
     HaltCpuWhileIdle = 0;
     // TODO: INT 30h как far jump на CP/M entry
 // CheckContinueBootFromHarddisk
+    boot_watch_end();
     /* display copyright info and kernel emulation status */
 //    signon();
     if (InitKernelConfig.Verbose) {

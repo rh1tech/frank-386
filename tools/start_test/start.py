@@ -11,7 +11,9 @@ than one: with ;). --keys: seconds after the last command, Linux's code of the
 key (1: Esc, 28: Enter). Exit code 1 if core 0 faults, stops, reboots, or runs
 out of its stack: with the real memory map, where one thing may run into the
 next, unlike tools/fast16_test. --dump NAME: SRAM and PSRAM at the end.
---config FILE: config.ini. --prefix: arm-none-eabi-
+--before NAME: SRAM and PSRAM begin with a dump, as after flashing or a reset;
+else with chance values, by --seed. --config FILE: config.ini. --prefix:
+arm-none-eabi-
 
 Needs Unicorn (pip install unicorn). Not there: core 1, sound, peripherals
 (they read as 0), init_hardware(), the caches. Interrupts: only that for the
@@ -45,9 +47,10 @@ usb_modem=on
 PSRAM, SECTORS, FIRST = 8 << 20, 65583, 63
 options = argparse.ArgumentParser()
 options.add_argument('elf')
-for name in 'disk', 'run', 'keys', 'config', 'dump': options.add_argument('--' + name)
+for name in 'disk', 'run', 'keys', 'config', 'dump', 'before': options.add_argument('--' + name)
 options.add_argument('--prefix', default='arm-none-eabi-')
 options.add_argument('--seconds', type=float, default=60)
+options.add_argument('--seed', type=int, default=1)
 options.add_argument('--slow', type=float, default=2)        # the clock of the board: so much slower
 options = options.parse_args()
 elf, prefix = options.elf, options.prefix
@@ -85,9 +88,10 @@ timers = ctypes.create_string_buffer(0x9000 + 4096)      # written by ticking()
 timers_at = (ctypes.addressof(timers) + 4095) & ~4095
 uc.mem_map_ptr(0x400B0000, 0x9000, UC_PROT_ALL, timers_at)
 
-# What crt0 and main() do before that; the rest of the SRAM is what a power-on leaves
-random.seed(1)
-uc.mem_write(0x20000000, random.randbytes(0x82000))
+# What crt0 and main() do before that; the rest is what a power-on or a reset leaves
+random.seed(options.seed)
+for name, at, size in ('.sram', 0x20000000, 0x82000), ('.psram', 0x11000000, PSRAM):
+    uc.mem_write(at, open(options.before + name, 'rb').read() if options.before else random.randbytes(size))
 headers, = struct.unpack_from('<I', image, 28)
 segments = [struct.unpack_from('<6I', image, headers + 32 * k) for k in range(struct.unpack_from('<H', image, 44)[0])]
 for kind, offset, at, load, size, _ in segments:

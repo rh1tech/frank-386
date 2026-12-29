@@ -24,6 +24,7 @@
 #include "../drivers/sdcard/sdcard.h"   /* before psram_init.h: has the board's size of the PSRAM */
 #include "psram_init.h"
 #include "config_save.h"
+#include "boot_watch.h"
 #include "csm_psg.h"
 #include "font8x14.h"
 #include "font8x8.h"
@@ -2335,7 +2336,9 @@ static void bios_post_components(PC *pc, size_t psram_size)
              pc->mouse_enabled ? "PS/2" : "not installed");
     bios_post_table_row(pc, left, right);
 
+    boot_watch_step(BOOT_CARD);
     sdcard_measure();
+    boot_watch_step(BOOT_POST);
     if (sdcard_speed.mhz) {
         snprintf(left, sizeof(left), "SD card  : %u MHz, %u us a sector", sdcard_speed.mhz, sdcard_speed.us);
         bios_post_table_row(pc, left, "");
@@ -2463,6 +2466,7 @@ static bool bios_post_psram_test(PC *pc, size_t psram_size)
         size_t len = psram_size - off;
         if (len > step)
             len = step;
+        boot_watch_step(BOOT_RAM_TEST);
         if (!psram_test_nondestructive(off, len)) {
             ok = false;
             bios_printf(pc->cpu, "\rPSRAM memory test: FAILED at %08lX (%5lu KB)\n",
@@ -2484,6 +2488,7 @@ static bool bios_post_psram_test(PC *pc, size_t psram_size)
 }
 
 void bios_post(PC *pc) {
+    boot_watch_step(BOOT_POST);
 // POST
     const uint16_t ebda_seg = 0x9FC0;                 /* 1 KiB EBDA at 9FC00 */
     const uint32_t ebda_phys = (uint32_t)ebda_seg << 4;
@@ -2834,6 +2839,7 @@ void bios_post(PC *pc) {
             bios_puts(pc->cpu, "WARNING: USB GPT projected as MBR for DOS compatibility\r\n");
 
         /* Memory test and its result tone are cold-POST features only. */
+        boot_watch_step(BOOT_RAM_TEST);
         if (cold_post) {
 #if !defined(NO_PAGING)
             bool memory_ok = ega128_paging_active()
@@ -2847,6 +2853,7 @@ void bios_post(PC *pc) {
             bios_post_beep_pending = 0;
         }
     }
+    boot_watch_step(BOOT_VECTORS);
 // STEP/BREAKPOINT/TRACE etc (no DOS/BIOS support)
 	point2iret(0x01);
 	point2iret(0x03);

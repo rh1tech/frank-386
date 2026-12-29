@@ -186,6 +186,11 @@ uint32_t i8259_irq1_epoch(PicState2 *s)
 	return (s->pics[0].isr & 2u) ? s->irq1_epoch : 0;
 }
 
+uint32_t i8259_state(const PicState2 *s)
+{
+	return (uint32_t)s->pics[0].irr << 16 | (uint32_t)s->pics[0].imr << 8 | s->pics[0].isr;
+}
+
 int i8259_read_irq(PicState2 *s)
 {
 	uint32_t irq_state = save_and_disable_interrupts();

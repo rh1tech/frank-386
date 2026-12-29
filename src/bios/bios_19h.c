@@ -4,6 +4,8 @@
 #include "config_save.h"
 #include "disk.h"
 #include "bulk_bounce.h"
+#include "pc.h"
+#include "boot_watch.h"
 #include <ff.h>
 
 #define BOOT_ADDR 0x07C00u
@@ -168,6 +170,9 @@ static void boot_from(CPU* cpu, uint8_t dl, bool native)
     SET_IP ( BOOT_ADDR );
     SET_SS ( 0x0000 );
     CPU_SP = BOOT_ADDR;
+    boot_watch_step(BOOT_DOS);
+    if (!native)
+        boot_watch_end();
     if (native) {
         /* Native FreeDOS kernel.  Guest mode returns to bios_19h(), whose
          * false result transfers execution directly to 0000:7C00. */
@@ -212,15 +217,17 @@ static bios_callback_params_t params = {
 };
 
 extern struct PC* pc;
-void pc_step(struct PC* pc, size_t max_ops);
 
 bool bios_19h(CPU* cpu) {
     SET_CS ( 0xFFEF ); // -> FFEFF
     SET_IP ( 0x000F );
     set_bios_callback(cpu, &params, false);
+    boot_watch_step(BOOT_TICKS);
     while(!params.done) {
+        if (pc->paused) boot_watch_step(BOOT_TICKS);    /* a menu is open */
         pc_step(pc, 4096);
     }
+    boot_watch_step(BOOT_SECTOR);
     drop_bios_callback(cpu, &params);
     params.done = false;
 
@@ -240,6 +247,7 @@ bool bios_19h(CPU* cpu) {
         boot_from(cpu, 0x80, native);
         return false;
     }
+    boot_watch_end();
     if (!native)
         return bios_18h(cpu);
 

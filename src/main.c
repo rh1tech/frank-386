@@ -3293,8 +3293,9 @@ int main(void) {
 
     // Initialize hardware
     const bool hardware_ok = init_hardware();
-    boot_watch_end();
+    boot_watch_go_on();
     if (!hardware_ok) {
+        boot_watch_end();
         printf("\nHardware initialization failed!\n");
         while (true) {
             sleep_ms(1000);
@@ -3412,6 +3413,19 @@ uint32_t core0_stack_unused(uint32_t *floor, uint32_t *top)
 }
 #endif
 
+#if BOOT_WATCH
+uint32_t boot_watch_detail(enum boot_step step)
+{
+#if AUDIO_MIXER_CORE1
+    if (step == BOOT_SOUND)     /* how late core 1's mixer is, in us; 0: it was not started */
+        return core1_mixer.mask ? timer_hw->timerawl - core1_mixer.deadline : 0;
+#endif
+    if (step == BOOT_TICKS)     /* the BIOS's ticks (2 digits), and the first PIC: IRR, IMR, ISR */
+        return (uint32_t)pload8(0x46C) << 24 | i8259_state(pc->pic);
+    return 0;
+}
+#endif
+
 static void __attribute__((noinline, noreturn)) main_after_hardware(void)
 {
 #if XLAT_LOG
@@ -3425,7 +3439,9 @@ static void __attribute__((noinline, noreturn)) main_after_hardware(void)
 #endif
 
     // Initialize emulator
+    boot_watch_step(BOOT_EMULATOR);
     if (!init_emulator()) {
+        boot_watch_end();
         printf("\nEmulator initialization failed!\n");
         while (true) {
             sleep_ms(1000);
@@ -3447,6 +3463,7 @@ static void __attribute__((noinline, noreturn)) main_after_hardware(void)
     const bool sample_off = f_stat(SD_DATA_DIR_SLASH "pcsample.off", NULL) == FR_OK;
     ps_init(clock_get_hz(clk_sys), sample_off ? 0u : 503u);
 #endif
+    boot_watch_step(BOOT_MARKERS);
 #if CORE0_DIRECT_PERIODIC
     /* Runtime A/B on the same ELF, without an extra hot-path test. */
     core0_periodic_direct = f_stat(SD_DATA_DIR_SLASH "periodic-sdk.on", NULL) != FR_OK
@@ -3468,6 +3485,7 @@ static void __attribute__((noinline, noreturn)) main_after_hardware(void)
         add_repeating_timer_us(-1000000 / 44100, timer_callback_core0, pc, &tsr0_timer);
     }
 
+    boot_watch_step(BOOT_SOUND);
     /* Wait for core1's audio initialization before enabling the mixer. */
     while (!audio_timer_ready)
         tight_loop_contents();
@@ -3477,7 +3495,10 @@ static void __attribute__((noinline, noreturn)) main_after_hardware(void)
         core0_periodic_start_audio();
     DBG_PRINT("Core0 periodic sources: %s\n", core0_periodic_direct ? "direct alarm" : "SDK pool");
 #endif
+    boot_watch_step(BOOT_BEEP);
     pc_play_pending_post_beep(pc);
+    if (pc->bios && pc->bios[0])
+        boot_watch_end();       /* a BIOS from the card has no steps */
 
     // HDMI DMA starts at normal priority to avoid starving SD/PSRAM during
     // BIOS loading.  Now that all ROMs are in PSRAM, raise DMA priority for
@@ -3491,6 +3512,7 @@ static void __attribute__((noinline, noreturn)) main_after_hardware(void)
         }
     }
 #if WELCOME_SCREEN
+    boot_watch_end();
     // Show welcome screen only after a real power-on reset.
     DBG_PRINT("\nAbout to show welcome screen...\n");
     if (is_power_on_boot())
@@ -3505,6 +3527,7 @@ static void __attribute__((noinline, noreturn)) main_after_hardware(void)
      * starting it before the profiler/welcome screen leaves EP0 requests
      * unattended for seconds and the host can reject enumeration. */
     if (config_get_usb_mode() == USB_MODE_DEVICE) {
+        boot_watch_end();
         /*
          * USB DEVICE bring-up diagnostic mode: prepare the normal Win+F12
          * Disk Manager before starting TinyUSB. diskui_open() may touch/scan

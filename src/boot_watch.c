@@ -6,6 +6,9 @@
  * of the step. It is on from main() to the end of the watch: one that stays
  * dark never came to main().
  *
+ * After init_hardware() the watch goes on until DOS writes its first line
+ * (boot_watch_go_on()): a start once stopped under the BIOS's table.
+ *
  * What is known goes through the reset in the scratch registers of the
  * watchdog; the RESET button clears them, so the start after it is a usual one.
  */
@@ -30,13 +33,13 @@
 enum why { SILENT = 0, SLOW, FAULT, PANIC };
 
 /* watchdog_hw->scratch[]: 4 is the SDK's, and the ROM looks at 5 to 7 only with its number in 4 */
-enum { STATE = 0, PC = 1, LR = 2, CFSR = 5, BFAR = 6 };
+enum { STATE = 0, PC = 1, LR = 2, CFSR = 5, BFAR = 6, DETAIL = 7 };
 
-static bool watching;
-static uint32_t last_state, last_pc, last_lr, last_cfsr, last_bfar;
+static bool watching, hardware_up;
+static uint32_t last_state, last_pc, last_lr, last_cfsr, last_bfar, last_detail;
 static uint32_t old_hardfault;
 
-static void __attribute__((noreturn)) BOOT_CODE(boot_watch_restart)(uint32_t why, uint32_t pc, uint32_t lr)
+static inline __attribute__((always_inline, noreturn)) void restart(uint32_t why, uint32_t pc, uint32_t lr)
 {
     watchdog_hw->scratch[PC] = pc;
     watchdog_hw->scratch[LR] = lr;
@@ -51,20 +54,24 @@ static void __attribute__((noreturn)) BOOT_CODE(boot_watch_restart)(uint32_t why
 /* the frame: r0-r3, r12, lr, pc, xpsr */
 void __attribute__((noreturn)) BOOT_CODE(boot_watch_frame)(const uint32_t *frame, uint32_t why)
 {
-    boot_watch_restart(why, frame[6], frame[5]);
+    restart(why, frame[6], frame[5]);
 }
 
-static void __attribute__((naked)) BOOT_CODE(boot_watch_fault)(void)
+/* The same in flash, once that is known to work */
+void __attribute__((noreturn, noinline, used)) boot_watch_late_frame(const uint32_t *frame, uint32_t why)
 {
-    __asm volatile ("tst lr, #4\n ite eq\n mrseq r0, msp\n mrsne r0, psp\n movs r1, %0\n b boot_watch_frame"
-                    :: "i" (FAULT));
+    if (why == SLOW)
+        watchdog_hw->scratch[DETAIL] = boot_watch_detail(watchdog_hw->scratch[STATE] & 0xFFu);
+    restart(why, frame[6], frame[5]);
 }
 
-static void __attribute__((naked)) BOOT_CODE(boot_watch_alarm)(void)
-{
-    __asm volatile ("tst lr, #4\n ite eq\n mrseq r0, msp\n mrsne r0, psp\n movs r1, %0\n b boot_watch_frame"
-                    :: "i" (SLOW));
-}
+#define HANDLER(why, frame) \
+    __asm volatile ("tst lr, #4\n ite eq\n mrseq r0, msp\n mrsne r0, psp\n movs r1, %0\n b.w " frame :: "i" (why))
+
+static void __attribute__((naked)) BOOT_CODE(boot_watch_fault)(void) { HANDLER(FAULT, "boot_watch_frame"); }
+static void __attribute__((naked)) BOOT_CODE(boot_watch_alarm)(void) { HANDLER(SLOW, "boot_watch_frame"); }
+static void __attribute__((naked, noinline, used)) boot_watch_late_fault(void) { HANDLER(FAULT, "boot_watch_late_frame"); }
+static void __attribute__((naked, noinline, used)) boot_watch_late_alarm(void) { HANDLER(SLOW, "boot_watch_late_frame"); }
 
 /* The linker sends every call of panic() here (--wrap) */
 void __real_panic(const char *format, ...) __attribute__((noreturn));
@@ -72,7 +79,7 @@ void __attribute__((noreturn)) __wrap_panic(const char *format, ...);
 void __wrap_panic(const char *format, ...)
 {
     if (watching)
-        boot_watch_restart(PANIC, (uint32_t)format, (uint32_t)__builtin_return_address(0));
+        restart(PANIC, (uint32_t)format, (uint32_t)__builtin_return_address(0));
     __real_panic("%s", format ? format : "");
 }
 
@@ -119,7 +126,9 @@ void boot_watch_begin(void)
         last_lr = watchdog_hw->scratch[LR];
         last_cfsr = watchdog_hw->scratch[CFSR];
         last_bfar = watchdog_hw->scratch[BFAR];
+        last_detail = watchdog_hw->scratch[DETAIL];
     }
+    watchdog_hw->scratch[DETAIL] = 0;
     watchdog_hw->scratch[STATE] = MAGIC | first << 16;
     old_hardfault = vectors()[HARDFAULT];
     vectors()[HARDFAULT] = (uint32_t)boot_watch_fault;
@@ -132,7 +141,20 @@ void boot_watch_begin(void)
     boot_watch_step(BOOT_MAIN);
 }
 
-/* From here on its code may be overwritten: it lies in CORE0_STACK_EXT */
+/* From here on the code in CORE0_STACK_EXT may be overwritten */
+void boot_watch_go_on(void)
+{
+    if (!watching) return;
+    const uint32_t irq = save_and_disable_interrupts();
+    hardware_up = true;
+    irq_remove_handler(ALARM_IRQ, boot_watch_alarm);
+    irq_set_exclusive_handler(ALARM_IRQ, boot_watch_late_alarm);
+    vectors()[HARDFAULT] = (uint32_t)boot_watch_late_fault;
+    __dsb();
+    irq_set_enabled(ALARM_IRQ, true);       /* (without a handler it was switched off) */
+    restore_interrupts(irq);
+}
+
 void boot_watch_end(void)
 {
     if (!watching) return;
@@ -142,7 +164,7 @@ void boot_watch_end(void)
     timer1_hw->armed = 1u;
     hw_clear_bits(&timer1_hw->inte, 1u);
     timer1_hw->intr = 1u;
-    irq_remove_handler(ALARM_IRQ, boot_watch_alarm);
+    irq_remove_handler(ALARM_IRQ, hardware_up ? boot_watch_late_alarm : boot_watch_alarm);
     vectors()[HARDFAULT] = old_hardfault;
     watchdog_hw->scratch[STATE] = 0;
     led(false);
@@ -153,7 +175,9 @@ bool boot_watch_failed(char what[56], char how[56])
     static const char *const step_text[BOOT_STEPS] = {
         "", "begin", "flash: quad enable", "clock of the CPU", "PSRAM", "PS/2", "USB host", "gamepad",
         "keys V, H, DEL", "SD card: mount", "SD card: files", "flash and PSRAM speed", "video (core 1)",
-        "config.ini", "clocks of config.ini", "end", "report"
+        "config.ini", "clocks of config.ini", "end", "report",
+        "start of the PC", "BIOS", "BIOS: speed of the SD", "BIOS: memory test", "BIOS: vectors", "SD card: markers",
+        "sound (core 1)", "beep", "INT 19h: ticks", "INT 19h: disk", "DOS"
     };
     if (!last_state) return false;
     const unsigned step = last_state & 0xFFu;
@@ -170,8 +194,8 @@ bool boot_watch_failed(char what[56], char how[56])
         for (char *p = how; *p; ++p) if (*p == '\n') *p = ' ';
         break;
     case SLOW:
-        snprintf(how, 56, "No end after %u s, PC %08lX LR %08lX", STEP_MS / 1000u, (unsigned long)last_pc,
-                 (unsigned long)last_lr);
+        snprintf(how, 56, "No end after %u s, PC %08lX LR %08lX %08lX", STEP_MS / 1000u, (unsigned long)last_pc,
+                 (unsigned long)last_lr, (unsigned long)last_detail);
         break;
     default:
         snprintf(how, 56, "No end after %u s, interrupts off", (STEP_MS + 2000u) / 1000u);

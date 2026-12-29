@@ -12,5 +12,7 @@ void i8259_set_irq(PicState2 *s, int irq, int level);
 void i8259_withdraw_irq(PicState2 *s, int irq);
 /* Nonzero token for the currently in-service master IRQ1. */
 uint32_t i8259_irq1_epoch(PicState2 *s);
+/* Of the first controller: IRR << 16 | IMR << 8 | ISR */
+uint32_t i8259_state(const PicState2 *s);
 
 #endif /* I8259_H */
