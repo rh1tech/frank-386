@@ -20,8 +20,9 @@
 #endif
 #define JIT16P_CODES 32                 /* protected mode: segments that are looked up in SRAM, powers of 2 */
 #define JIT16P_DATAS 64
-#define JIT32_RUN 256                   /* instructions between two starts at the head of a loop, at most (f32j_refill); */
+#define JIT32_RUN 512                   /* instructions between two starts at the head of a loop, at most (f32j_refill); */
 #define JIT32P_RUN 1024                 /* with paging */
+#define JIT32P_WALK 256                 /* and of the interpreter after a trace: it does not look where it is (CODE_TAIL) */
 /* fast32p's table of pages: a word is the host's address of offset 0 as that
  * page has it, or from F32P_BAD on one that leads to no memory, whatever
  * offset of the page is added. An access there is an exception (f32p_trap()),

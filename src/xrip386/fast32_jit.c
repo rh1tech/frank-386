@@ -62,7 +62,7 @@
 #define STACKS      8u
 #define PAGES       2048u       /* that fast32p has */
 #define MOV_R0_LR   0x4670u
-#define CODE_TAIL   0x1000u     /* the interpreter runs on for JIT32_RUN instructions at most */
+#define CODE_TAIL   0x1000u     /* the interpreter runs on for JIT32P_WALK instructions at most */
 #ifndef JIT32_PATIENCE
 #define JIT32_PATIENCE 64u      /* so many pieces of other memory may come before the traces go for it */
 #endif

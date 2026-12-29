@@ -1722,12 +1722,12 @@ fast32p_sync:
     vmsr    fpscr, r12
     ldr     r7, =fast32_tables
 #ifdef F32_PAGED                /* (it does not look where the code is for so long) */
-    subs    r1, r8, #JIT32_RUN
+    subs    r1, r8, #JIT32P_WALK
     itttt   gt                  /* (r8 may be below 0) */
     ldrgt   r2, [r7, #X_LEFT]
     addgt   r1, r1, r2
     strgt   r1, [r7, #X_LEFT]
-    movgt   r8, #JIT32_RUN
+    movgt   r8, #JIT32P_WALK
 #endif
     ldrd    r9, r10, [sp, #K_NZ]
     tst     r9, #8
