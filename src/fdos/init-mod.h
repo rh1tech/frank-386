@@ -194,7 +194,6 @@ extern const dos_far_ptr _nlsPackageHardcoded;
 extern UWORD DOSFAR LBA_WRITE_VERIFY;
 
 void keycheck(void);
-void init_PSPSet(CPU* cpu, u16 psp);
 void Init_clk_driver(CPU* cpu);
 COUNT dsk_init(CPU* cpu);
 void PreConfig(void);

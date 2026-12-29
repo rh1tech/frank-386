@@ -2533,7 +2533,9 @@ STATIC void init_kernel(CPU* cpu)
     InitPrinters();
     InitSerialPorts();
 
-    init_PSPSet(cpu, DOS_PSP);
+    /* INT 21h notes the stack of its caller at 2Eh in the current PSP: without
+     * one that is the vector of IRQ3 and IRQ4 */
+    pstore16(((uint32_t)DOS_PSP << 4) + X86_INTERNAL_DATA_OFF + offsetof(struct dos_data, cu_psp), DOS_PSP);
     set_DTA(MK_FP(DOS_PSP, 0x80));
     PSPInit();
 

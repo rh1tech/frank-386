@@ -2868,7 +2868,6 @@ void bios_post(PC *pc) {
 	point2iret(0x04);
 //  do not trap custom timer (to be overriden by DOS)
 	point2iret(0x1C);
-	point2iret(0x77);
 // DOS (set it later, if required):
 	point2iret(0x20);
 	point2iret(0x21);
@@ -2891,9 +2890,6 @@ void bios_post(PC *pc) {
 	} else {
 		point2iret(0x74);
 	}
-// IRQ14 - HARD DISK CONTROLLER OPERATION COMPLETE (AT and later)
-	point2iret(0x76);
-
 /* --- ROM identity ------------------------------------------------- */
     static const char rom_copyright[] = "Copyright (C) 2026 Murmulator Group";
     static const char rom_biosname[]  = "RP2350 ARM Cortex-M33 BIOS";

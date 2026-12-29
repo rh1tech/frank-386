@@ -10,6 +10,8 @@ void i8259_ioport_write(PicState2 *s, uint32_t addr, uint32_t val);
 int i8259_read_irq(PicState2 *s);
 void i8259_set_irq(PicState2 *s, int irq, int level);
 void i8259_withdraw_irq(PicState2 *s, int irq);
+/* EOI for this one IRQ, if it is in service; irq 8 to 15: for both controllers */
+void i8259_end_irq(PicState2 *s, int irq);
 /* Nonzero token for the currently in-service master IRQ1. */
 uint32_t i8259_irq1_epoch(PicState2 *s);
 /* Of the first controller: IRR << 16 | IMR << 8 | ISR */

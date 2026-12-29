@@ -4,6 +4,7 @@
 #include "bios/bios.h"
 #include "sram9.h"
 #include "fdos/fdos.h"
+#include "pc.h"
 #include <stdio.h>
 
 const char* last_int_call = "NONE";
@@ -373,11 +374,24 @@ while(1); // remove it
     return true;
 }
 
+/* An IRQ that no program waits for: a sound card still plays when its game is
+ * gone. The BIOS ends it. If nobody does, it and all below it are never heard
+ * of again: The Incredible Machine finds no Sound Blaster then, and clears the
+ * vectors of the timer and of the keyboard. */
+static __attribute__((noinline)) bool unused_irq(int irq) { i8259_end_irq(pc->pic, irq); return true; }
+#define UNUSED_IRQ(irq) static bool unused_irq_##irq(CPU* cpu) { (void)cpu; return unused_irq(irq); }
+UNUSED_IRQ(2) UNUSED_IRQ(3) UNUSED_IRQ(4) UNUSED_IRQ(5) UNUSED_IRQ(6) UNUSED_IRQ(7)
+UNUSED_IRQ(8) UNUSED_IRQ(9) UNUSED_IRQ(10) UNUSED_IRQ(11) UNUSED_IRQ(13) UNUSED_IRQ(14) UNUSED_IRQ(15)
+
 void cpu_install_bios_handlers(CPU* cpu) {
     for(int i = 0; i < 256; ++i) {
         if (i == 0x21 || i == 0x29 || i == 0x2f) continue;
         handlers[i] = no_handler;
     }
+    static const handler_t master[] = { unused_irq_2, unused_irq_3, unused_irq_4, unused_irq_5, unused_irq_6, unused_irq_7 };
+    static const handler_t slave[] = { unused_irq_8, unused_irq_9, unused_irq_10, unused_irq_11, no_handler, unused_irq_13, unused_irq_14, unused_irq_15 };
+    for (int i = 0; i < 6; ++i) handlers[0x0A + i] = master[i];
+    for (int i = 0; i < 8; ++i) handlers[0x70 + i] = slave[i];
     handlers[0x00] = bios_00h; // DIVIDE BY ZERO
     handlers[0x05] = bios_05h; // PRINT SCREEN / BOUND EXCEPTION
     handlers[0x08] = bios_08h; // IRQ0: Timer

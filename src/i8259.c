@@ -181,6 +181,20 @@ static inline void pic_intack(PicState *s, int irq)
 	s->irr &= ~(1 << irq);
 }
 
+void i8259_end_irq(PicState2 *s, int irq)
+{
+	uint32_t irq_state = save_and_disable_interrupts();
+	PicState *p = &s->pics[irq >> 3];
+	const uint8_t mask = 1u << (irq & 7);
+	if (p->isr & mask) {
+		p->isr &= ~mask;
+		if (irq >= 8 && !p->isr)
+			s->pics[0].isr &= ~(1u << 2);
+		pic_update_irq(s);
+	}
+	restore_interrupts(irq_state);
+}
+
 uint32_t i8259_irq1_epoch(PicState2 *s)
 {
 	return (s->pics[0].isr & 2u) ? s->irq1_epoch : 0;
