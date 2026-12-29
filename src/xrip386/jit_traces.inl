@@ -14,6 +14,7 @@
  *   HEAD             bytes before the code of a trace, the first two its number
  *   STATS            jit16_stats_t
  *   UNLINKED(at, x)  the code of an exit at address at whose trace x goes
+ *   KNOWS_FULL       (or not) true: what had no room says who needs not try
  *   SKIP(hw2, to)    halfwords of data after a branch; word_at(to) is word
  *   LINEAR(base), HASH(base, ip), COUNT_HASH(base, ip)  if a trace's base has
  *                    more in it than an address
@@ -21,6 +22,9 @@
 #ifndef BIG_TRACES              /* with so much room lent: so many traces and slots */
 #define BIG_TRACES(size) ((size) < JIT32_TIGHT ? JIT32_FEW_TRACES : JIT32_TRACES)
 #define BIG_SLOTS(size) ((size) < JIT32_TIGHT ? JIT32_FEW_SLOTS : JIT32_SLOTS)
+#endif
+#ifndef KNOWS_FULL
+#define KNOWS_FULL false
 #endif
 #ifndef LINEAR
 #define LINEAR(base) (base)
@@ -175,6 +179,12 @@ static void put_code(uint32_t at, uint32_t bits)
     memcpy((void *)(uintptr_t)at, &bits, 4);
 }
 
+/* So many jumps the longest trace would need to have room, by the last one
+ * that had none, less a quarter (a shorter one may find a colder place): with
+ * fewer nothing is recorded only to be thrown away. What is there only gets
+ * hotter within a period. */
+static uint32_t least_jumps;
+static void needs(uint32_t jumps) { if (KNOWS_FULL) least_jumps = jumps; }
 static void kill(unsigned k);
 /* lo to hi was written. Is a trace gone? A program writes to the same data
  * between its code again and again: no trace has J->bare_lo to J->bare_hi. */
@@ -189,7 +199,7 @@ static bool code_written(uint32_t lo, uint32_t hi)
                 const uint32_t first = RANGE(t, r).lo, end = RANGE(t, r).hi;
                 if (first >= hi) { if (first < to) to = first; }
                 else if (end <= lo) { if (end > from) from = end; }
-                else { kill(k); gone = true; }
+                else { kill(k); gone = true; needs(0); }
             }
         }
         J->bare_lo = from;
@@ -314,7 +324,9 @@ static bool wins_room(uint32_t words)
         const uint32_t heat = rec.jumps * rec.n * JIT16_WORTH / 128u;
         const unsigned own = density(heat, words);
         if (heat < JIT16_PAYS || own < d - 1u + JIT16_MARGIN) {
+            const uint32_t most = 4u + JIT16_MAX * 5u / 2u;     /* (words, before it is translated) */
             uint32_t need = of_density(d - 1u + JIT16_MARGIN, words);
+            if (words >= most / 2u) needs(of_density(d - 1u + JIT16_MARGIN, most) * 96u / (JIT16_MAX * JIT16_WORTH));
             if (need < JIT16_PAYS) need = JIT16_PAYS;
             need = need * 128u / (rec.n * JIT16_WORTH) + 1u;
             J->need[COUNT_HASH(rec.head_cs, rec.head) & (N_COUNTS - 1u)] = (uint16_t)(need < 0xFFFFu ? need : 0xFFFFu);
@@ -346,7 +358,8 @@ static bool record_begin(uint32_t base, uint32_t ip)
     rec.refused = rec.on = rec.spoiled = false;
     if (rec.jumps < J->need[hash] || slot_of(base, ip)) return false;
     /* no room, and it can hardly pay (for more than JIT16_LONG instructions) */
-    return start[n_traces] + 2u * JIT16_MAX <= arena_size / 4u || rec.jumps >= JIT16_PAYS * 128u / JIT16_LONG;
+    return ((!KNOWS_FULL || n_traces < MAX_TRACES) && start[n_traces] + 2u * JIT16_MAX <= arena_size / 4u) ||
+           (rec.jumps >= JIT16_PAYS * 128u / JIT16_LONG && (!KNOWS_FULL || rec.jumps >= least_jumps));
 }
 
 static void forget_all(void)
@@ -362,6 +375,7 @@ static void forget_all(void)
     start[0] = 0;
     J->bare_hi = 0;
     STATS.live = 0;
+    needs(0);
 }
 
 /* A part of what is free for a table: of the first that has so much. The
@@ -429,6 +443,7 @@ static void tick(uint32_t count)
     memset(COUNTS, 256u - HOT, N_COUNTS);
     memset(J->tries, 0, sizeof(J->tries));
     memset(J->need, 0, sizeof(J->need));
+    needs(least_jumps / 2u);
     for (unsigned k = 0; k < MAX_TRACES; ++k)
         if (HEATS[k] != FREE) HEATS[k] >>= 1;
 }
