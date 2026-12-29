@@ -22,12 +22,23 @@ extern data_line_t f16p_datas[JIT16P_DATAS];
 static uint32_t extended;               /* memory */
 static uint32_t tables_now[4], context_now;     /* GDTR and LDTR; J->context */
 
+/* A descriptor there can be read as it is. A program that takes the memory for
+ * its tables of DOS has them in upper memory first, with DOS=UMB. */
+static bool table_at(uint32_t at)
+{
+    if (at & 3u) return false;
+    if (at < LIMIT16 || at - 0x100000u < extended - 8u) return true;
+#if EMULATE_LTEMS
+    if (EMS_WINDOW(at) || EMS_WINDOW(at + 7u)) return false;
+#endif
+    return extended && at - 0xC0000u <= 0x40000u - 8u;
+}
 static const uint32_t *descriptor_at(uint32_t selector)         /* NULL: none, or not one for here */
 {
     const table_register_t *const t = selector & 4u ? &xrip_protection.ldt : &xrip_protection.gdt;
     if (!(selector & ~3u) || (selector | 7u) > t->limit) return NULL;
     const uint32_t at = t->base + (selector & 0xFFF8u);
-    if ((at & 3u) || !(at < LIMIT16 || at - 0x100000u < extended - 8u)) return NULL;
+    if (!table_at(at)) return NULL;
     return (const uint32_t *)(const void *)(fast_memory + at);
 }
 static uint32_t base_of(const uint32_t *d) { return d[0] >> 16 | (d[1] & 0xFFu) << 16 | (d[1] & 0xFF000000u); }
@@ -246,6 +257,7 @@ static bool record_protected(uint32_t at, uint32_t ip, x86_insn_t *in)
     if (in->pad) x86_decode_pad(fast_memory + at, (uint16_t)ip, 1, in);         /* one by one */
     switch (in->op) {
     case XO_LOOPCC: return false;
+    case XO_FPU: return false;          /* (the interpreter has them; the way there and back costs more than the rest of the trace gains) */
     case XO_MISC: return in->sub != MISC_STD;
     case XO_IO: return in->sub != IO_OUT || in->local || in->a.imm != 0xE7u;    /* (a call of WINN, which may start programs) */
     default: return true;

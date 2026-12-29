@@ -21,6 +21,9 @@
 #if XLAT_PM32
 #include "xlat/pm32_cache.h"
 #endif
+#if defined(PICO_RP2350) && PICO_RP2350
+#include "hardware/structs/xip_ctrl.h"
+#endif
 #endif
 
 #define XMS_VERSION 0x00
@@ -1156,6 +1159,11 @@ static bool xms_handler(CPU* cpu, bios_callback_params_t* params) {
  *             dos_phys.h) of all that it writes where guest code may be, so
  *             that its 16-bit protected-mode programs may have traces.
  *             AX=0, CF=0; CF=1 for another BX.
+ *   AX=E30Eh  flash and PSRAM since the last such call: DX:AX = accesses
+ *             that the cache did not have, CX:BX = all of them, in 1024;
+ *             DI=5843h ('XC'), CF=0. For a benchmark (OWSPEED), which asks
+ *             before and after each of its tests: the counters of the chip
+ *             are full after some 10 s.
  *   AX=E309h  AUDIO_STATS counters (tools/austat): BX=index, CX=record
  *             (0 live, 1 the last program to end, ...) -> DX:AX,
  *             CX = number of counters, SI = records kept, BX=4153h
@@ -1294,6 +1302,28 @@ static void jit_2fh(CPU *cpu)
         CPU_AX = 0;
         cf = 0;
         break;
+#if defined(PICO_RP2350) && PICO_RP2350
+    case 0x0E: {
+#if FAST16_STATS                        /* (these have them for JITMODE) */
+        static uint64_t all0, hits0;
+        fast16_stats_cache();
+        const uint32_t all = (uint32_t)(fast16_stats.cached - all0), hits = (uint32_t)(fast16_stats.hits - hits0);
+        all0 = fast16_stats.cached;
+        hits0 = fast16_stats.hits;
+#else
+        const uint32_t hits = xip_ctrl_hw->ctr_hit, all = xip_ctrl_hw->ctr_acc;
+        xip_ctrl_hw->ctr_hit = xip_ctrl_hw->ctr_acc = 0;        /* (any value clears it) */
+#endif
+        const uint32_t missed = all > hits ? all - hits : 0u;
+        CPU_AX = (UWORD)missed;
+        CPU_DX = (UWORD)(missed >> 16);
+        CPU_BX = (UWORD)(all >> 10);
+        CPU_CX = (UWORD)(all >> 26);
+        CPU_DI = 0x5843;
+        cf = 0;
+        break;
+    }
+#endif
     case 0x09:
 #if AUDIO_STATS
         {

@@ -113,6 +113,7 @@ For programs (benchmarks, WINN), `jit_2fh()` in `src/fdos/fdos_2fh.c`:
 | E30Ah | BX mode, FFFFh: ask | CF=0, BX the mode, CX=4650h ('PF') with fast16, DX=5452h ('RT') if 2 means the traces; CF=1 for another BX |
 | E30Ch | | CF=0, KiB: BX all the JIT memory allocated now, in any JITMODE (E301h: the arena of JITMODE 0 only); SI what XMS lacks for it, if DI=4D58h ('XM'); CX the JITMODE; DX=5452h ('RT') if 2 means the traces |
 | E30Dh | BX | from a native program that runs guest programs itself (WINN), see there; BX=3: ECX the address of the function that changes the CPU's context (`cpu_switch_fn` in apps/api/cpu.h); BX=4: it tells `dos_jit_note_write()` of all that it writes into the guest's memory, so its 16-bit protected-mode programs may have traces; CF=1 for another BX |
+| E30Eh | | flash and PSRAM since the last such call (RP2350): CF=0, DI=5843h ('XC'), DX:AX accesses that the XIP cache did not have, CX:BX all of them in 1024; both cores'. The chip's counters are full after some 10 s, so a benchmark asks before and after each test (OWSPEED) |
 
 E304h is read-only. BX selects successful translations (0), evictions (1), source invalidations (2), compiler
 time in microseconds (3) or guest instructions executed by PM32 JIT (4). Subtract successive readings modulo
