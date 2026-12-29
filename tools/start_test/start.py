@@ -169,8 +169,13 @@ def disk_ioctl():
     answer = {1: struct.pack('<I', FIRST + SECTORS), 2: struct.pack('<H', 512), 3: struct.pack('<I', 1)}
     if reg(R1) in answer: uc.mem_write(reg(R2), answer[reg(R1)])
     give(0)
-for name, do in (('disk_read', disk_read), ('disk_write', disk_write), ('disk_ioctl', disk_ioctl),
-                 ('disk_status', lambda: give(0)), ('disk_initialize', lambda: give(0))): at_function(name, do)
+def disk_initialize():
+    if 'Stat' in symbol: uc.mem_write(symbol['Stat'], bytes(4))
+    give(0)
+# (Below the driver's caches where the firmware has functions there)
+below = '_impl' if 'disk_read_impl' in symbol and 'disk_write_impl' in symbol else ''
+for name, do in (('disk_read' + below, disk_read), ('disk_write' + below, disk_write), ('disk_ioctl', disk_ioctl),
+                 ('disk_status', lambda: give(0)), ('disk_initialize', disk_initialize)): at_function(name, do)
 
 # The clock of the host, slower. (A hook for reads of the timer would make all loads and stores slow.)
 now, waited, started = 1000000, 0, time.perf_counter()

@@ -14,6 +14,7 @@
 extern "C" {
 #endif
 void *dos_api_memcpy(void *dst, const void *src, size_t len);
+void *dos_api_memcpy_block(void *dst, const void *src, size_t len);     /* to PSRAM: past the XIP cache */
 int dos_api_memcmp(const void *a, const void *b, size_t len);
 const void *dos_api_memchr(const void *src, int value, size_t len);
 void *nf_memset(void *ptr, int value, size_t len);
@@ -181,7 +182,7 @@ static inline void guest_write_block(uint32_t dst, const void *src, size_t len)
 #endif
         uint8_t *p = guest_span_ptr(dst, &span);
         size_t n = len < span ? len : span;
-        dos_api_memcpy(p, in, n);
+        dos_api_memcpy_block(p, in, n);
         in += n;
         dst += (uint32_t)n;
         len -= n;

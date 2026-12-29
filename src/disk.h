@@ -93,6 +93,7 @@ bool bios_hdd_read(uint8_t bios_index, uint32_t lba, void *buf, uint16_t count);
 bool bios_hdd_write(uint8_t bios_index, uint32_t lba, const void *buf, uint16_t count);
 bool bios_hdd_sync(uint8_t bios_index);
 uint8_t *disk_sector_buffer(void);
+extern bool disk_read_goes_on;      /* DOS will read on behind the next INT 13h */
 
 uint16_t fdd_get_cyls(uint8_t drivenum);
 uint16_t fdd_get_heads(uint8_t drivenum);

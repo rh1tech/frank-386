@@ -9,6 +9,7 @@
 #include "ps2kbd_wrapper.h"
 #include "guest_video.h"
 #include "native_mem.h"
+#include "xrip386/past_cache.h"
 #if XLAT && FAST16_JIT && FAST32
 #include "xrip386/fast16_jit.h"
 #endif
@@ -38,6 +39,7 @@ extern const void *arm_ez_get_process_info(void);
 extern uint32_t DosMemBlockSize(uint16_t para);
 extern int DosMemLargest(uint16_t *size);
 extern void *arm_native_app_malloc(size_t size);
+extern volatile unsigned char arm_native_app_depth;     /* fdos/task.c */
 extern void *arm_native_app_calloc(size_t count, size_t size);
 extern void *arm_native_app_realloc(void *ptr, size_t size);
 extern void arm_native_app_free(void *ptr);
@@ -330,6 +332,42 @@ void *__not_in_flash_func(dos_api_memcpy)(void *dst,
 {
     guest_note_ptr_write(dst, len);
     return murm_native_memcpy(dst, src, len);
+}
+
+/* A block from outside to the guest's memory, or to a sector cache in PSRAM:
+ * not through the XIP cache. That takes a third of the time, and the cache
+ * keeps the code and data that are in it. */
+__attribute__((optimize("Os", "no-tree-loop-distribute-patterns")))
+void *dos_api_memcpy_block(void *dst, const void *src, size_t len)
+{
+#if defined(PICO_RP2350) && PICO_RP2350 && defined(__arm__)
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    /* (no IRQ may read the guest's memory meanwhile: pc_audio_pump()) */
+    if (len >= 128u && PAST_PSRAM(d) && !arm_native_app_depth) {
+        const uint32_t head = -(uintptr_t)d & 7u, n = (len - head) & ~7u;
+        dos_api_memcpy(d, s, head);
+        d += head;
+        s += head;
+        len -= head;
+        if (past_drop(d, s, n)) {
+            volatile uint32_t *const to = PAST_AT(d);
+            for (uint32_t k = 0; k < n / 4u; ++k) {
+                uint32_t v;
+                __builtin_memcpy(&v, s + 4u * k, 4);
+                to[k] = v;
+            }
+            PAST_FENCE();
+            guest_note_ptr_write(d, n);
+            d += n;
+            s += n;
+            len -= n;
+        }
+        dos_api_memcpy(d, s, len);
+        return dst;
+    }
+#endif
+    return dos_api_memcpy(dst, src, len);
 }
 
 static uint32_t dos_api_largest_free_block(void)

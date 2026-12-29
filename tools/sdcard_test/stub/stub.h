@@ -31,3 +31,9 @@ int spi_write_read_blocking(void *bus, const uint8_t *out, uint8_t *in, size_t n
 int spi_read_blocking(void *bus, uint8_t with, uint8_t *in, size_t n);
 int spi_write_blocking(void *bus, const uint8_t *out, size_t n);
 void *dos_api_memcpy(void *d, const void *s, size_t n);
+void *dos_api_memcpy_block(void *d, const void *s, size_t n);
+#define PSRAM_BASE_ADDR 0x11000000u
+typedef struct { volatile uint32_t dr; } spi_hw_t;
+extern spi_hw_t spi_regs;
+#define spi_get_hw(bus) (&spi_regs)
+#define spi_get_dreq(bus, tx) ((tx) ? 1u : 2u)

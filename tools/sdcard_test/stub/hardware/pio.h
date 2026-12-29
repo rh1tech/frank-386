@@ -11,4 +11,5 @@ extern pio_hw_t pio_regs;
 bool pio_sm_is_tx_fifo_full(PIO pio, uint sm);
 bool pio_sm_is_rx_fifo_empty(PIO pio, uint sm);
 void pio_sm_set_clkdiv(PIO pio, uint sm, float div);
+#define pio_get_dreq(pio, sm, tx) ((tx) ? 1u : 2u)
 static inline int pio_claim_unused_sm(PIO pio, bool must) { (void)pio; (void)must; return 2; }

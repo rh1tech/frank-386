@@ -99,7 +99,10 @@ static bool native_takes(uint8_t vector, uint32_t eax)
 {
     const uint32_t ax = eax & 0xFFFFu;
     if (vector == 0x33) return (ax >= 3u && ax <= 6u) || ax == 0x0Bu;   /* where, which buttons, how far */
-    return vector == 0x10 && ax == 0x4F05u;                             /* the bank */
+    /* The bank; and 1 to 3, 5 to 0Fh: the cursor, the page, scrolling, a
+     * character, a pixel, the mode. (Those from 10h on can be errors, and tell
+     * that on the stack of real mode.) */
+    return vector == 0x10 && (ax == 0x4F05u || (ax >= 0x0100u && ax < 0x1000u && ax >> 8 != 4u));
 }
 /* Would it come to our stub in real mode? */
 static bool native_vector(uint8_t vector)

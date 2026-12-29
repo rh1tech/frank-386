@@ -49,6 +49,11 @@ extern "C" {
 extern volatile bool sdcard_reading;
 void sdcard_idle(void);
 
+/* So many sectors will be asked for behind those of the next disk_read(), by
+ * calls of their own: without it, the card gets one command for the first and
+ * another one, that is some 1 ms, for the rest. The caller sets it to 0 again. */
+extern uint16_t sdcard_to_come;
+
 /* The clock of the bus, and the time that the card takes for one of many sectors
  * in a row, from the last sdcard_measure(). 0: not known. */
 typedef struct {

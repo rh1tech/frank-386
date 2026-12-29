@@ -860,6 +860,7 @@ bool bios_hdd_sync(uint8_t bios_index) {
     return f_sync(&ata[(uint8_t)info.ata_slot].fil) == FR_OK;
 }
 
+bool disk_read_goes_on;
 uint8_t *disk_sector_buffer(void) {
     return sectorbuffer;
 }

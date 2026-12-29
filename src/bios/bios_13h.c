@@ -3,6 +3,7 @@
 #include "286/cpu.h"
 #include "bios.h"
 #include "disk.h"
+#include "sdcard.h"
 
 #if XLAT
 /* Only the direct native FDOS path opens this window. A guest INT 13h
@@ -211,6 +212,8 @@ static bool int13_transfer_lba(CPU* cpu, const BiosDisk *d, uint32_t lba, uint16
     for (uint16_t i = 0; i < count; i++, addr += sector_size) {
         if (write)
             guest_read_block(addr, buf, sector_size);
+        else
+            sdcard_to_come = (uint16_t)(count - 1u - i + disk_read_goes_on);
 
         bool ok;
         if (raw) {
@@ -222,6 +225,7 @@ static bool int13_transfer_lba(CPU* cpu, const BiosDisk *d, uint32_t lba, uint16
                                 : f_read(d->f, buf, sector_size, &done);
             ok = res == FR_OK && done == sector_size;
         }
+        sdcard_to_come = 0;
         if (!ok) {
             CPU_AL = (uint8_t)i;
             int13_set_status(cpu, drive, INT13_ST_CONTROLLER);

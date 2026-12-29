@@ -12,6 +12,7 @@
 
 uint32_t get_uticks() { return 0; }
 void *dos_api_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
+void *dos_api_memcpy_block(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 void *nf_memset(void *p, int v, size_t n) { return memset(p, v, n); }
 void frank_text_cell_written(uint32_t cell) { (void)cell; }
 PCIDevice *pci_register_device(PCIBus *b, const char *n, int d, uint16_t v, uint16_t i, uint8_t r, uint16_t c) { return NULL; }

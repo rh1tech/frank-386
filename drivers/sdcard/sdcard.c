@@ -10,6 +10,7 @@
 #include "pio_spi.h"
 #endif
 #include "hardware/gpio.h"
+#include "hardware/dma.h"
 //#include "hardware/gpio_ex.h"
 
 #include "ff.h"
@@ -74,6 +75,20 @@ BYTE CardType;			/* Card type flags */
 volatile bool sdcard_reading;	/* CMD18 goes on, CS# is low: next_sector comes next */
 static LBA_t next_sector = (LBA_t)-1;	/* behind the last one read */
 static uint32_t last_read;	/* [ms] */
+
+uint16_t sdcard_to_come;	/* see sdcard.h */
+
+/* While a read goes on, the DMA fetches the sector behind the last one that was
+ * asked for: the bus takes 82 us for it at 50 MHz, and whoever got the last one
+ * has something to do with it meanwhile. Nothing else goes over the bus before
+ * ahead_end() or ahead_take(). */
+static struct {
+	BYTE data[512 + 2];	/* with its CRC */
+	BYTE ones;		/* what the card gets */
+	BYTE token;		/* 0: none is on its way; 0xFE: it is; else why the card does not send one */
+	bool claimed;
+	int8_t rx, tx;		/* the DMA channels, or -1 */
+} ahead;
 
 static bool bus_error;		/* the last command or block did not come over the bus as it was sent */
 static bool crc_on;		/* both sides check the CRCs */
@@ -178,7 +193,7 @@ static inline ff_qspi_cache_line_t *ff_qspi_cache_line(uint32_t slot)
         (uintptr_t)(slot + 1u) * sizeof(ff_qspi_cache_line_t));
 }
 
-static void __not_in_flash_func(ff_qspi_cache_resize)(void)
+static void ff_qspi_cache_resize(void)
 {
     uint32_t old_active = ff_qspi_cache_active_lines;
     uintptr_t floor;
@@ -209,7 +224,7 @@ static inline uint32_t ff_qspi_cache_slot(LBA_t sector)
     return (uint32_t)(sector % ff_qspi_cache_max_lines);
 }
 
-static ff_qspi_cache_line_t *__not_in_flash_func(ff_qspi_cache_find)(LBA_t sector)
+static ff_qspi_cache_line_t *ff_qspi_cache_find(LBA_t sector)
 {
     uint32_t slot;
     ff_qspi_cache_line_t *line;
@@ -225,7 +240,7 @@ static ff_qspi_cache_line_t *__not_in_flash_func(ff_qspi_cache_find)(LBA_t secto
     return line;
 }
 
-static void __not_in_flash_func(ff_qspi_cache_store)(LBA_t sector,
+static void ff_qspi_cache_store(LBA_t sector,
                                                       UINT count,
                                                       const BYTE *src)
 {
@@ -239,15 +254,15 @@ static void __not_in_flash_func(ff_qspi_cache_store)(LBA_t sector,
             continue;
         line = ff_qspi_cache_line(slot);
         line->epoch = FF_QSPI_CACHE_INVALID_EPOCH;
-        dos_api_memcpy(line->data,
-                       src + (size_t)i * FF_STACK_CACHE_SECTOR_SIZE,
-                       FF_STACK_CACHE_SECTOR_SIZE);
+        dos_api_memcpy_block(line->data,
+                             src + (size_t)i * FF_STACK_CACHE_SECTOR_SIZE,
+                             FF_STACK_CACHE_SECTOR_SIZE);
         line->tag = tag;
         line->epoch = ff_qspi_cache_epoch;
     }
 }
 
-static void __not_in_flash_func(ff_qspi_cache_invalidate_range)(LBA_t sector,
+static void ff_qspi_cache_invalidate_range(LBA_t sector,
                                                                  UINT count)
 {
     if (!ff_qspi_cache_enabled || !count)
@@ -264,7 +279,7 @@ static void __not_in_flash_func(ff_qspi_cache_invalidate_range)(LBA_t sector,
     }
 }
 
-static void __not_in_flash_func(ff_qspi_cache_invalidate_all)(void)
+static void ff_qspi_cache_invalidate_all(void)
 {
     if (!ff_qspi_cache_enabled)
         return;
@@ -276,7 +291,7 @@ static void __not_in_flash_func(ff_qspi_cache_invalidate_all)(void)
     }
 }
 
-static bool __not_in_flash_func(ff_stack_cache_read_disabled)(LBA_t sector,
+static bool ff_stack_cache_read_disabled(LBA_t sector,
                                                                UINT count,
                                                                BYTE *dst)
 {
@@ -286,7 +301,7 @@ static bool __not_in_flash_func(ff_stack_cache_read_disabled)(LBA_t sector,
     return false;
 }
 
-static void __not_in_flash_func(ff_stack_cache_store_disabled)(LBA_t sector,
+static void ff_stack_cache_store_disabled(LBA_t sector,
                                                                 UINT count,
                                                                 const BYTE *src)
 {
@@ -298,7 +313,7 @@ static void __not_in_flash_func(ff_stack_cache_store_disabled)(LBA_t sector,
 static ff_stack_cache_read_hook_t ff_stack_cache_read_hook = ff_stack_cache_read_disabled;
 static ff_stack_cache_store_hook_t ff_stack_cache_store_hook = ff_stack_cache_store_disabled;
 
-static ff_stack_cache_line_t *__not_in_flash_func(ff_stack_cache_slot)(LBA_t sector)
+static ff_stack_cache_line_t *ff_stack_cache_slot(LBA_t sector)
 {
     uint32_t slot;
 
@@ -314,7 +329,14 @@ static ff_stack_cache_line_t *__not_in_flash_func(ff_stack_cache_slot)(LBA_t sec
     return NULL;
 }
 
-static ff_stack_cache_line_t *__not_in_flash_func(ff_stack_cache_find)(LBA_t sector)
+/* The free memory of DOS is in PSRAM as well: it is no faster than the second
+ * level, and has only what that does not. */
+static inline bool ff_stack_cache_in_psram(const ff_stack_cache_line_t *line)
+{
+    return (uintptr_t)line >> 24 == (uintptr_t)PSRAM_BASE_ADDR >> 24;
+}
+
+static ff_stack_cache_line_t *ff_stack_cache_find(LBA_t sector)
 {
     ff_stack_cache_line_t *line = ff_stack_cache_slot(sector);
     if (!line || line->epoch != ff_stack_cache_epoch || line->tag != sector)
@@ -322,19 +344,19 @@ static ff_stack_cache_line_t *__not_in_flash_func(ff_stack_cache_find)(LBA_t sec
     return line;
 }
 
-static void __not_in_flash_func(ff_stack_cache_store_line)(LBA_t sector,
+static void ff_stack_cache_store_line(LBA_t sector,
                                                             const BYTE *src)
 {
     ff_stack_cache_line_t *line = ff_stack_cache_slot(sector);
     if (!line)
         return;
     line->epoch = FF_STACK_CACHE_INVALID_EPOCH;
-    dos_api_memcpy(line->data, src, FF_STACK_CACHE_SECTOR_SIZE);
+    dos_api_memcpy_block(line->data, src, FF_STACK_CACHE_SECTOR_SIZE);
     line->tag = sector;
     line->epoch = ff_stack_cache_epoch;
 }
 
-static void __not_in_flash_func(ff_stack_cache_invalidate_all)(void)
+static void ff_stack_cache_invalidate_all(void)
 {
     if (ff_stack_cache_total_lines) {
         ++ff_stack_cache_epoch;
@@ -350,7 +372,7 @@ static void __not_in_flash_func(ff_stack_cache_invalidate_all)(void)
     ff_qspi_cache_invalidate_all();
 }
 
-static void __not_in_flash_func(ff_stack_cache_invalidate_range)(LBA_t sector, UINT count)
+static void ff_stack_cache_invalidate_range(LBA_t sector, UINT count)
 {
     ff_qspi_cache_invalidate_range(sector, count);
     if (!ff_stack_cache_total_lines || !count)
@@ -363,7 +385,7 @@ static void __not_in_flash_func(ff_stack_cache_invalidate_range)(LBA_t sector, U
     }
 }
 
-static bool __not_in_flash_func(ff_stack_cache_read_active)(LBA_t sector,
+static bool ff_stack_cache_read_active(LBA_t sector,
                                                              UINT count,
                                                              BYTE *dst)
 {
@@ -389,20 +411,29 @@ static bool __not_in_flash_func(ff_stack_cache_read_active)(LBA_t sector,
             ff_qspi_cache_line_t *l2 = ff_qspi_cache_find(tag);
             dos_api_memcpy(out, l2->data, FF_STACK_CACHE_SECTOR_SIZE);
             /* Promote an L2 hit into whichever SRAM arena maps this LBA. */
-            ff_stack_cache_store_line(tag, l2->data);
+            l1 = ff_stack_cache_slot(tag);
+            if (l1 && !ff_stack_cache_in_psram(l1))
+                ff_stack_cache_store_line(tag, out);
         }
     }
     return true;
 }
 
-static void __not_in_flash_func(ff_stack_cache_store_active)(LBA_t sector,
+static void ff_stack_cache_store_active(LBA_t sector,
                                                               UINT count,
                                                               const BYTE *src)
 {
     ff_qspi_cache_store(sector, count, src);
-    for (UINT i = 0; i < count; ++i)
+    for (UINT i = 0; i < count; ++i) {
+        ff_stack_cache_line_t *l1 = ff_stack_cache_slot(sector + i);
+        if (l1 && ff_stack_cache_in_psram(l1) && ff_qspi_cache_find(sector + i)) {
+            if (l1->tag == sector + i)
+                l1->epoch = FF_STACK_CACHE_INVALID_EPOCH;
+            continue;
+        }
         ff_stack_cache_store_line(sector + i,
             src + (size_t)i * FF_STACK_CACHE_SECTOR_SIZE);
+    }
 }
 
 void sdcard_enable_ff_cache_arena(unsigned arena, void *storage, size_t bytes)
@@ -530,8 +561,8 @@ void sdcard_enable_ff_dos_cache(void *storage, size_t bytes)
 
 void sdcard_enable_ff_qspi_cache(void *minimum, void *ceiling)
 {
-    uintptr_t lo = ((uintptr_t)minimum + 3u) & ~(uintptr_t)3u;
-    uintptr_t hi = (uintptr_t)ceiling & ~(uintptr_t)3u;
+    uintptr_t lo = ((uintptr_t)minimum + 7u) & ~(uintptr_t)7u;     /* (whole lines of the XIP cache) */
+    uintptr_t hi = (uintptr_t)ceiling & ~(uintptr_t)7u;
 
     ff_qspi_cache_enabled = false;
     ff_qspi_cache_active_lines = 0;
@@ -786,6 +817,119 @@ uint16_t rcvr_spi_multi (	/* CRC16, if there is one */
 }
 
 
+/* The next sector of a read that goes on. Its token mostly comes at once; a
+ * card that takes longer is asked again when the sector is wanted. */
+#define AHEAD_BYTES (sizeof(ahead.data))
+static
+void ahead_begin (void)
+{
+	if (!ahead.claimed) {		/* the last ones: a program may count on the first */
+		ahead.claimed = true;
+		ahead.rx = ahead.tx = -1;
+		for (int ch = NUM_DMA_CHANNELS - 1; ch >= 0 && ahead.tx < 0; ch--) {
+			if (dma_channel_is_claimed(ch)) continue;
+			if (ahead.rx < 0) ahead.rx = (int8_t)ch; else ahead.tx = (int8_t)ch;
+		}
+		if (ahead.tx >= 0) {
+			dma_channel_claim(ahead.rx);
+			dma_channel_claim(ahead.tx);
+		}
+	}
+	if (ahead.tx < 0) return;
+
+	for (UINT k = 0; ahead.token == 0 && k < 48; k++) {
+		const BYTE token = xchg_spi(0xFF);
+		if (token != 0xFF) ahead.token = token ? token : 1;
+	}
+	if (ahead.token != 0xFE) return;
+
+#ifdef SDCARD_PIO
+	const PIO pio = pio_spi.pio;
+	const uint sm = pio_spi.sm;
+	volatile void *const to = &pio->txf[sm];
+	const volatile void *const from = &pio->rxf[sm];
+	const uint to_dreq = pio_get_dreq(pio, sm, true), from_dreq = pio_get_dreq(pio, sm, false);
+#else
+	volatile void *const to = &spi_get_hw(SDCARD_SPI_BUS)->dr;
+	const volatile void *const from = to;
+	const uint to_dreq = spi_get_dreq(SDCARD_SPI_BUS, true), from_dreq = spi_get_dreq(SDCARD_SPI_BUS, false);
+#endif
+	ahead.ones = 0xFF;
+	dma_channel_config c = dma_channel_get_default_config((uint)ahead.rx);
+	channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+	channel_config_set_read_increment(&c, false);
+	channel_config_set_write_increment(&c, true);
+	channel_config_set_dreq(&c, from_dreq);
+	dma_channel_configure((uint)ahead.rx, &c, ahead.data, from, AHEAD_BYTES, true);
+	c = dma_channel_get_default_config((uint)ahead.tx);
+	channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+	channel_config_set_read_increment(&c, false);
+	channel_config_set_write_increment(&c, false);
+	channel_config_set_dreq(&c, to_dreq);
+	dma_channel_configure((uint)ahead.tx, &c, to, &ahead.ones, AHEAD_BYTES, true);
+}
+
+/* It is there. (The bus needs no answer of the card for that. False: somebody
+ * else has taken the PIO or the DMA.) */
+static
+bool ahead_wait (void)
+{
+	const uint32_t t0 = time_us_32();
+	while (dma_channel_is_busy((uint)ahead.rx)) {
+		if (time_us_32() - t0 < 20000u) continue;
+		dma_channel_abort((uint)ahead.tx);
+		dma_channel_abort((uint)ahead.rx);
+		return false;
+	}
+	return true;
+}
+
+/* Nobody wants it, and the bus is needed */
+static
+void ahead_end (void)
+{
+	if (ahead.token == 0xFE) ahead_wait();
+	ahead.token = 0;
+}
+
+static
+int ahead_take (		/* 1:OK, 0:Error */
+	BYTE *buff
+)
+{
+	const BYTE token = ahead.token;
+	if (token != 0xFE) {
+		ahead.token = 0;
+		bus_error |= (token & 0xF0) != 0;
+		return 0;
+	}
+	bool right;
+#ifdef SDCARD_PIO
+	if (crc_on) {
+		uint16_t crc = 0;	/* of the bytes and their CRC: 0 */
+		UINT n = 0;
+		for (UINT end = 64; end < AHEAD_BYTES; end += 64) {	/* what is there already, meanwhile */
+			const uint32_t t0 = time_us_32();
+			while (dma_channel_is_busy((uint)ahead.rx) && time_us_32() - t0 < 2000u
+				&& (dma_channel_hw_addr((uint)ahead.rx)->transfer_count & 0xFFFu) + end + 4u > AHEAD_BYTES) tight_loop_contents();
+			if (dma_channel_is_busy((uint)ahead.rx) && time_us_32() - t0 >= 2000u) break;
+			while (n < end) crc = crc16_add(crc, ahead.data[n++]);
+		}
+		right = ahead_wait();
+		for (; n < AHEAD_BYTES; n++) crc = crc16_add(crc, ahead.data[n]);
+		right = right && !crc;
+	} else
+#endif
+	right = ahead_wait();
+	ahead.token = 0;
+	if (!right) {
+		bus_error = true;
+		return 0;
+	}
+	if (buff) dos_api_memcpy(buff, ahead.data, 512);
+	return 1;
+}
+
 /*-----------------------------------------------------------------------*/
 /* Wait for card ready                                                   */
 /*-----------------------------------------------------------------------*/
@@ -849,6 +993,8 @@ int rcvr_datablock (	/* 1:OK, 0:Error */
 )
 {
 	BYTE token;
+
+	if (ahead.token) return ahead_take(buff);	/* (a sector: only while a read goes on) */
 
 	const uint32_t timeout = 200;
 	uint32_t t = _millis();
@@ -949,7 +1095,10 @@ static
 void keep_speed (void)
 {
 #ifdef SDCARD_PIO
-	if (speed != SPEED_PLAIN && clock_get_hz(clk_sys) != sys_hz) set_speed();
+	if (speed != SPEED_PLAIN && clock_get_hz(clk_sys) != sys_hz) {
+		if (ahead.token == 0xFE) ahead_wait();
+		set_speed();
+	}
 #endif
 }
 
@@ -959,6 +1108,7 @@ void stop_read (void)
 {
 	if (!sdcard_reading) return;
 	sdcard_reading = false;
+	ahead_end();
 	keep_speed();
 	send_cmd(CMD12, 0);				/* STOP_TRANSMISSION */
 	deselect();
@@ -969,6 +1119,7 @@ static
 void end_transfer (void)
 {
 	sdcard_reading = false;
+	ahead_end();
 	deselect();
 	if (_select()) send_cmd(CMD12, 0);
 	deselect();
@@ -1090,6 +1241,7 @@ DSTATUS disk_initialize (
 	if (drv) return STA_NOINIT;			/* Supports only drive 0 */
 	ff_stack_cache_invalidate_all();		/* Media/re-init invalidates cached sectors */
 	sdcard_reading = false;
+	ahead_end();
 	next_sector = (LBA_t)-1;
 	init_spi();							/* Initialize SPI */
 	crc_on = false;						/* CMD0 */
@@ -1200,7 +1352,7 @@ UINT rcvr_sectors (
 	return n;
 }
 
-static DRESULT disk_read_impl (
+static __attribute__((noinline)) DRESULT disk_read_impl (
 	BYTE drv,		/* Physical drive number (0) */
 	BYTE *buff,		/* Pointer to the data buffer to store read data */
 	LBA_t sector,	/* Start sector number (LBA) */
@@ -1210,7 +1362,12 @@ static DRESULT disk_read_impl (
 	if (drv || !count) return RES_PARERR;		/* Check parameter */
 	if (Stat & STA_NOINIT) return RES_NOTRDY;	/* Check if drive is ready */
 
-	const bool follows = sector == next_sector;
+	const bool follows = sector == next_sector, goes_on = sdcard_to_come != 0;
+	/* Behind the last sector of a request the DMA goes on if this request goes
+	 * on where another one ended: the next one probably does, too. */
+	static bool part, in_a_row;
+	if (!part) in_a_row = follows;
+	part = goes_on;
 	const DWORD unit = CardType & CT_BLOCK ? 1 : 512;	/* LBA ot BA conversion (byte addressing cards) */
 	UINT n;
 
@@ -1220,18 +1377,24 @@ static DRESULT disk_read_impl (
 	last_read = _millis();
 	if (sdcard_reading && follows) {
 		n = rcvr_sectors(buff, count);
-		if (n == count) return RES_OK;
+		if (n == count) {
+			if (goes_on || in_a_row) ahead_begin();
+			return RES_OK;
+		}
 		buff += n * 512u; sector += n; count -= n;
 		stop_read();
 		slower();
 	} else {
 		stop_read();
-		if (follows || count > 1) {
+		if (follows || count > 1 || goes_on) {
 			CARD_COMMAND();
 			if (send_cmd(CMD18, sector * unit) == 0) {	/* READ_MULTIPLE_BLOCK */
 				sdcard_reading = true;
 				n = rcvr_sectors(buff, count);
-				if (n == count) return RES_OK;
+				if (n == count) {
+					if (goes_on || in_a_row) ahead_begin();
+					return RES_OK;
+				}
 				buff += n * 512u; sector += n; count -= n;
 				stop_read();
 			}
@@ -1325,7 +1488,7 @@ int xmit_datablock (	/* 1:OK, 0:Error */
 /* Write sector(s)                                                       */
 /*-----------------------------------------------------------------------*/
 
-static DRESULT disk_write_impl (
+static __attribute__((noinline)) DRESULT disk_write_impl (
 	BYTE drv,			/* Physical drive number (0) */
 	const BYTE *buff,	/* Ponter to the data to write */
 	LBA_t sector,		/* Start sector number (LBA) */

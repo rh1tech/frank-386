@@ -9,6 +9,7 @@
 #include <string.h>
 #include "stub.h"
 #include "hardware/pio.h"
+#include "hardware/dma.h"
 #include "ff.h"
 #include "diskio.h"
 #include "sdcard.h"
@@ -21,6 +22,7 @@ static uint32_t below(uint32_t n) { return rnd() % n; }
 
 uint64_t now_us;
 void *dos_api_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
+void *dos_api_memcpy_block(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 
 /* ---- the card ---- */
 static bool low, idle = true, app, blocks = true;       /* blocks: SDHC, else byte addresses */
@@ -55,7 +57,8 @@ enum { PIO_BUS = 0 };
 static uint32_t bus_hz(void) { return 24000000; }
 #endif
 static uint32_t plain_hz(void) { return PIO_BUS ? sys_clock / 16 : 24000000; }
-static void set_sys(uint32_t mhz) { sys_clock = mhz * 1000000u; }
+static void dma_run(unsigned n);
+static void set_sys(uint32_t mhz) { dma_run(600); sys_clock = mhz * 1000000u; }
 static bool noisy(void) { return bus_hz() > wire_mhz * 1000000u || (high && bad_high); }
 static uint8_t wire(uint8_t v, bool from_card)
 {
@@ -204,8 +207,11 @@ static uint8_t card_byte(uint8_t in)
     }
     return out;
 }
+static bool dma_works;                  /* the bus is the DMA's, but for this call */
+static unsigned dma_left;
 static uint8_t exchange(uint8_t in)
 {
+    assert(!dma_left || dma_works);
     static uint32_t ns;
     ns += 8000000000ull / bus_hz();
     now_us += ns / 1000u;
@@ -217,6 +223,7 @@ static uint8_t exchange(uint8_t in)
 void gpio_put(unsigned pin, int v)
 {
     (void)pin;
+    assert(!dma_left);
     if (switches && low && v) { high = true; switches = false; }
     if (low && v) { q_len = q_at = 0; f_len = 0; w_len = 0; }
     low = !v;
@@ -268,6 +275,56 @@ int spi_read_blocking(void *bus, uint8_t with, uint8_t *in, size_t n)
     return (int)n;
 }
 #endif
+
+/* ---- the DMA: a channel that writes to the bus, one that reads ---- */
+spi_hw_t spi_regs;
+static uint32_t dma_claimed = 0x1Bu;
+static dma_channel_hw_t dma_regs[NUM_DMA_CHANNELS];
+static int dma_rx = -1, dma_tx = -1;
+static uint8_t *dma_to;
+static unsigned dma_unseen;             /* the last bytes that it took are not in memory yet */
+static unsigned long dma_sectors, dma_hangs;
+static bool dma_hung;                   /* somebody else took the bus away */
+bool dma_channel_is_claimed(uint ch) { return dma_claimed >> ch & 1; }
+void dma_channel_claim(uint ch) { assert(!dma_channel_is_claimed(ch)); dma_claimed |= 1u << ch; }
+void dma_channel_configure(uint ch, const dma_channel_config *c, volatile void *to, const volatile void *from, uint count, bool start)
+{
+    assert(dma_channel_is_claimed(ch) && start && !c->read_up && !dma_left && count == 514 && low);
+    if (c->write_up) {
+        assert(c->dreq == 2);
+        dma_rx = (int)ch; dma_to = (uint8_t *)to;
+        memset(dma_to, 0x5A, count);
+    } else {
+        assert(c->dreq == 1 && dma_rx >= 0 && dma_rx != (int)ch && *(const volatile uint8_t *)from == 0xFF);
+        dma_tx = (int)ch;
+        dma_left = count; dma_unseen = 0; ++dma_sectors;
+        if (!below(20000)) { dma_hung = true; ++dma_hangs; }
+    }
+    dma_regs[ch].transfer_count = count;
+}
+static uint8_t dma_late[4];
+static void dma_run(unsigned n)
+{
+    dma_works = true;
+    for (; n-- && dma_left && !dma_hung; --dma_left) {
+        const uint8_t v = exchange(0xFF);
+        if (dma_unseen == 4) { dma_to[514 - dma_left - 4] = dma_late[0]; memmove(dma_late, dma_late + 1, 3); --dma_unseen; }
+        dma_late[dma_unseen++] = v;
+    }
+    dma_works = false;
+    if (!dma_left) for (unsigned k = 0; k < dma_unseen; ++k) dma_to[514 - dma_unseen + k] = dma_late[k];
+    if (!dma_left) dma_unseen = 0;
+    if (dma_rx >= 0) dma_regs[dma_rx].transfer_count = dma_left;
+}
+bool dma_channel_is_busy(uint ch)
+{
+    assert((int)ch == dma_rx);
+    if (dma_hung) now_us += 100;
+    if (dma_left) dma_run(below(8) ? below(4) : below(600));
+    return dma_left != 0;
+}
+void dma_channel_abort(uint ch) { assert(dma_hung && ((int)ch == dma_rx || (int)ch == dma_tx)); if ((int)ch == dma_rx) { dma_left = dma_unseen = 0; dma_hung = false; } }
+dma_channel_hw_t *dma_channel_hw_addr(uint ch) { assert((int)ch == dma_rx); return &dma_regs[ch]; }
 
 int main(int argc, char **argv)
 {
@@ -341,7 +398,10 @@ int main(int argc, char **argv)
                 break;
             default: {
                 memset(buffer, 0xA5, sizeof(buffer));
+                sdcard_to_come = below(3) ? 0 : 1 + below(20);      /* (right or not) */
                 const DRESULT r = disk_read(0, buffer, at, n);
+                sdcard_to_come = 0;
+                if (dma_left && below(2)) { now_us += below(100); dma_run(below(600)); }
                 ++reads;
                 sectors += n;
                 if (r == RES_OK ? memcmp(buffer, shadow[at], n * 512u) : !breaks) { printf("step %u: sector %u, %u: result %d\n", step, at, n, r); return 1; }
@@ -352,7 +412,7 @@ int main(int argc, char **argv)
         }
     }
     printf("sdcard: %lu reads, %lu writes, %lu sectors read, %lu commands, %lu stopped, %lu errors of the card, %lu resets, %lu bits wrong on the bus; "
-           "%lu steps at the plain speed, %lu in High Speed up to 33 MHz, %lu to 43, %lu to 51: OK\n", reads, written, sectors,
-           commands, stops, bad_tokens, resets, flips, speeds[0], speeds[1], speeds[2], speeds[3]);
+           "%lu steps at the plain speed, %lu in High Speed up to 33 MHz, %lu to 43, %lu to 51; %lu sectors by DMA, %lu of them hung: OK\n", reads, written, sectors,
+           commands, stops, bad_tokens, resets, flips, speeds[0], speeds[1], speeds[2], speeds[3], dma_sectors, dma_hangs);
     return 0;
 }

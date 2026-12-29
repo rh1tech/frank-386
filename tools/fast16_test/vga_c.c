@@ -10,6 +10,7 @@ uint32_t get_uticks() { return 0; }
 /* (as in the firmware, by words: the clock model does not see what NEON loads) */
 #include "native_mem.h"
 void *dos_api_memcpy(void *d, const void *s, size_t n) { return murm_native_memcpy(d, s, n); }
+void *dos_api_memcpy_block(void *d, const void *s, size_t n) { return murm_native_memcpy(d, s, n); }
 void frank_text_cell_written(uint32_t cell) { (void)cell; }
 PCIDevice *pci_register_device(PCIBus *b, const char *n, int d, uint16_t v, uint16_t i, uint8_t r, uint16_t c) { return NULL; }
 void pci_register_bar(PCIDevice *d, unsigned n, uint32_t size, int type, void *o, PCIBarSetFunc *f) { }

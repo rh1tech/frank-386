@@ -50,6 +50,7 @@ uint32_t pc_guest_video_copy(uint32_t s, uint32_t d, uint32_t n) { (void)s; (voi
 uint32_t pc_guest_video_write(uint32_t s, const uint8_t *p, uint32_t d, uint32_t n) { (void)s; (void)p; (void)d; (void)n; return 0; }
 #else
 void *dos_api_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
+void *dos_api_memcpy_block(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 const void *dos_api_memchr(const void *s, int v, size_t n) { return memchr(s, v, n); }
 bool iomem_write_string(void *o, uint32_t a, uint32_t b, int n) { (void)o; (void)a; (void)b; (void)n; return false; }
 bool iomem_write_string_ptr(void *o, uint32_t a, const uint8_t *b, int n) { (void)o; (void)a; (void)b; (void)n; return false; }
@@ -1663,7 +1664,9 @@ static int native_test(unsigned n, unsigned seed)
         for (unsigned j = 0; j < 8; ++j) { cpu->gprx[j].r32 = rnd() ^ rnd() << 16; native_leaves[j] = below(4) ? rnd() : 0xFFFFFFFFu; }
         for (unsigned j = 0; j < 13; ++j) call[j] = rnd() ^ rnd() << 16;
         static const uint8_t mouse[] = { 3, 4, 5, 6, 0x0B }, others[] = { 0, 1, 2, 7, 9, 0x0C, 0x14, 0x20 };
-        const uint32_t function = wrong == FUNCTION ? (bank ? 0x4F00u + below(5) : others[below(8)]) : bank ? 0x4F05u : mouse[below(5)];
+        static const uint8_t text[] = { 1, 2, 3, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F }, no_text[] = { 0, 4, 0x10, 0x11, 0x12, 0x13, 0x1A, 0x8E };
+        const uint32_t function = wrong == FUNCTION ? (bank ? below(2) ? 0x4F00u + below(5) : (uint32_t)no_text[below(8)] << 8 | below(256) : others[below(8)]) :
+                                  bank ? below(4) ? (uint32_t)text[below(14)] << 8 | below(256) : 0x4F05u : mouse[below(5)];
         cr0 = CR0_PE; protected_mode = 1; cpl = 0; stack32 = 1;
         const bool other_es = below(2);
         segregs[regcs] = 8; segment_base[regcs] = 0; segregs[regss] = segregs[regds] = 0x10; segment_base[regss] = segment_base[regds] = 0;

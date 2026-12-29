@@ -22,6 +22,7 @@ extern "C" {
 #define WORD fatfs_word
 #define DWORD fatfs_dword
 #include "../../drivers/fatfs/ff.h"
+extern "C" bool disk_read_goes_on;      /* disk.h */
 #undef DWORD
 #undef WORD
 #undef BYTE
@@ -675,10 +676,13 @@ static long rwblock_worker(COUNT fd, UCOUNT count, int mode,
                                currentblock + sectors_to_xfer - 1,
                                dpb_unit, mode);
 
-      if (dskxfer(dpb_unit,
+      disk_read_goes_on = mode == XFR_READ && to_xfer > xfr_cnt && fnp->f_offset < fnp->f_dir.dir_size;
+      const BOOL failed = dskxfer(dpb_unit,
                   currentblock,
                   x86_buffer, sectors_to_xfer,
-                  mode == XFR_READ ? DSKREAD : DSKWRITE))
+                  mode == XFR_READ ? DSKREAD : DSKWRITE) != 0;
+      disk_read_goes_on = false;
+      if (failed)
       {
         fnp->f_offset = startoffset;
         fnode_to_sft(fnp);
@@ -692,7 +696,10 @@ static long rwblock_worker(COUNT fd, UCOUNT count, int mode,
   normal_xfer:
 
     /* Get the block we need from cache                     */
+    disk_read_goes_on = mode == XFR_READ && to_xfer > (ULONG)(secsize - boff) &&
+                        fnp->f_offset + (secsize - boff) < fnp->f_dir.dir_size;
     x86_bp = getblock(currentblock, dpb_unit);
+    disk_read_goes_on = false;
 
     if (far_is_null(x86_bp))
     {
