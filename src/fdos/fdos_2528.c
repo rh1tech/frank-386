@@ -88,8 +88,10 @@ static bool fdos_2526h(CPU *cpu, COUNT mode)
   pstore8(((uint32_t)DOS_PSP << 4) + X86_INTERNAL_DATA_OFF + offsetof(struct dos_data, InDOS),
           (UBYTE)(pload8(((uint32_t)DOS_PSP << 4) + X86_INTERNAL_DATA_OFF + offsetof(struct dos_data, InDOS)) + 1u));
 
-  if (mode == DSKWRITEINT26)
-    DeleteBlockInBufferCache(block, block, drive, XFR_WRITE);
+  /* What DOS has not written yet comes first, and it reads again what is written here. */
+  if (count)
+    DeleteBlockInBufferCache(block, block + count - 1u, drive,
+                             mode == DSKWRITEINT26 ? XFR_WRITE : XFR_READ);
 
   CPU_AX = dskxfer(drive, block, buffer, count, mode);
 

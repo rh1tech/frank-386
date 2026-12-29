@@ -628,7 +628,11 @@ static bool raw_sd_write(uint32_t lba, const void *buf, uint32_t count) {
 #if !defined(NO_PAGING)
     if (ega128_pagefile_overlaps(lba, count)) return false;
 #endif
-    return disk_write(0, (const BYTE *)buf, (LBA_t)lba, count) == RES_OK;
+    const bool others = disk_host_wrote;
+    const bool ok = disk_write(0, (const BYTE *)buf, (LBA_t)lba, count) == RES_OK;
+    disk_host_wrote = others;
+    sd_card_sectors_changed(lba, count);
+    return ok;
 }
 
 bool disk_raw_sd_write(uint32_t lba, const void *buf, uint32_t count) {
@@ -655,6 +659,11 @@ uint8_t bios_hdd_count(void) {
     return (uint8_t)(ata_hdd_count() +
                      (raw_sd_hdd_mode != RAW_SD_HDD_OFF ? 1u : 0u) +
                      (raw_usb_hdd_sectors ? 1u : 0u));
+}
+
+bool disk_bios_is_raw_sd(uint8_t bios_index) {
+    bios_hdd_info_t info;
+    return bios_hdd_get_info(bios_index, &info) && info.raw_sd;
 }
 
 bool bios_hdd_get_info(uint8_t bios_index, bios_hdd_info_t *info) {

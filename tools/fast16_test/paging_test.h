@@ -13,6 +13,7 @@ uint8_t *guest_ram_base = (uint8_t *)0x11000000, *ram_pages;
 uint32_t ram_pages_size;
 volatile unsigned char arm_native_app_depth;
 static uint8_t *paging_file;        /* EGA128_VIRTUAL_RAM_SIZE */
+bool disk_host_wrote;
 static uint32_t cache_pages;
 static unsigned long page_reads, page_writes;
 uint32_t video_profile_page_cache_count(void) { return cache_pages; }

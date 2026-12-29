@@ -402,6 +402,7 @@ CLUSTER link_fat(dos_far_ptr /* -> struct dpb */ x86_dpbp, CLUSTER Cluster1,
 
   /* update the free space count */
   bp.flag(static_cast<BYTE>(bp.flag() | BFR_DIRTY | BFR_VALID));
+  FAT_changed();
   if (Cluster2 == FREE || wasfree)
   {
     int adjust = 0;

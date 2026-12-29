@@ -268,6 +268,7 @@ STATIC void config_init_buffers_ex(int wantedbuffers, int allow_hma)
           (idx == last ? 0 : idx + 1) * sizeof(struct buffer));
       pstore16(b + offsetof(struct buffer, b_prev), prev);
       pstore16(b + offsetof(struct buffer, b_next), next);
+      pstore16(b + offsetof(struct buffer, b_unit), 0);   /* and b_flag: nothing in it */
     }
   }
 

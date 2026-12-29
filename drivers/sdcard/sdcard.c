@@ -1503,8 +1503,11 @@ DRESULT disk_read (BYTE drv, BYTE *buff, LBA_t sector, UINT count)
 	return r;
 }
 
+bool disk_host_wrote;	/* see disk.h; who writes for DOS puts the old value back */
+
 DRESULT disk_write (BYTE drv, const BYTE *buff, LBA_t sector, UINT count)
 {
+	disk_host_wrote = true;
 	PROF_T(t_disk);
 	DRESULT r = disk_write_impl(drv, buff, sector, count);
 #if SUBSYS_PROFILE

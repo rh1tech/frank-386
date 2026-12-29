@@ -106,6 +106,8 @@ static bool pagefile_make(void)
     return ok;
 }
 
+extern bool disk_host_wrote;    /* disk.h (whose FIL is not that of tools/fast16_test) */
+
 /* A page on its way from or to the card, with the LED on as in f_read() and f_write() */
 static bool pagefile_transfer(uint32_t page, uint8_t *data, bool write)
 {
@@ -115,8 +117,10 @@ static bool pagefile_transfer(uint32_t page, uint8_t *data, bool write)
 #ifdef PICO_DEFAULT_LED_PIN
     gpio_put(PICO_DEFAULT_LED_PIN, 1);
 #endif
+    const bool others = disk_host_wrote;
     const DRESULT result = write ? disk_write(0, data, lba, PAGE_SECTORS)
                                  : disk_read(0, data, lba, PAGE_SECTORS);
+    disk_host_wrote = others;       /* DOS never looks into the page file */
 #ifdef PICO_DEFAULT_LED_PIN
     gpio_put(PICO_DEFAULT_LED_PIN, 0);
 #endif

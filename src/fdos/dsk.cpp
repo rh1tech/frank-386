@@ -41,6 +41,9 @@ extern "C" {
 #include "dyndata.h"
 }
 #include "guest_ref.hpp"
+extern "C" {
+#include "../disk.h"
+}
 
 using fdos_guest::bpb_ref;
 using fdos_guest::ddt_ref;
@@ -66,6 +69,21 @@ static inline UBYTE blk_dev_units(void)
 static inline ddt_ref getddt_ref(int dev)
 {
   return ddt_ref(getddt_far(dev));
+}
+
+/* Is this drive of DOS on the SD card itself, not in an image? */
+extern "C" BOOL drive_on_sd_card(COUNT dsk)
+{
+  const dos_far_ptr dpb = get_dpb(dsk);
+  if (far_is_null(dpb))
+    return FALSE;
+  const fdos_guest::dpb_ref d(dpb);
+  const dos_far_ptr device = d.device();
+  if (FP_SEG(device) != FP_SEG(x86_blk_dev) || FP_OFF(device) != FP_OFF(x86_blk_dev) ||
+      d.dpb_subunit() >= blk_dev_units())
+    return FALSE;
+  const UBYTE drive = getddt_ref(d.dpb_subunit()).driveno();
+  return (drive & 0x80) && disk_bios_is_raw_sd(drive & 0x7f);
 }
 
 

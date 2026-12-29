@@ -55,6 +55,9 @@ extern "C" {
 #endif
 
 #include "guest_ref.hpp"
+extern "C" {
+#include "../disk.h"
+}
 
 #define printf(...) dos_printf(__VA_ARGS__)
 
@@ -252,10 +255,13 @@ static inline __attribute__((always_inline)) void move_buffer(dos_far_ptr bp, UW
   const dos_far_ptr prev_bp = MK_FP(FP_SEG(bp), prev);
   const dos_far_ptr next_bp = MK_FP(FP_SEG(bp), next);
   const dos_far_ptr first = MK_FP(FP_SEG(bp), firstbp);
-  const UWORD first_prev = buffer_ref(first).prev();
 
   buffer_ref(next_bp).prev(prev);
   buffer_ref(prev_bp).next(next);
+  /* After bp is out of the ring: bp may be the last one, the b_prev of the
+     first. With the value from before, bp was a ring of its own, and DOS had
+     one buffer from the first miss on. */
+  const UWORD first_prev = buffer_ref(first).prev();
   buffer_ref(bp).prev(first_prev);
   buffer_ref(bp).next(firstbp);
   buffer_ref(first).prev(bp_off);
@@ -361,7 +367,58 @@ static BOOL flush1(dos_far_ptr p)
   b.flag(flag);
   return ok;
 }
+
+/* The emulator wrote to the SD card, and DOS may have it as a disk: read its
+   FAT and directories again. */
+static void forget_sd_card(void)
+{
+  using fdos_guest::buffer_ref;
+  disk_host_wrote = false;
+  if (!disk_raw_sd_sectors())
+    return;
+  dos_far_ptr bp = blockio_lol.firstbuf();
+  const UWORD firstbp = FP_OFF(bp);
+  do
+  {
+    const buffer_ref b(bp);
+    if ((b.flag() & (BFR_VALID | BFR_DIRTY)) == BFR_VALID && drive_on_sd_card(b.unit()))
+      b.flag(0);
+    bp = MK_FP(FP_SEG(bp), b.next());
+  }
+  while (FP_OFF(bp) != firstbp);
+}
+
+static bool FAT_unwritten;
 } // namespace
+
+/* The emulator takes clusters for its own files on the same card, by what the
+   FAT there says: DOS does not keep changes of that FAT to itself until a file
+   is closed, only until the end of the INT 21h that wrote. */
+void FAT_changed(void)
+{
+  FAT_unwritten = true;
+}
+
+void write_FAT_of_sd_card(COUNT dsk)
+{
+  using fdos_guest::buffer_ref;
+  if (!FAT_unwritten)
+    return;
+  FAT_unwritten = false;
+  if (!disk_raw_sd_sectors() || !drive_on_sd_card(dsk))
+    return;
+  dos_far_ptr bp = blockio_lol.firstbuf();
+  const UWORD firstbp = FP_OFF(bp);
+  do
+  {
+    const buffer_ref b(bp);
+    const UWORD next = b.next();
+    if ((b.flag() & BFR_FAT) && b.unit() == dsk)
+      flush1(bp);
+    bp = MK_FP(FP_SEG(bp), next);
+  }
+  while (FP_OFF(bp) != firstbp);
+}
 
 /*
     getblk(blkno, dsk, overwrite) - return the guest far address of a
@@ -371,6 +428,8 @@ static BOOL flush1(dos_far_ptr p)
 dos_far_ptr getblk(ULONG blkno, COUNT dsk, BOOL overwrite)
 {
   using fdos_guest::buffer_ref;
+  if (disk_host_wrote)
+    forget_sd_card();
   const dos_far_ptr p = searchblock(blkno, dsk);
   if (far_is_end(p)) {
     printf("PANIC: bad buffer link blk=%lu dsk=%d\n",

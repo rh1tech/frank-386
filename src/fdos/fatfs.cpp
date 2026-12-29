@@ -751,6 +751,8 @@ static long rwblock_worker(COUNT fd, UCOUNT count, int mode,
     }
   }
   fnode_to_sft(fnp);
+  if (mode == XFR_WRITE)
+    write_FAT_of_sd_card(dpb_unit);
   {
     long result = ret_cnt;
 #undef fnp

@@ -265,6 +265,14 @@ bool sd_card_remount(void)
     return f_mount(&fatfs, "", 1) == FR_OK;
 }
 
+/* DOS or the PC wrote these sectors itself: FatFs must not go on with its copy
+   of one of them. */
+void sd_card_sectors_changed(uint32_t lba, uint32_t count)
+{
+    if (!fatfs.wflag && (uint32_t)fatfs.winsect - lba < count)
+        fatfs.winsect = (LBA_t)0 - 1;
+}
+
 // Flag to track if VGA is initialized (for error display)
 static volatile bool vga_initialized = false;
 

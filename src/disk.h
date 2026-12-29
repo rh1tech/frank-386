@@ -77,11 +77,16 @@ bool     disk_raw_sd_readonly(void);
 bool     disk_raw_sd_read(uint32_t lba, void *buf, uint32_t count);
 bool     disk_raw_sd_write(uint32_t lba, const void *buf, uint32_t count);
 bool     disk_raw_sd_sync(void);
+/* Something other than DOS wrote to the card: the settings, the file manager,
+   a disk image. If DOS has the card as a disk, its buffers may be old. */
+extern bool disk_host_wrote;
+bool     disk_bios_is_raw_sd(uint8_t bios_index);
 /* Mounts the card's file system anew if the PC has written to the card since
    it was mounted: FatFs keeps the geometry and the free space of that time.
    Every file open on the card is lost. Call it before writing files. */
 bool     disk_raw_sd_refresh_fs(void);
 bool     sd_card_remount(void);     /* main.c, owner of the FATFS object */
+void     sd_card_sectors_changed(uint32_t lba, uint32_t count);
 uint8_t bios_hdd_count(void);
 bool bios_hdd_get_info(uint8_t bios_index, bios_hdd_info_t *info);
 bool bios_hdd_read(uint8_t bios_index, uint32_t lba, void *buf, uint16_t count);
