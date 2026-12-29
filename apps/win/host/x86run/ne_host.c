@@ -101,19 +101,20 @@ int win_ne_dos_interrupt(unsigned vector, win_ne_dos_regs *r)
     return 1;
 }
 
-/* DOS memory: first fit in 128K..640K (WINN_DOS_TOP, hex: less, as a
- * smaller DOS has), paragraph aligned, not zeroed */
+/* DOS memory: first fit in the upper memory blocks, as ne_guest_dos.c's
+ * dos_alloc() with DOS=UMB, then in 128K..640K (WINN_DOS_TOP, hex: less, as a
+ * smaller DOS has, and no upper memory), paragraph aligned, not zeroed */
 #define HOST_TOP (getenv("WINN_DOS_TOP") ? (uint32_t)strtoul(getenv("WINN_DOS_TOP"), 0, 16) : 0xa0000u)
+#define UPPER    0xc0000u    /* as the emulator's native BIOS leaves it: umb_native[] in src/fdos/fdos_2fh.c */
+#define UPPER_TOP (getenv("WINN_DOS_TOP") ? UPPER : 0xf9000u)
 #define BLOCKS 512           /* WRITE.EXE alone has 84 segments */
 static struct { uint32_t at, size; } used[BLOCKS];
 
-static int host_alloc(void *o, uint32_t bytes, uint32_t *linear)
+static int host_alloc_in(uint32_t at, uint32_t top, uint32_t bytes, uint32_t *linear)
 {
-    (void)o;
     if (!bytes || bytes > 65536)
         return 0;
     bytes = (bytes + 15) & ~15u;
-    uint32_t at = 0x20000;
     for (;;) {
         int clash = 0;
         for (int i = 0; i < BLOCKS; i++)
@@ -124,7 +125,7 @@ static int host_alloc(void *o, uint32_t bytes, uint32_t *linear)
         if (!clash)
             break;
     }
-    if (at + bytes > HOST_TOP)
+    if (at + bytes > top)
         return 0;
     for (int i = 0; i < BLOCKS; i++)
         if (!used[i].size) {
@@ -135,6 +136,12 @@ static int host_alloc(void *o, uint32_t bytes, uint32_t *linear)
             return 1;
         }
     return 0;
+}
+
+static int host_alloc(void *o, uint32_t bytes, uint32_t *linear)
+{
+    (void)o;
+    return host_alloc_in(UPPER, UPPER_TOP, bytes, linear) || host_alloc_in(0x20000, HOST_TOP, bytes, linear);
 }
 
 static void host_free(void *o, uint32_t linear)
@@ -156,7 +163,7 @@ static int host_resize(void *o, uint32_t linear, uint32_t bytes)
     for (int i = 0; i < BLOCKS; i++)
         if (used[i].size && used[i].at == linear)
             me = i;
-    if (me < 0 || linear + bytes > HOST_TOP)
+    if (me < 0 || linear + bytes > (linear < UPPER ? HOST_TOP : UPPER_TOP))
         return 0;
     for (int i = 0; i < BLOCKS; i++)
         if (i != me && used[i].size && linear < used[i].at + used[i].size &&

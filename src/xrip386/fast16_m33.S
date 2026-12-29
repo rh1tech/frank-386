@@ -3210,12 +3210,9 @@ f16_movzx_m:
     ldr     lr, [r6, #S_EXT]
     sub     r9, r3, #0x100000
     cmp     r9, lr
-    blo     82f
-    cmp     r3, #LIMIT16
-    bhs     f16_protected_op
-    cmp     lr, #0
-    beq     f16_protected_op
-82: add     r9, r3, r11
+    it      hs
+    blhs    .Lp_low
+    add     r9, r3, r11
     ldr     r3, [r9]
     ldr     lr, [r9, #4]
 .endm
@@ -3264,6 +3261,26 @@ f16_movzx_m:
     bne     f16_protected_op
     PBASE
 .endm
+/* PDESCRIPTOR: a table below 1 MB, where a program has it that takes its
+ * memory of DOS: with DOS=UMB in upper memory first. r3: there; r9 lost */
+.Lp_low:
+    ldr     r9, [r6, #S_EXT]
+    cmp     r9, #0
+    beq     f16_protected_op
+    cmp     r3, #LIMIT16
+    it      lo
+    bxlo    lr
+    ldr     r9, [r6, #S_UPPER]
+    sub     r3, r3, #0xC0000
+    cmp     r3, r9
+    add     r3, r3, #0xC0000
+    bhs     f16_protected_op
+#if EMULATE_LTEMS
+    sub     r9, r3, #EMS_FIRST - 0x1000     /* (and one that ends there) */
+    cmp     r9, #EMS_BEHIND - EMS_FIRST + 0x1000
+    blo     f16_protected_op
+#endif
+    bx      lr
     .balign 4
     .thumb_func
     .global f16_fast_lfp

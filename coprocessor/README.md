@@ -1000,11 +1000,19 @@ was reported in the captured benchmark round.
 - [ ] A DOS program in a window: WINN gives it the whole screen
   (`win_dos_exec`), and Windows waits until it ends. Alt+Enter, a console
   window (COMMAND.COM, JITMODE) beside others, its text marked and copied.
-- [ ] Try on a board: WINN, its DLLs, drivers and programs as code for the
-  Cortex-M33 (they were built for a Cortex-M0+), and the screen written past
-  the XIP cache. All of `build_win` at once, as the display driver interface
-  is version 4. OWSPEED before: boxes 576/s, texts 1033/s, bitmaps 377/s,
-  API calls 8209/s, messages 1887/s (800x600x16).
+- [ ] WINN and its modules as code for the Cortex-M33 (they were built for a
+  Cortex-M0+) and the screen written past the XIP cache: on a board WIN,
+  WINN, the File Manager and OWSPEED start, the rest is to be tried. OWSPEED
+  at 800x600x16, before and after: boxes 576 and 1032/s, texts 1033 and
+  1077, bitmaps 377 and 584, API calls 8209 and 10727, messages 1887 and
+  2289.
+- [ ] Try on a board: descriptor tables in upper memory (DOS=UMB) for
+  fast16's segment loads and its traces. Until then no Win16 program had
+  either: LES 1.85 MIPS, far calls 1.91, memory within 4 KB 6.44, sieve 43/s.
+- [ ] An API call takes some 47000 clocks on a board, by the model of the
+  cache 3000 to 7000; messages and drawing are behind it alike. OWSPEED has
+  the cache misses of each test now (INT 2Fh AX=E30Eh) and the pauses
+  between 2000 calls: whether it waits for the memory or for something else.
 - [ ] Win16 code's 32-bit instructions (66h) mostly leave fast16 for XRIP:
   OWSPEED's regs32 0.96 MIPS, regs16 9.39.
 - [ ] A busy program's menu bar, scroll bars and MDI child windows still

@@ -25,6 +25,9 @@
 #include "fast16_jit.h"
 #include "../fdos/xlat/xlat_internal.h"
 #include "../vga.h"             /* VGA_LENDS */
+#if EMULATE_LTEMS
+#include "../ems.h"             /* EMS_WINDOW() */
+#endif
 #include <string.h>
 
 #define JIT16_CODE  4096u       /* bytes of one trace, at most */

@@ -146,9 +146,12 @@ OWSPEED: the speed of the processor, the memory and Windows in about 20 s,
     instructions a second (registers, memory, far pointers and calls, 32 KB
     of code), copies, a sieve, floating point, API calls, messages, boxes,
     texts, bitmaps; those of the processor also as the clock of a 386DX
-    that would take as long (by Intel's clock counts). OWSPEED.TXT beside
-    it has them as text; at the end a console of murm386's COMMAND.COM
-    shows JITMODE and them on one screen (OWSPEED.BAT, deleted at the exit)
+    that would take as long (by Intel's clock counts), each with the misses
+    of the cache of flash and PSRAM in a microsecond where the firmware has
+    them (INT 2Fh AX=E30Eh; not on the host), and how many of 2000 calls
+    took 2 ms and more. OWSPEED.TXT beside it has them as text; at the end a
+    console of murm386's COMMAND.COM shows JITMODE and them on one screen
+    (OWSPEED.BAT, deleted at the exit)
 
 OWFONT: a raster font file's faces (WINNTEST.FON beside it, mkfon.py:
     "Winn Test" 12 and 24 bold; AddFontResource): each size, the nearest
@@ -13832,14 +13835,16 @@ PROGRAMS = {
         #      * test for a set time, so that a slow machine gets its figures too, and
         #      * only fewer rounds. The clocks are those of the 80386 Programmer's
         #      * Reference Manual (no wait states): the last column is the 386DX that
-        #      * would take as long. Space or a click: once more. The figures are in
-        #      * OWSPEED.TXT too, beside the program. */
+        #      * would take as long. Behind it, where murm386's firmware tells it, how
+        #      * often in a microsecond the cache of flash and PSRAM did not have what was
+        #      * asked for: some 4 is all the time. Space or a click: once more. The figures
+        #      * are in OWSPEED.TXT too, beside the program. */
         #     #define ROWS 16
         #     #define ENOUGH 600                      /* ms of a measurement, at least */
         #
         #     typedef unsigned long u32;
         #
-        #     static struct { char name[26], value[20], as[8]; } row[ROWS];
+        #     static struct { char name[26], value[20], as[8], missed[8]; } row[ROWS];
         #     static int at = -1;                     /* the row being measured; ROWS: done */
         #     static HWND wnd;
         #     static HINSTANCE inst;
@@ -13853,6 +13858,53 @@ PROGRAMS = {
         #         ti.dwSize = sizeof(ti);
         #         TimerCount(&ti);
         #         return ti.dwmsSinceStart;
+        #     }
+        #
+        #     /* What the cache did not have since the last call: INT 2Fh AX=E30Eh of DOS
+        #      * (DPMI 0300h). counted: that is there */
+        #     static int counted;
+        #
+        #     static u32 missed(void)
+        #     {
+        #         static struct {
+        #             u32 di, si, bp, none, bx, dx, cx, ax;
+        #             WORD flags, es, ds, fs, gs, ip, cs, sp, ss;
+        #         } r;
+        #         _fmemset(&r, 0, sizeof(r));
+        #         r.ax = 0xe30e;
+        #         _asm {
+        #             pusha
+        #             push es
+        #             push ds
+        #             pop es
+        #             mov ax, 0300h
+        #             mov bx, 002fh
+        #             xor cx, cx
+        #             mov di, offset r
+        #             int 31h
+        #             pop es
+        #             popa
+        #         }
+        #         counted = (WORD)r.di == 0x5843;
+        #         return r.dx << 16 | (WORD)r.ax;
+        #     }
+        #
+        #     /* Windows' turns between the calls: how many of 2000 took 2 ms and more */
+        #     static unsigned pauses, longest;
+        #
+        #     static void turns(void)
+        #     {
+        #         u32 last = ms(), now;
+        #         int i;
+        #         pauses = longest = 0;
+        #         for (i = 0; i < 2000; i++, last = now) {
+        #             now = ms();
+        #             if (now - last < 2)
+        #                 continue;
+        #             pauses++;
+        #             if (now - last > longest)
+        #                 longest = (unsigned)(now - last);
+        #         }
         #     }
         #
         #     /* ---- the processor: n rounds of 100 passes of a loop; a jump taken is 7
@@ -14231,7 +14283,7 @@ PROGRAMS = {
         #     {
         #         test *t = &tests[i];
         #         unsigned n = 1;
-        #         u32 took, v;
+        #         u32 took, v, m;
         #         HBITMAP bm = 0, old = 0;
         #         if (t->run == fpu && !(GetWinFlags() & WF_80x87)) {
         #             lstrcpy(row[i].value, "no FPU");
@@ -14246,9 +14298,12 @@ PROGRAMS = {
         #             PatBlt(mem, 10, 10, 80, 60, BLACKNESS);
         #         }
         #         for (;;) {                          /* as many rounds as it takes */
-        #             const u32 start = ms();
+        #             u32 start;
+        #             missed();
+        #             start = ms();
         #             t->run(n);
         #             took = ms() - start;
+        #             m = missed();
         #             if (took >= ENOUGH || n >= 0x8000u)
         #                 break;
         #             if (took < 60)
@@ -14273,6 +14328,10 @@ PROGRAMS = {
         #             wsprintf(row[i].value, "%lu.%02u ", v / 100, (unsigned)(v % 100));
         #         }
         #         lstrcat(row[i].value, t->unit);
+        #         if (counted) {
+        #             v = m / (took * 100);
+        #             wsprintf(row[i].missed, "%lu.%u", v / 10, (unsigned)(v % 10));
+        #         }
         #         if (t->clocks) {                    /* MHz, tenths */
         #             v = muldiv(n, t->clocks, took * 100);
         #             wsprintf(row[i].as, "%lu.%u", v / 10, (unsigned)(v % 10));
@@ -14288,6 +14347,8 @@ PROGRAMS = {
         #         lstrcpy(path + n, name);
         #     }
         #
+        #     static char pause_line[] = "2 ms and more: %u of 2000 calls, the longest %u ms\r\n";
+        #
         #     static void save(void)
         #     {
         #         char path[144], line[80];
@@ -14298,23 +14359,25 @@ PROGRAMS = {
         #         if (f == HFILE_ERROR)
         #             return;
         #         for (i = 0; i < ROWS; i++) {
-        #             wsprintf(line, "%-22s%16s%10s\r\n", (LPSTR)row[i].name, (LPSTR)row[i].value,
-        #                      (LPSTR)row[i].as);
+        #             wsprintf(line, "%-22s%16s%10s%8s\r\n", (LPSTR)row[i].name, (LPSTR)row[i].value,
+        #                      (LPSTR)row[i].as, (LPSTR)row[i].missed);
         #             _lwrite(f, line, lstrlen(line));
         #         }
+        #         _lwrite(f, line, wsprintf(line, pause_line, pauses, longest));
         #         _lclose(f);
         #     }
         #
         #     /* All on one text screen: the counters of murm386's shell (JITMODE; its
         #      * COMMAND.COM alone has it), into OWSPEED.TXT too, and the results below
-        #      * them, three in a line. WINN waits for a key then. */
+        #      * them, three in a line, so that it all fits; the units are in the window and
+        #      * in the file. WINN waits for a key then. */
         #     static UINT started = 33;
         #
         #     static void console(void)
         #     {
-        #         char path[144], line[200];
+        #         char path[144], line[200], figure[20];
         #         LPSTR e = GetDOSEnvironment(), shell = "COMMAND.COM";
-        #         int i;
+        #         int i, n;
         #         HFILE f;
         #         beside(path, "OWSPEED.BAT");
         #         f = _lcreat(path, 0);
@@ -14323,10 +14386,16 @@ PROGRAMS = {
         #         beside(path, "OWSPEED.TXT");
         #         _lwrite(f, line, wsprintf(line, "@ECHO OFF\r\nJITMODE >> %s\r\nJITMODE\r\n", (LPSTR)path));
         #         for (i = 0; i < ROWS; i++) {
-        #             _lwrite(f, line, wsprintf(line, "%s%-13s%12s%s", (LPSTR)(i % 3 ? " " : "ECHO "),
-        #                                       (LPSTR)tests[i].brief, (LPSTR)row[i].value,
-        #                                       (LPSTR)(i % 3 == 2 || i == ROWS - 1 ? "\r\n" : "")));
+        #             lstrcpy(figure, row[i].value);
+        #             for (n = 0; figure[n] && figure[n] != ' '; n++)
+        #                 ;
+        #             figure[n] = 0;
+        #             _lwrite(f, line, wsprintf(line, "%s%-12s%8s%5s%s", (LPSTR)(i % 3 ? " " : "ECHO "),
+        #                                       (LPSTR)tests[i].brief, (LPSTR)figure, (LPSTR)row[i].missed,
+        #                                       (LPSTR)(i % 3 == 2 ? "\r\n" : "")));
         #         }
+        #         _lwrite(f, line, wsprintf(line, "%s 2 ms+: %u of 2000, max %u ms\r\n",
+        #                                   (LPSTR)(counted ? " 2nd: misses/us." : ""), pauses, longest));
         #         _lclose(f);
         #         for (; *e; e += lstrlen(e) + 1)
         #             if (!_fmemcmp(e, "COMSPEC=", 8))
@@ -14341,7 +14410,7 @@ PROGRAMS = {
         #         int i;
         #         for (i = 0; i < ROWS; i++) {
         #             lstrcpy(row[i].name, tests[i].name);
-        #             row[i].value[0] = row[i].as[0] = 0;
+        #             row[i].value[0] = row[i].as[0] = row[i].missed[0] = 0;
         #         }
         #         at = 0;
         #         InvalidateRect(wnd, NULL, TRUE);
@@ -14368,8 +14437,10 @@ PROGRAMS = {
         #                 return 0;
         #             }
         #             measure(at++);
-        #             if (at == ROWS)
+        #             if (at == ROWS) {
+        #                 turns();
         #                 save();
+        #             }
         #             SetTimer(h, 1, at < ROWS ? 50 : 500, NULL);
         #             InvalidateRect(h, NULL, at == ROWS);
         #             return 0;
@@ -14382,17 +14453,18 @@ PROGRAMS = {
         #             d = BeginPaint(h, &ps);
         #             SelectObject(d, GetStockObject(SYSTEM_FIXED_FONT));
         #             GetTextMetrics(d, &tm);
-        #             TextOut(d, 8, 4, line, wsprintf(line, "%-22s%16s%14s", (LPSTR)"Test", (LPSTR)"Result",
-        #                                             (LPSTR)"as a 386DX"));
+        #             TextOut(d, 8, 4, line, wsprintf(line, "%-22s%16s%14s%s", (LPSTR)"Test", (LPSTR)"Result",
+        #                                             (LPSTR)"as a 386DX", (LPSTR)(counted ? " misses/us" : "")));
         #             for (i = 0; i < ROWS; i++)
         #                 TextOut(d, 8, 8 + (i + 1) * tm.tmHeight, line,
-        #                         wsprintf(line, "%-22s%16s%10s%s", (LPSTR)row[i].name,
+        #                         wsprintf(line, "%-22s%16s%10s%s%10s", (LPSTR)row[i].name,
         #                                  (LPSTR)(i == at ? "..." : row[i].value), (LPSTR)row[i].as,
-        #                                  (LPSTR)(row[i].as[0] ? " MHz" : "    ")));
+        #                                  (LPSTR)(row[i].as[0] ? " MHz" : "    "), (LPSTR)row[i].missed));
         #             below = 16 + (ROWS + 1) * tm.tmHeight;
         #             if (at == ROWS)
         #                 TextOut(d, 8, below, line, started >= 32 ?
-        #                         wsprintf(line, "Done: OWSPEED.TXT. Space: once more") :
+        #                         wsprintf(line, "Done: OWSPEED.TXT. Space: once more. 2 ms+: %u of 2000 calls, max %u ms",
+        #                                  pauses, longest) :
         #                         wsprintf(line, "Done: OWSPEED.TXT. No console: error %u", started));
         #             EndPaint(h, &ps);
         #             return 0;
@@ -14456,156 +14528,173 @@ PROGRAMS = {
             '4d5a80000100000004000000ffff0000b8000000000000004000000000000000000000000000000000000000'
             '00000000000000000000000000000000800000000e1fba0e00b409cd21b8014ccd2154686973206973206120'
             '57696e646f77732031362d6269742065786563757461626c650d0a240000000000000000000000004e450501'
-            '7d0002000000000002030200000400208e0e010000000200020004000f004000500050005b006300ff000000'
-            '000001000000020000000000000000038700fe10400dfe107f0a3605410cd038074f57535045454400000001'
+            '7d0002000000000002030200000400209410010000000200020004000f004000500050005b006300ff000000'
+            '0000010000000200000000000000000387000413400d04139a0bda05410c303a074f57535045454400000001'
             '000a00110016000008544f4f4c48454c50064b45524e454c04555345520347444900000b6f7773706565642e'
             '657865000000ccebfd90909090005589e5535183ec0c8d56f01ec746f00c0052c746f200009affff00008b46'
-            'f48b56f68d66fceb345589e5535152565750608b96f4ffb83412bb0500be7700b964004703c333f0c1e7032b'
-            'de25ff7f4975f04a75ea618d66f65f5e5a595b5dc35589e553515256575066608b96f4ff66b87856341266bb'
-            '0500000066be77000000b9640066476603c36633f066c1e703662bde6625ffffff7f4975e84a75e26661ebb3'
-            '5589e5535152565750608b96f4ff8d1e3e0533f6b964008b0001400289480483c60681e6ff074975ee4a75e8'
-            '61eb845589e5535152565783ec0250a1ac188946f460068b96f2ff8e86f4ff33f6b9640026030481c6020433'
-            'd84975f44a75ee0761e94fff5589e5535152565750c70636053e05a1aa188b16ac188c1e3805a33a0589163c'
-            '0560068b96f4ffb96400c41e3605268b07c4363a054975f24a75ec0761e90fffcb5589e5535152565750c706'
-            'a218ffffc706a418ffff608b96f4ffb9640050ff1ea21883c4024975f54a75ef61e9dffe5589e55351525657'
-            '83ec04666a006810809affff000050a3ba189affff000089d18946f28ee285d2750485c0745689c2894ef431'
-            'db8e46f4b81000be0c038cd989d71e57918ed8d1e9f3a513c9f3a45f1f83c31083c21081fb008072db8b5ef2'
-            '0fa064c6870080cb9affff00008b5ef2a3bc18a3a018891e9e1885c00f95c030e4e95bfe31c0e956fe5589e5'
-            '535152565750ff4ef4837ef4ff0f8442fe60ff1e9e1861ebed5589e553515256575060061e078b96f4fffc8d'
-            '363e058d3e3e0db90004f3a54a75f00761e913fe5589e5565783ec088946f48956f6895ef8894efa601e06c4'
-            'bef4ffc5b6f8ffb90040fcf3a5071f618d66fc5f5e5dc35589e5535152565783ec0450ff4ef0837ef0ff0f84'
-            'cdfd31ff31f6a1aa188b16ac1889fb89f1e8f50a8946f28956f489fb89f1a1a6188b16a818e8e10a8b5ef28b'
-            '4ef4e88bff81c7008083d60083fe0477ba75c7ebb6535152565789c74f83ffff744131d231db43c687c11801'
-            '81fbfe1f7ef431f630c93a8cc218741789f001f089f305030001c381fbfe1f7f13888fc218ebf24681fefe1f'
-            '7edc8916b818ebbc42ebf05f5e5a595bc35589e5535152565750608b96f4ffb96400dd061e03dc0e2603dc06'
-            '2e03dd1e1e034975ed4a75e79b61e90efd5351525689c64e83feff74c36a059affff00000106c1381116c338'
-            'ebe95351525689c64e83feff74a6ff36c01868000456666a009affff0000ebe85351525689c64e83feff7488'
-            '89f0250f00ff36b218c1e00250ff36b6186a646a50f7c60100740eba420031c050529affff0000ebd1ba6200'
-            'b8ff00ebef5351525689c64e83feff0f8449ff89f0250300ff36b218c1e00468b4000306b618501e6899016a'
-            '139affff0000ebd75351525689c64e83feff0f841aff89f0250f00c1e002ff36b21805900150ff36b6186a64'
-            '6a50ff36b418666a0068cc006a209affff0000ebcd5589e5565783ec0c8946f08956f2895ef8894efa668b86'
-            'f0ff66f7a6f8ff663b9604000f82090066b8ffffffffe9050066f7b60400668986f4ff8b46f48b56f68d66fc'
-            '5f5e5dc204005589e5535152565783ec10506bf812be010031c081c736038946f08946ec817d06230374678b'
-            '45063d8a030f858000ff36c0189affff000050a3b2189affff0000ff36b2186a646a50a3b4189affff0000ff'
-            '36b418508946f09affff0000ff36b418666a006a646a5068ff006a628946ec9affff0000ff36b4186a0a6a0a'
-            '6a506a3c666a429affff0000eb519affff0000f6c404758f6b56e43681c23e151e83c21a521e68ad019affff'
-            '0000e936fb3dc7030f8479ff3df6030f8472ffeb1e81fe0080733e85d20f85e6003d3c000f83df0081fe0010'
-            '0f86d100be0080e8b0fa8946e689f089d3ff5506e8a3fa2b46e619da8946e88956f485d2770775c13d580272'
-            'bc837ef000742aff36b418ff76ec9affff0000ff76f09affff0000ff36b4189affff0000ff36c018ff36b218'
-            '9affff00008b46f40b46e87508c746e801008946f48b450c3d02000f858e00ff76f489f08b5d088b4d0aff76'
-            'e831d2e8d007bbe80331c9e84ffe526b56e436501e68b40181c23e151e83c21a529affff000083c40c6b46e4'
-            '36bb3e1501c31e895eea8d571a521e8b5504529affff00008b45100b450e0f85c400e93afac1e603e92cffbb'
-            '940289f031d231c9e873078b5ee88b4ef4e8cb0785d20f870eff75073d00800f8305ff89c646e902ff3d0100'
-            '75688b46e88b56f4b90a00d1e0d1d2e2fa8b5d08528b4d0a5031d289f0e83207bba086b90100e8b0fd8946f2'
-            '8956ee8b46f28b56eebb640031c9e876078b46f28b56ee5331c9bb6400e86707526b56e436501e68b90181c2'
-            '3e151e83c21a529affff000083c40ee93bff8b46e88b56f4bb0a0031c9e8da06528b5d088b4d0a5031d289f0'
-            'e8cb06bb010031c9eb988b46e88b56f4bb640031c9e8b606528b5d0e8b4d105031d289f0e82efdbb0a0089c6'
-            '31c989d7e8fc065389f089fa31c9bb0a00e8ef0652501e68c3018b56ea1e83c22e529affff000083c40ee92a'
-            'f95351565789c689d7ff36be181e506880009affff000089c301f385c0740a807fff5c74044b48ebf21e01c6'
-            '561e579affff00005f5e595bc35589e5535152565781ece400baca018d8612ffe8b2ff1e8d9612ff526a009a'
-            'ffff00008946f23dffff0f84c5f8b83e15bf3e1531f6051a0083c72e8946f46bc6361e571eff76f4ba3e151e'
-            '01c2521e68d6011e8d56a2529affff000083c414ff76f21e8d56a2521e83c736528346f4369affff00005046'
-            '9affff000083fe107cbdff76f29affff0000e966f85589e5535152565781ec64019affff00008946f28956f4'
-            'baf2018d865affe81bff1e8d965aff52c746ece6016a008c5eee9affff000089c18946ea3dffff0f8424f8ba'
-            'ca018d865affe8f0fe511e8d9692fe521e8d965aff521e68fe011e8d9692fe529affff000083c40c509affff'
-            '0000b83e1531f6051a0031ff8946f0ff76ea1e8d8692fe5089f0b9030099f7f983fa020f858800b822021e50'
-            '1eff76f01e8b8538035089f0b9030099f7f985d20f847800ba26021e521e682e021e8d9692fe528346f0369a'
-            'ffff000083c41883c71250469affff000083fe107ca1ff76ea9affff0000c476f226803c007453b80800bf3c'
-            '028cda8b4ef48ec21e918ed80bc9f3a6740519c983d9ff1f85c9742166ff76f29affff0000400146f2ebc783'
-            'fe0f0f8471ffb82502e96effba2802eb868b76f28b46f483c6088946ee8976ecebcebaf2018d865affe8f1fd'
-            '1e8d965aff5266ff76ec1e6845021e8d9692fe529affff000083c4101e8d9692fe526a019affff0000a35604'
-            'e9ecf65589e5535152565783ec04c746f20000c746f43e1531ff6b76f2361eff76f41e8b9536035283c7129a'
-            'ffff000030c08346f43688846c15ff46f288845815837ef2107cd3ff36c01830e450506a01a31c039affff00'
-            '00ff36c0186a016a32666a009affff0000e983f61e58905589e51e8ed8565781ecac018b460c3d020173363d'
-            '0f000f84cf003d02000f85f601baf2018d864efee82afd1e8d9e4efe531e8d9edefe536800029affff00006a'
-            '009affff0000e97900770c833e1c03107570e83effeb6b3d00040f8474003d010274e83d13010f85ad01ff76'
-            '0e6a019affff0000a11c0385c07c473d10007d5789c343891e1c03e810fa833e1c03107503e8f9fcff760e6a'
-            '01833e1c03107d44b8320050666a009affff0000ff760e666a00833e1c03100f94c030e4509affff000031c0'
-            '31db89da8d66fa5f5e1f5dca0a008b460aebede83ffdff760e666a006a01ebd9b8f401ebbaff760e1e8d5eb6'
-            '539affff00005089c66a108946f89affff0000509affff0000561e8d5ed6539affff0000566a086a041e8d9e'
-            '66ff531e684e021e6859021e6860021e6865021e539affff000083c414509affff0000b83e15bf3e15052e00'
-            '31f68946f68d44010faf46d66bde36ff76f86a08050800501e8d8666ff5080bf6c15000f848b00bb73021e53'
-            '1eff76f63b361c030f858000bb7d021e531e571e6881021e8d9e66ff538346f6369affff000083c418465083'
-            'c7369affff000083fe107ca18b46d6c1e0040346d6051000a3b618833e1c03107528ff76f86a08508d9e66ff'
-            '1ea15604533d200072301e6891021e539affff000083c408509affff0000ff760e1e8d5eb6539affff0000e9'
-            'c8febb7802e972ff8d5d1ae97dff501e68b5021e539affff000083c40aebcdff760e5066ff7608ff76069aff'
-            'ff000089d3e99afe5589e55783ec2c8b460cb91a008d7ed28cdaa3be188ec230c0578ae0d1e9f3ab13c9f3aa'
-            '5fc746d4ffff6a00c746d6ffff6a008b460c68007f8946dc9affff00006a008946e09affff0000c746e8dd02'
-            '8946e28c5eea837e0a00750a1e8d56d2529affff00006a426a046a009affff00006a426a046a00a3ae189aff'
-            'ff0000ff36ae18a3b0189affff0000ff36b018a3aa188916ac189affff00008b1eaa188b3eac18a3a6188916'
-            'a81885ff750485db747485d2750485c0746ce8b7f485c074651e68dd021e68e50268cf00666a006a00685802'
-            '689001666a00ff760c666a009affff000050ff7604a3c0189affff0000ff36c0189affff0000e86afc1e8d56'
-            'ec52666a006a009affff000085c074321e8d56ec529affff00001e8d56ec529affff0000ebd76a001e68f002'
-            '1e68e5026a109affff0000b801008d66fe5f5dc20a00ff36bc189affff0000ff36ba189affff0000ff36ba18'
-            '9affff0000ff36ae189affff0000ff36b0189affff0000ff36ae189affff0000ff36b0189affff00008b46f0'
-            'ebb4f7d9f7db83d90003c383d1008bd98a0e6504d3e303d3c3009350920bc07402f7e2910bc07404f7e303c8'
-            '58f7e303d1c30bd278160bc97941f7d9f7db83d900e83700f7daf7d883da00c3f7daf7d883da000bc97912f7'
-            'd9f7db83d900e81a00f7d9f7db83d900c3e80f00f7d9f7db83d900f7daf7d883da00c30bc9751a4b7416433b'
-            'da77098bc88bc22bd2f7f391f7f38bda8bd12bc9c33bca721a75103bd8770c2bc38bd82bc92bd2b80100c32b'
-            'c92bdb9387cac355562bf68bee03db13c97211453bca72f577043bd876eff813f64d7820d1d9d1db2bc319ca'
-            'f572f003f64d780cd1e9d1db03c313d173f1ebdf03c313d18bd88bca8bc633d25e5dc300eb0203009affff00'
-            '000bc0750e5033c0ba0f00e8fc0158b44ccd218c065c04575606535253bec538893677048c1e7904268a0788'
-            '04464384c075f589360a005b2bc0509affff000057579affff0000fc1e07b9c538bf36052bcf32c0f3aab8d8'
-            '0fa37304b8ffffa37504b430cd21a25e0488265f049affff0000a260048826610486e0a3620454583bc47512'
-            '0f01e0a90100740ab001a26404b003a265041ebf7f0457b89000509affff0000b87f04893e7b048c1e7d04b8'
-            'ff00e8fd00e8bcfce98b004f70656e20576174636f6d20432f432b2b31362052756e2d54696d652073797374'
-            '656d2e20436f7079726967687420286329204f70656e20576174636f6d20436f6e7472696275746f72732032'
-            '3030322d323032362e20506f7274696f6e7320436f7079726967687420284329205379626173652c20496e63'
-            '2e20313938382d323030322e00c3cb00c3c3535289c3833e3405007404ff163405ff161005baff00b81000e8'
-            'a800ff161005ff16120589d8e996fe5289c2ff161005ff16120589d0e986fe5589e5535289c3833f0075078d'
-            '66fc5a5b5dc31eff171febf35589e5535289c38b47028b1785c0750485d274df1eff1f1febd95589e5535152'
-            '565789c11ee881ffbf360589fabb360589fe88c839fb7316803f02750583c306ebf23a470172f689de8a4701'
-            'ebef39fe74158d4402803c007508e88affc60402ebcbe89bffebf61f8d66f65f5e5a595b5dc35589e5535156'
-            '5789c11ee82aff88d5bf360589fabb360589fe88c839fb7316803f02750583c306ebf23a470177f689de8a47'
-            '01ebef39fe741c3a6c017305c60402ebd18d4402803c007505e827ffebeee83bffebe91f8d66f85f5eeb9f00'
-            '5e000301010c03006b000500320c0100da090200390c0100da090301470c0300ad000301510c040057000301'
-            '6c0c030039000301770c02000f000301850c02000f000301910c020012000301a10c020012000301eb0c0300'
-            '29000301f70c03002a000301000d03007c000301120d03006c000301200d0300710003012a0d030072000301'
-            '3d0d030001000301510d0200b00003015a0d020013000301630d0200110003016c0d020013000301750d0200'
-            '130003017e0d020011000301870d020011000301930e02005b000301d20e02001e000301d90e030005000200'
-            'f30e01008e0e0301040f020003000301360f02003100030120000100500005005c0101004e01020062010100'
-            '4e010301900102000f0003019901020012000301e7010200ab0003015e030300b4000301840303006f000301'
-            'b90304001d000301f0030400210003012904040022000301ac04030042000301b504040034000301c5040400'
-            '33000301d20404002d000301ea0404001d000301fe0404001d00030105050200840003012005020058000301'
-            '890504002d00030191050400450003019a05040044000301a705030044000301f4050300a401030112060200'
-            '59000301b6060300a401030129070300a4010301450702003100030162070200580003018a07020053000301'
-            'c3070300a4010301dc0702005a000301e307020056000301f007020051000301040802008300030129080200'
-            '530003015b080300a40103016408020056000301be080300a4010301cb08020056000301d808020051000301'
-            '0b0902005a00030157090300a401030167090200a60003019a09020058000301c30903007d000301d3090300'
-            '0a000301190a02004a000301200a0300060003014e0a03000c000301860a03000a0003019c0a03007d000301'
-            'd00a030027000301dd0a040057000301e30a04002d000301ee0a04005d000301100b0300a4010301190b0400'
-            '21000301740b0300a4010301810b040021000301bb0b0300a4010301c40b040021000301d10b030028000301'
-            'ec0b0300a401000000000500000000000000000000005265676973746572732c203136206269747300526567'
-            '697374657273203136004d495053005265676973746572732c20333220626974730052656769737465727320'
-            '3332004d656d6f72792c2034204b42004d656d6f72792034204b42004d656d6f72792c206f76657220363420'
-            '4b42004d656d6f7279203634204b420046617220706f696e7465727320284c455329004c4553004661722063'
-            '616c6c7300436f64652c203332204b4200436f6465203332204b4200436f70792c2032204b4220626c6f636b'
-            '7300436f70792032204b42004d422f7300436f70792c20323536204b4200436f707920323536204b42005369'
-            '6576652028636f6d70696c6564204329005369657665002f7300466c6f6174696e6720706f696e7400465055'
-            '004d464c4f5053004150492063616c6c73004d657373616765732073656e74004d6573736167657300426f78'
-            '65732031303078383000426f7865730054657874732c203139206c657474657273005465787473004269746d'
-            '61707320313030783830004269746d6170730054686520717569636b2062726f776e20666f78006e6f204650'
-            '5500256c752000256c752e253032752000256c752e2575004f5753504545442e54585400252d323273253136'
-            '73253130730d0a00434f4d4d414e442e434f4d004f5753504545442e42415400404543484f204f46460d0a4a'
-            '49544d4f4445203e3e2025730d0a4a49544d4f44450d0a000d0a000020004543484f20002573252d31337325'
-            '313273257300434f4d535045433d002573202f43202573006173206120333836445800526573756c74005465'
-            '737400252d323273253136732531347300204d487a0020202020002e2e2e00252d3232732531367325313073'
-            '257300446f6e653a204f5753504545442e5458542e2053706163653a206f6e6365206d6f726500446f6e653a'
-            '204f5753504545442e5458542e204e6f20636f6e736f6c653a206572726f72202575004f7753706565640053'
-            '70656564207465737400353530204b42206f66206d656d6f727920617265206e65656465640001d831c629f3'
-            '25ff7f79004789c2d1e7ffff000000000000f03f2b8716d9cef7ef3ffca9f1d24d62503f1000230030002f00'
-            '200300000000fc080000350048003000670020030000000060090000550062003000aa00bc0200000000b80b'
-            '00006e0081003000d900f40100000000980800008e00a10030000e01f4010000000070170000a500a5003000'
-            '4f0158020000000060220000af00bb003000070200400000000000c00000c600d800e2002302020000000100'
-            '16100000e700f400e200790200010000010028000800000113011901cf02010000000200000000001c012b01'
-            '2f012303c80000000000000000003601360119014f030100000002000000000040014e0119016c0301000000'
-            '0200000000005701640119018a03010000000200000000006a017c011901c703010000000200000000008201'
-            '91011901f603010000000200000000002100ffff00000000000000000000000c000000000000000000000000'
+            'f48b56f68d66fce9a20053515657b93200bfeb398cda30c08ec2578ae0d1e9f3ab13c9f3aa5f30e4c706073a'
+            '0ee3a3093a60061e07b80003bb2f0033c9bfeb39cd310761813eeb3943580f94c030e48b16ff39a3e619a107'
+            '3a5f5e595bc35589e5535152565783ec06e876ff89c18956f431c031f6a3e219a3e419e864ff89c38946f089'
+            '56f289c789d029cf1b46f4751f83ff02731a8b4ef08b46f2468946f481fed0077cd58d66f65f5e5a595b5dc3'
+            'ff06e4198b16e21985c0770675d839d776d429cb891ee219ebcc5589e5535152565750608b96f4ffb83412bb'
+            '0500be7700b964004703c333f0c1e7032bde25ff7f4975f04a75ea61ebac5589e553515256575066608b96f4'
+            'ff66b87856341266bb0500000066be77000000b9640066476603c36633f066c1e703662bde6625ffffff7f49'
+            '75e84a75e26661e968ff5589e5535152565750608b96f4ff8d1ee20533f6b964008b0001400289480483c606'
+            '81e6ff074975ee4a75e861e938ff5589e5535152565783ec0250a1d0198946f460068b96f2ff8e86f4ff33f6'
+            'b9640026030481c6020433d84975f44a75ee0761e903ff5589e5535152565750c706da05e205a1ce198b16d0'
+            '198c1edc05a3de058916e00560068b96f4ffb96400c41eda05268b07c436de054975f24a75ec0761e9c3fecb'
+            '5589e5535152565750c706c219ffffc706c419ffff608b96f4ffb9640050ff1ec21983c4024975f54a75ef61'
+            'e993fe5589e5535152565783ec04666a006810809affff000050a3de199affff000089d18946f28ee285d275'
+            '0485c0745689c2894ef431db8e46f4b81000be7a038cd989d71e57918ed8d1e9f3a513c9f3a45f1f83c31083'
+            'c21081fb008072db8b5ef20fa064c6870080cb9affff00008b5ef2a3e019a3c819891ec61985c00f95c030e4'
+            'e90ffe31c0e90afe5589e5535152565750ff4ef4837ef4ff0f84f6fd60ff1ec61961ebed5589e55351525657'
+            '5060061e078b96f4fffc8d36e2058d3ee20db90004f3a54a75f00761e9c7fd5589e5565783ec088946f48956'
+            'f6895ef8894efa601e06c4bef4ffc5b6f8ffb90040fcf3a5071f618d66fc5f5e5dc35589e5535152565783ec'
+            '0450ff4ef0837ef0ff0f8481fd31ff31f6a1ce198b16d01989fb89f1e8400c8946f28956f489fb89f1a1ca19'
+            '8b16cc19e82c0c8b5ef28b4ef4e88bff81c7008083d60083fe0477ba75c7ebb6535152565789c74f83ffff74'
+            '4131d231db43c687eb190181fbfe1f7ef431f630c93a8cec19741789f001f089f305030001c381fbfe1f7f13'
+            '888fec19ebf24681fefe1f7edc8916dc19ebbc42ebf05f5e5a595bc35589e5535152565750608b96f4ffb964'
+            '00dd068c03dc0e9403dc069c03dd1e8c034975ed4a75e79b61e9c2fc5351525689c64e83feff74c36a059aff'
+            'ff000001061d3a11161f3aebe95351525689c64e83feff74a6ff36ea1968000456666a009affff0000ebe853'
+            '51525689c64e83feff748889f0250f00ff36d619c1e00250ff36da196a646a50f7c60100740eba420031c050'
+            '529affff0000ebd1ba6200b8ff00ebef5351525689c64e83feff0f8449ff89f0250300ff36d619c1e00468b4'
+            '000306da19501e6899016a139affff0000ebd75351525689c64e83feff0f841aff89f0250f00c1e002ff36d6'
+            '1905900150ff36da196a646a50ff36d819666a0068cc006a209affff0000ebcd5589e5565783ec0c8946f089'
+            '56f2895ef8894efa668b86f0ff66f7a6f8ff663b9604000f82090066b8ffffffffe9050066f7b60400668986'
+            'f4ff8b46f48b56f68d66fc5f5e5dc204005589e5535152565783ec18506bf812be010031c081c7a4038946ec'
+            '8946e8817d06de0374678b45063d45040f858000ff36ea199affff000050a3d6199affff0000ff36d6196a64'
+            '6a50a3d8199affff0000ff36d819508946ec9affff0000ff36d819666a006a646a5068ff006a628946e89aff'
+            'ff0000ff36d8196a0a6a0a6a506a3c666a429affff0000eb529affff0000f6c404758f6b56dc3e81c2e2151e'
+            '83c21a521e68ad019affff0000e9eafa3d82040f8479ff3db1040f8472ffeb1f81fe0080735085c00f854d01'
+            '837ef43c0f83450181fe00100f863701be0080e81cfae8f1f98946e089f089d3ff5506e8e4f92b46e019da89'
+            '46f48956e4e8fef98946f08b46e48956f285c0770975b1817ef4580272aa837eec00742aff36d819ff76e89a'
+            'ffff0000ff76ec9affff0000ff36d8199affff0000ff36ea19ff36d6199affff00008b46e40b46f47508c746'
+            'f401008946e48b450c3d02000f85e300ff76e489f08b5d088b4d0aff76f431d2e80909bbe80331c9e83dfe52'
+            '6b56dc3e501e68b40181c2e2151e83c21a529affff000083c40c6b46dc3ebbe21501c31e895ee68d571a521e'
+            '8b5504529affff0000833ee61900744e8b46f48b56e4bb640031c9e8b60889c389d18b46f08b56f2e80a09bb'
+            '0a008946e231c98956dee8fc088b46e28b56de5331c9bb0a00e8ed0852501e68c3018b56e61e83c236529aff'
+            'ff000083c40e8b45100b450e0f85c400e987f9c1e603e9c6febb940289f031d231c9e857088b5ef48b4ee4e8'
+            'af0885d20f87a8fe75073d00800f839ffe89c646e99cfe3d010075688b46f48b56e4b90a00d1e0d1d2e2fa8b'
+            '5d08528b4d0a5031d289f0e81608bba086b90100e849fd8946ea8956ee8b46ea8b56eebb640031c9e85a088b'
+            '46ea8b56ee5331c9bb6400e84b08526b56dc3e501e68b90181c2e2151e83c21a529affff000083c40ee9e6fe'
+            '8b46f48b56e4bb0a0031c9e8be07528b5d088b4d0a5031d289f0e8af07bb010031c9eb988b46f48b56e4bb64'
+            '0031c9e89a07528b5d0e8b4d105031d289f0e8c7fcbb0a0089c631c989d7e8e0075389f089fa31c9bb0a00e8'
+            'd307526b56dc3e501e68c30181c2e2151e83c22e529affff000083c40ee972f85351565789c689d7ff36e819'
+            '1e506880009affff000089c301f385c0740a807fff5c74044b48ebf21e01c6561e579affff0000e9eff75589'
+            'e5535152565781ece600baca018d8610ffe8b4ff1e8d9610ff526a009affff00008946f03dffff0f840ff8b8'
+            'e215051a00bfe2158946f2b8e21531f605360083c72e8946f46bd63e1eff76f41e571eff76f21e81c2e21552'
+            '1e68d6011e8d56a0529affff000083c418ff76f01e8d56a0528346f43e1e83c73e52469affff0000508346f2'
+            '3e9affff000083fe107cb6ff76f01e8d56a052ff36e219ff36e4191e68c4041e529affff000083c40c509aff'
+            'ff0000ff76f09affff0000e97cf75589e5535152565781ec7c019affff00008946f48956e6baf5018d8642ff'
+            'e8e9fe1e8d9642ff52c746e8e9016a008c5eea9affff000089c18946ec3dffff0f843af7baca018d8642ffe8'
+            'befe511e8d967afe521e8d9642ff521e6801021e8d967afe529affff000083c40c509affff0000b8e215051a'
+            '008946f2b8e21531ff053600897eee8946f01e8d56d2521eff76f231f69affff00008a42d284c00f8409003c'
+            '200f84030046ebeeff76ec8d967afeb903001e89f85299f7f9c642d20083fa027528b825021e501eff76f08d'
+            '56d21e8b76ee52b903001e8b94a60389f85299f7f985d2740ab82902eb08b82802ebd6b82b021e501e683102'
+            '8d967afe1e8346f23e528346ee129affff000083c41c8346f03e50479affff000083ff100f8c66ffff76ec1e'
+            '8d967afe52ff36e219ff36e419833ee619007463ba41021e521e6852021e8d967afe529affff000083c41050'
+            '9affff0000ff76ec9affff00008e46e68b76f426803c007448b80800bf74028cda8b4ee68ec21e918ed80bc9'
+            'f3a6740519c983d9ff1f85c97416ff76e6ff76f49affff0000400146f4ebc2ba2802eb9b8b76f48b46e683c6'
+            '088946ea8976e8ebd9baf5018d8642ffe84dfd1e8d9642ff5266ff76e81e687d021e8d967afe529affff0000'
+            '83c4101e8d967afe526a019affff0000a3f904e990f55589e5535152565783ec04c746f40000c746f2e21531'
+            'ff6b76f43e1eff76f21e8b95a403529affff000030c083c712888418168346f23e88841016ff46f48884fc15'
+            '837ef4107ccfff36ea1930e450506a01a38a039affff0000ff36ea196a016a32666a009affff0000e923f51e'
+            '58905589e51e8ed8565781ecae018b460c3d020173363d0f000f84d4003d02000f852c02baf5018d864cfee8'
+            '82fc1e8d9e4cfe531e8d9edcfe536800029affff00006a009affff0000e97e00770e833e8a03100f857300e8'
+            '38ffeb6e3d00040f8477003d010274e63d13010f85e101ff760e6a019affff0000a18a0385c07c4a3d10007d'
+            '5a89c343891e8a03e8faf8833e8a03107506e841f4e84afcff760e6a01833e8a03107d44b8320050666a009a'
+            'ffff0000ff760e666a00833e8a03100f94c030e4509affff000031c031db89da8d66fa5f5e1f5dca0a008b46'
+            '0aebede8c4fcff760e666a006a01ebd9b8f401ebbaff760e1e8d5eb4539affff00005089c66a108946f49aff'
+            'ff0000509affff0000561e8d5ed4539affff0000566a086a041e8d9e64ff53833ee619000f84fd00bb86021e'
+            '531e6891021e689c021e68a3021e68a8021e8d9e64ff539affff000083c418509affff0000b8e21505360089'
+            '46f6b8e215bfe215052e0031f68946f88d44010faf46d4ff76f46a08050800501e8d9e64ff536bde3e1eff76'
+            'f680bf1016000f849d00bbb8021e531eff76f83b368a030f859200bbc2021e531e571e68c6028d9e64ff1e83'
+            '46f63e538346f83e9affff000083c41c465083c73e9affff000083fe107c998b46d4c1e0040346d4051000a3'
+            'da19833e8a03107530ff76f46a08508d9e64ff1ea1f904533d2000723eff36e219ff36e4191e68da021e539a'
+            'ffff000083c40c509affff0000ff760e1e8d5eb4539affff0000e99dfebb2802e900ffbbbd02e960ff8d5d1a'
+            'e96bff501e6822031e539affff000083c40aebc7ff760e5066ff7608ff76069affff000089d3e969fe5589e5'
+            '5783ec2c8b460cb91a008d7ed28cdaa3e8198ec230c0578ae0d1e9f3ab13c9f3aa5fc746d4ffff6a00c746d6'
+            'ffff6a008b460c68007f8946dc9affff00006a008946e09affff0000c746e84a038946e28c5eea837e0a0075'
+            '0a1e8d56d2529affff00006a426a046a009affff00006a426a046a00a3d2199affff0000ff36d219a3d4199a'
+            'ffff0000ff36d419a3ce198916d0199affff00008b1ece198b3ed019a3ca198916cc1985ff750485db747485'
+            'd2750485c0746ce86df385c074651e684a031e68520368cf00666a006a00685802689001666a00ff760c666a'
+            '009affff000050ff7604a3ea199affff0000ff36ea199affff0000e830fc1e8d56ec52666a006a009affff00'
+            '0085c074321e8d56ec529affff00001e8d56ec529affff0000ebd76a001e685d031e6852036a109affff0000'
+            'b801008d66fe5f5dc20a00ff36e0199affff0000ff36de199affff0000ff36de199affff0000ff36d2199aff'
+            'ff0000ff36d4199affff0000ff36d2199affff0000ff36d4199affff00008b46f0ebb400f7d9f7db83d90003'
+            'c383d1008bd98a0e0905d3e303d3c3009350920bc07402f7e2910bc07404f7e303c858f7e303d1c30bd27816'
+            '0bc97941f7d9f7db83d900e83700f7daf7d883da00c3f7daf7d883da000bc97912f7d9f7db83d900e81a00f7'
+            'd9f7db83d900c3e80f00f7d9f7db83d900f7daf7d883da00c30bc9751a4b7416433bda77098bc88bc22bd2f7'
+            'f391f7f38bda8bd12bc9c33bca721a75103bd8770c2bc38bd82bc92bd2b80100c32bc92bdb9387cac355562b'
+            'f68bee03db13c97211453bca72f577043bd876eff813f64d7820d1d9d1db2bc319caf572f003f64d780cd1e9'
+            'd1db03c313d173f1ebdf03c313d18bd88bca8bc633d25e5dc300eb0203009affff00000bc0750e5033c0ba0f'
+            '00e8fc0158b44ccd218c060005575606535253be213a89361b058c1e1d05268a078804464384c075f589360a'
+            '005b2bc0509affff000057579affff0000fc1e07b9213abfda052bcf32c0f3aab8de11a31705b8ffffa31905'
+            'b430cd21a20205882603059affff0000a204058826050586e0a3060554583bc475120f01e0a90100740ab001'
+            'a20805b003a209051ebf230557b89000509affff0000b82305893e1f058c1e2105b8ff00e8fd00e8bbfce98b'
+            '004f70656e20576174636f6d20432f432b2b31362052756e2d54696d652073797374656d2e20436f70797269'
+            '67687420286329204f70656e20576174636f6d20436f6e7472696275746f727320323030322d323032362e20'
+            '506f7274696f6e7320436f7079726967687420284329205379626173652c20496e632e20313938382d323030'
+            '322e00c3cb00c3c3535289c3833ed805007404ff16d805ff16b405baff00b81000e8a800ff16b405ff16b605'
+            '89d8e996fe5289c2ff16b405ff16b60589d0e986fe5589e5535289c3833f0075078d66fc5a5b5dc31eff171f'
+            'ebf35589e5535289c38b47028b1785c0750485d274df1eff1f1febd95589e5535152565789c11ee881ffbfda'
+            '0589fabbda0589fe88c839fb7316803f02750583c306ebf23a470172f689de8a4701ebef39fe74158d440280'
+            '3c007508e88affc60402ebcbe89bffebf61f8d66f65f5e5a595b5dc35589e55351565789c11ee82aff88d5bf'
+            'da0589fabbda0589fe88c839fb7316803f02750583c306ebf23a470177f689de8a4701ebef39fe741c3a6c01'
+            '7305c60402ebd18d4402803c007505e827ffebeee83bffebe91f8d66f85f5eeb9f00640003016b0d0300a401'
+            '0301780d040021000301ba0d0300a4010301c30d040021000301d00d030028000301f10d0300a4010301060e'
+            '03006b000500370e0100a90b02003e0e0100a90b03014c0e0300ad000301560e040057000301710e03003900'
+            '03017c0e02000f0003018a0e02000f000301960e020012000301a60e020012000301f00e030029000301fc0e'
+            '03002a000301050f03007c000301170f03006c000301250f0300710003012f0f030072000301420f03000100'
+            '0301560f0200b00003015f0f020013000301680f020011000301710f0200130003017a0f020013000301830f'
+            '0200110003018c0f020011000301991002005b000301d81002001e000301df10030005000200f91001009410'
+            '03010a110200030003013c11020031000301200001005000050017020100090202001d020100090203014b02'
+            '02000f0003015402020012000301a2020200ab00030119040300b40003013f0403006f000301740404001d00'
+            '0301ab04040021000301e4040400220003016705030042000301700504003400030180050400330003018d05'
+            '04002d000301a50504001d000301b90504001d000301c005020084000301db05020058000301560604002d00'
+            '03015e0604004500030167060400440003017406030044000301c1060300a4010301df060200590003013107'
+            '0300a4010301d8070300a401030150080300a40103016c080200310003018908020058000301af0802005300'
+            '0301f4080300a40103010e0902005a000301180902005600030138090300a401030141090200560003014909'
+            '0200510003015d090200830003018209020053000301b4090300a4010301bd09020056000301e40902005800'
+            '0301590a0300a4010301670a0200560003019a0a0300a4010301a30a020056000301ab0a020051000301e30a'
+            '02005a000301220b0300a4010301320b0200a6000301620b020058000301920b03007d000301a20b03000a00'
+            '0301e80b02004a000301ef0b0300060003011f0c03000c0003015a0c03000a000301700c03007d000301a40c'
+            '030027000301b10c040057000301b70c04002d000301c20c04005d000301f60c0300a4010301ff0c04002100'
+            '000000000500000000000000000000005265676973746572732c203136206269747300526567697374657273'
+            '203136004d495053005265676973746572732c203332206269747300526567697374657273203332004d656d'
+            '6f72792c2034204b42004d656d6f72792034204b42004d656d6f72792c206f766572203634204b42004d656d'
+            '6f7279203634204b420046617220706f696e7465727320284c455329004c4553004661722063616c6c730043'
+            '6f64652c203332204b4200436f6465203332204b4200436f70792c2032204b4220626c6f636b7300436f7079'
+            '2032204b42004d422f7300436f70792c20323536204b4200436f707920323536204b42005369657665202863'
+            '6f6d70696c6564204329005369657665002f7300466c6f6174696e6720706f696e7400465055004d464c4f50'
+            '53004150492063616c6c73004d657373616765732073656e74004d6573736167657300426f78657320313030'
+            '78383000426f7865730054657874732c203139206c657474657273005465787473004269746d617073203130'
+            '30783830004269746d6170730054686520717569636b2062726f776e20666f78006e6f2046505500256c7520'
+            '00256c752e253032752000256c752e2575004f5753504545442e54585400252d323273253136732531307325'
+            '38730d0a00434f4d4d414e442e434f4d004f5753504545442e42415400404543484f204f46460d0a4a49544d'
+            '4f4445203e3e2025730d0a4a49544d4f44450d0a000d0a000020004543484f20002573252d31327325387325'
+            '357325730020326e643a206d69737365732f75732e0025732032206d732b3a202575206f6620323030302c20'
+            '6d6178202575206d730d0a00434f4d535045433d002573202f4320257300206d69737365732f757300617320'
+            '6120333836445800526573756c74005465737400252d3232732531367325313473257300204d487a00202020'
+            '20002e2e2e00252d323273253136732531307325732531307300446f6e653a204f5753504545442e5458542e'
+            '2053706163653a206f6e6365206d6f72652e2032206d732b3a202575206f6620323030302063616c6c732c20'
+            '6d6178202575206d7300446f6e653a204f5753504545442e5458542e204e6f20636f6e736f6c653a20657272'
+            '6f72202575004f775370656564005370656564207465737400353530204b42206f66206d656d6f7279206172'
+            '65206e6565646564000001d831c629f325ff7f79004789c2d1e7ffff000000000000f03f2b8716d9cef7ef3f'
+            'fca9f1d24d62503f100023003000f000200300000000fc080000350048003000200120030000000060090000'
+            '5500620030006401bc0200000000b80b00006e00810030009401f40100000000980800008e00a1003000c901'
+            'f4010000000070170000a500a50030000a0258020000000060220000af00bb003000c20200400000000000c0'
+            '0000c600d800e200de0202000000010016100000e700f400e200340300010000010028000800000113011901'
+            '8a03010000000200000000001c012b012f01de03c80000000000000000003601360119010a04010000000200'
+            '0000000040014e0119012704010000000200000000005701640119014504010000000200000000006a017c01'
+            '1901820401000000020000000000820191011901b1040100000002000000000032206d7320616e64206d6f72'
+            '653a202575206f6620323030302063616c6c732c20746865206c6f6e67657374202575206d730d0a00210000'
+            'ffff00000000000000000000000c000000000000000000000000000000000000000000000000000000000000'
             '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
             '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
             '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
-            '0000000000000000000000000000000000000000000000000000db0fdb0f0000000000000000000000000000'
-            '0000000000000000000000000000000000000000'
+            '0000000000000000e111e1110000000000000000000000000000000000000000000000000000000000000000'
+            '0000'
         )),
 }
 

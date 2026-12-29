@@ -260,7 +260,9 @@ static void store(uint16_t at)  /* MOV WORD [at], imm16: the caller adds the wor
  * data; the last ones are special. Behind them the stack of ring 0 and the
  * TSS: half of the programs run in ring 3, most of these without the I/O
  * privilege, and the TSS allows them half of the ports. */
-#define TABLES 0x80000u         /* (above all that is in conventional memory) */
+static uint32_t tables = 0x80000u;      /* (above all that is in conventional memory) */
+#define TABLES tables
+#define UPPER_TABLES 0xE8000u           /* half of the runs have them there, as with DOS=UMB, and segments below them */
 #define RING0_STACK SELECTORS
 #define TSS (SELECTORS + 1u)
 #define TSS_AT (TABLES + 0x1000u)
@@ -324,6 +326,9 @@ static void descriptors(void)
         uint32_t base = below(2) ? below(0x30000) : 0x110000u + below(0xA0000);
 #if FAST16_JIT                          /* (traces are there without code in data segments, as a rule) */
         if (below(12)) base = (k < FIRST_DATA ? 0u : 0x50000u) + (below(2) ? below(0x20000) : 0x110000u + below(0x20000));
+#endif
+#if !EMULATE_LTEMS
+        if (TABLES == UPPER_TABLES && !below(6)) base = 0xC0000u + below(0x18000);
 #endif
         if (k < FIRST_DATA && k & 1) base = segment_at[k - 1];
         if (k == 1) base = 0x1F0000;
@@ -1694,6 +1699,9 @@ int main(int argc, char **argv)
 #ifdef PROTECTED
     a20_enabled = 1;
     cpu->fpu = fpu_new();
+#ifdef NO_PAGING
+    if (seed / 10000000u & 1u) tables = UPPER_TABLES;
+#endif
     x87_bytes = malloc_usable_size(cpu->fpu);
     if (x87_bytes > sizeof(x87_start)) return 2;
     fpu_exec1(cpu->fpu, cpu, 3, 4, 3);              /* FNINIT */
