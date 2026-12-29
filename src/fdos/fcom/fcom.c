@@ -1105,7 +1105,7 @@ static int set_find_dta(CPU *cpu, UWORD command_psp)
   CPU_DX = FCOM_WORK_OFFSET + (UWORD)offsetof(struct fcom_guest_layout, find);
   CPU_AH = 0x1a;
   fcom_intcall(cpu, command_psp, 0x21, "FCOM set find DTA");
-  return int21_failed(cpu) ? -(int)CPU_AX : 0;
+  return 0;     /* no error, and CF is that of the call before */
 }
 
 static int dos_find_first_attr(CPU *cpu, UWORD command_psp,
@@ -5496,13 +5496,15 @@ static void fcom_copy_error1(CPU *cpu, UWORD command_psp,
   dos_puts(cpu, command_psp, g, "\r\n");
 }
 
-static char *fcom_copy_scan_token(char **cursor, int *plus)
+/* The next argument, ended in place; plus: a '+' joins it to the last one.
+ * joined, 0 at first, is for the '+' that the end of an argument replaces. */
+static char *fcom_copy_scan_token(char **cursor, int *plus, int *joined)
 {
   char *p = skip_space(*cursor);
   char *start;
-  char *dst;
 
-  *plus = 0;
+  *plus = *joined;
+  *joined = 0;
 
   while (*p == '+') {
     *plus = 1;
@@ -5515,29 +5517,19 @@ static char *fcom_copy_scan_token(char **cursor, int *plus)
     return NULL;
   }
 
-  start = p;
-  dst = p;
-
   if (*p == '"') {
-    ++p;
-    start = dst = p;
+    start = ++p;
     while (*p != '\0' && *p != '"')
-      *dst++ = *p++;
-    if (*p == '"')
       ++p;
   } else {
+    start = p;
     while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '+')
-      *dst++ = *p++;
-  }
-
-  *dst = '\0';
-
-  p = skip_space(p);
-  if (*p == '+') {
-    *plus = 1;
-    while (*p == '+')
       ++p;
+    *joined = *p == '+';
   }
+
+  if (*p != '\0')
+    *p++ = '\0';
 
   *cursor = p;
   return start;
@@ -5633,12 +5625,13 @@ static int fcom_copy_count_items(char *line, unsigned *items,
   char *cursor = line;
   char *arg;
   int plus;
+  int joined = 0;
   int previous = 0;
 
   *items = 0;
   *groups = 0;
 
-  while ((arg = fcom_copy_scan_token(&cursor, &plus)) != NULL) {
+  while ((arg = fcom_copy_scan_token(&cursor, &plus, &joined)) != NULL) {
     if ((arg[0] == '/' || arg[0] == '-') && arg[1] != '\0')
       continue;
 
@@ -5664,13 +5657,14 @@ static int fcom_copy_parse_items(CPU *cpu, UWORD command_psp,
   char *cursor = line;
   char *arg;
   int plus;
+  int joined = 0;
   int flags = parse->opt_a
       ? FCOM_COPY_ASCII
       : (parse->opt_b ? FCOM_COPY_BINARY : 0);
   unsigned group = 0;
   unsigned index = 0;
 
-  while ((arg = fcom_copy_scan_token(&cursor, &plus)) != NULL) {
+  while ((arg = fcom_copy_scan_token(&cursor, &plus, &joined)) != NULL) {
     if (fcom_copy_option(arg, parse, &flags)) {
       if (index != 0)
         parse->items[index - 1].flags = (UBYTE)flags;
@@ -5708,6 +5702,30 @@ static int fcom_copy_source_exists(CPU *cpu, UWORD command_psp,
     return 0;
   fcom_close(cpu, command_psp, (UWORD)handle);
   return 1;
+}
+
+/* Is the target one of the sources, by whatever name? */
+static __attribute__((noinline)) int fcom_copy_to_itself(
+    CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
+    const struct fcom_copy_parse *parse, unsigned first, unsigned last,
+    const char *base)
+{
+  char target[128];
+  char source[128];
+  unsigned i;
+
+  strcpy(source, g.path2());
+  if (!fcom_truepath(cpu, command_psp, g, source, target, sizeof(target)))
+    return 0;
+
+  for (i = first; i <= last; ++i) {
+    if (fcom_copy_destination(source, sizeof(source),
+                              parse->items[i].name, base, 0) &&
+        fcom_truepath(cpu, command_psp, g, source, source, sizeof(source)) &&
+        strcasecmp(source, target) == 0)
+      return 1;
+  }
+  return 0;
 }
 
 static int fcom_copy_group(CPU *cpu, UWORD command_psp,
@@ -5789,15 +5807,13 @@ static int fcom_copy_group(CPU *cpu, UWORD command_psp,
       return 0;
     }
 
-    for (i = first; i <= last; ++i) {
-      if (strcasecmp(parse->items[i].name, g.path2()) == 0) {
-        fcom_copy_error1(cpu, command_psp, g,
-                         "Cannot copy '", g.path2());
-        dos_puts(cpu, command_psp, g, "' to itself\r\n");
-        if (wildcard)
-          restore_default_dta(cpu, command_psp);
-        return 0;
-      }
+    if (fcom_copy_to_itself(cpu, command_psp, g, parse, first, last, base)) {
+      dos_puts(cpu, command_psp, g, "Cannot copy '");
+      dos_puts(cpu, command_psp, g, g.path2());
+      dos_puts(cpu, command_psp, g, "' to itself\r\n");
+      if (wildcard)
+        restore_default_dta(cpu, command_psp);
+      return 0;
     }
 
     confirmation = parse->opt_y
@@ -5831,17 +5847,9 @@ static int fcom_copy_group(CPU *cpu, UWORD command_psp,
       int input;
       int ascii = (parse->items[i].flags & FCOM_COPY_ASCII) != 0;
 
-      if (i == first) {
-        if (strlen(source_name) >= sizeof(source_path)) {
-          fcom_close(cpu, command_psp, (UWORD)output);
-          if (wildcard)
-            restore_default_dta(cpu, command_psp);
-          return 0;
-        }
-        strcpy(source_path, source_name);
-      } else if (!fcom_copy_build_match(
-                     source_path, sizeof(source_path),
-                     parse->items[i].name, base)) {
+      /* a mask here is one for the name that the first source matched */
+      if (!fcom_copy_destination(source_path, sizeof(source_path),
+                                 parse->items[i].name, base, 0)) {
         fcom_close(cpu, command_psp, (UWORD)output);
         if (wildcard)
           restore_default_dta(cpu, command_psp);
