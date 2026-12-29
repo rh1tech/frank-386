@@ -5,7 +5,7 @@
 #   -b, --board      Board variant: M1, M2, PC, Z2, C2 (default: M2)
 #   -a, --audio      Audio output: I2S, PWM (default: PWM; PC is always PWM)
 #   -p, --psram      PSRAM speed in MHz (default: 133)
-#   -c, --cpu        CPU speed in MHz: 378 (default), 504
+#   -c, --cpu        CPU speed in MHz: 504 (default), 378
 #   --vga            Force VGA output (instead of HDMI)
 #   --usb-hid        Enable USB HID keyboard (disables USB CDC)
 #   --debug          Enable debug output
@@ -17,11 +17,11 @@
 #   -378, -504            CPU speed in MHz
 #   -i2s, -pwm            Audio output type
 
-# Defaults (378/133 for stable overclocked operation)
+# Defaults (504/133: many TVs take no HDMI from 378 MHz)
 BOARD="M2"
 AUDIO="PWM"
 PSRAM="133"
-CPU="378"
+CPU="504"
 USB_HID="OFF"
 HDMI="OFF"
 VGA="OFF"

@@ -213,7 +213,7 @@ Manage disk images without restarting:
 git clone https://github.com/rh1tech/frank-386.git
 cd frank-386
 
-# Build with default settings (M2 board, 378MHz, PS/2 keyboard)
+# Build with default settings (M2 board, 504MHz, PS/2 keyboard)
 ./build.sh
 
 # Build for M1 board
@@ -231,7 +231,7 @@ cd frank-386
 | Option | Description |
 |--------|-------------|
 | `-b, --board <M1\|M2\|PC\|Z2>` | Board variant (default: M2) |
-| `-c, --cpu <MHz>` | CPU speed: 378 (default), 504 |
+| `-c, --cpu <MHz>` | CPU speed: 504 (default), 378 |
 | `-p, --psram <MHz>` | PSRAM speed: 133 (default), 166 |
 | `--usb-hid` | Enable USB keyboard (disables USB serial) |
 | `--hdmi` | Force HDMI output |
@@ -247,7 +247,7 @@ cd frank-386
 | `-DBOARD=M2` | Use M2 GPIO layout (default) |
 | `-DBOARD=PC` | Use Olimex PICO-PC layout |
 | `-DBOARD=Z2` | Use Waveshare RP2350-PiZero layout |
-| `-DCPU_SPEED=378` | CPU clock in MHz (378, 504) |
+| `-DCPU_SPEED=504` | CPU clock in MHz (504, 378) |
 | `-DPSRAM_SPEED=133` | PSRAM clock in MHz (133, 166) |
 | `-DUSB_HID_ENABLED=ON` | Enable USB keyboard (disables USB serial) |
 | `-DDEBUG_ENABLED=ON` | Enable verbose debug logging |

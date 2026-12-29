@@ -10,7 +10,7 @@
 # Output format: frank-386_<board>_<version>.uf2
 #
 # Release configuration:
-#   - CPU: 378 MHz (stable overclock)
+#   - CPU: 504 MHz (many TVs take no HDMI from 378 MHz)
 #   - PSRAM: 133 MHz
 #   - USB HID: Enabled (keyboard support)
 #   - Debug: Disabled (no logs)
@@ -99,7 +99,7 @@ mkdir -p "$RELEASE_DIR"
 
 # Configuration
 BOARDS=("M1" "M2" "PC" "Z2" "C2")
-CPU_SPEED="378"    # Stable overclock for releases
+CPU_SPEED="504"    # many TVs take no HDMI from 378 MHz
 PSRAM_SPEED="133"  # Stable PSRAM speed for releases
 
 TOTAL_BUILDS=${#BOARDS[@]}
