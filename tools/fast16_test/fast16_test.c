@@ -1786,11 +1786,9 @@ int main(int argc, char **argv)
     for (unsigned v = 0; v < 256; ++v) { const uint32_t e = 0xF0000500u; memcpy(ram + 4 * v, &e, 4); }
     ram[0xF0500] = 0x90; ram[0xF0501] = 0xF4;
 #ifndef PROTECTED
-    for (unsigned v = 0; v < 256; ++v) {        /* or a call of a handler, and back */
-        const uint8_t stub[3] = {0x0F, 0xFF, (uint8_t)v};
+    for (unsigned v = 1; v < 256; v += 2) {     /* or a call of a handler, and back */
         const uint32_t e = 0xF000C700u + 3u * v;
-        memcpy(ram + 0xFC700u + 3u * v, stub, 3);
-        if (v & 1u) memcpy(ram + 4 * v, &e, 4);
+        memcpy(ram + 4 * v, &e, 4);
     }
 #endif
 #ifdef PROTECTED
@@ -1809,6 +1807,12 @@ int main(int argc, char **argv)
 #endif
     unsigned ran = 0, failed = 0;
     for (unsigned k = 0; k < n && failed < 5; ++k) {
+#ifndef PROTECTED
+        /* The program before may have written there. XRIP reads the number of the
+         * handler from the stub, fast16 takes it from the address. */
+        for (unsigned v = 0; v < 256; ++v)
+            memcpy(ram + 0xFC700u + 3u * v, (const uint8_t[]){ 0x0F, 0xFF, (uint8_t)v }, 3);
+#endif
         const int r = program(seed + k);
         ran += r > 0; failed += r < 0;
     }
