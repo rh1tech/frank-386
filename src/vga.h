@@ -337,11 +337,12 @@ uint32_t vga_planes_run(uint32_t at, const uint8_t *from, uint32_t value, uint32
 /* REP MOVSB from there to there */
 uint32_t vga_planes_move(uint32_t to, uint32_t from, uint32_t n);
 #endif
+#endif
+
 /* n cells of text at A0000 + to: those of A0000 + from (from is not between),
  * or this one n times (from: VGA_TEXT_FILL; low byte: the character). False, and
  * nothing done, in any mode but text: then it goes byte by byte. */
 #define VGA_TEXT_FILL 0xFFFFFFFFu
 bool vga_text_row(VGAState *s, uint32_t to, uint32_t from, uint16_t cell, uint32_t n);
-#endif
 
 #endif /* VGA_H */
