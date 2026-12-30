@@ -220,12 +220,6 @@ In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager hig
 
 This version was made and tried on M2, mostly without paging. For M1, PC, Z2 and C2, and for the `emm` files, there are no reports yet; in an emulator of the RP2350 all of them start to the DOS prompt. Video by HSTX is new on PC and C2; for the RP2350pc it follows the schematic of Olimex.
 
-### Batch files in the shell
-
-- [ ] `FOR %%F IN (A B C)` takes only the first item (`src/fdos/fcom/fcom.c:9398`), and `FOR %%F IN (*.TXT)` loses its place when its command looks for files itself, as `COPY` and `IF EXIST` do: both use `g.find()` (`src/fdos/fcom/fcom.c:9243`).
-- [ ] After `CALL X.BAT > FILE` the output goes on into the file: the lines of `X.BAT` overwrite the place where the shell keeps the screen's handle (`src/fdos/fcom/fcom.c:10197`). Redirect the single commands.
-- [ ] `%1` to `%9` are lost after a `REN` in the same batch file, which uses their buffer (`src/fdos/fcom/fcom.c:4192`). `SET NAME=%1` before it helps.
-
 ### Olimex RP2350pc
 
 - [ ] A picture in the files without `HSTX`: the PIO driver writes six data pins in a row (`drivers/hdmi/hdmi.c:1662`), and here the clock is between them (GPIO14 and 15).

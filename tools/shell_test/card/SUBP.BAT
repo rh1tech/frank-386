@@ -1,0 +1,3 @@
+@ECHO OFF
+TYPE D1\A1.TXT|SET /P Y=
+ECHO left

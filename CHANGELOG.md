@@ -2,7 +2,28 @@
 
 Versions with a release have their date and a link. The numbers between them were given to builds for tests.
 
-## v1.47
+## v1.48
+
+The command shell:
+
+- `FOR %%F IN (A B C) DO` runs for each item, not only for the first one. The items may be separated by `,`, `;` and `=`, too, as in COMMAND.COM.
+- `FOR %%F IN (*.TXT) DO` keeps its place when the command looks for files itself (`COPY`, `IF EXIST`, a `FOR` in a called batch file). For a pattern with a path, as `D1\*.TXT`, the variable has the path: `D1\A.TXT`. Directories and hidden files are left out.
+- After `CALL X.BAT > FILE` the output goes back to the screen.
+- `REN` leaves `%0` to `%9` alone.
+- `CALL X.BAT | COMMAND` works when `X.BAT` has a pipe of its own.
+- `SET /E NAME=COMMAND` sets the variable it was asked for.
+- `SHIFT` moves `%1` to `%0`, too.
+- What the shell prints does not end at a `$`, as the list of `ALIAS` did.
+
+Only in the files without `p` after the board (guest RAM with paging):
+
+- `REN` gives the file the name that was asked for. In v1.47 the file got the name of the `REN` before, and the first one that of the last command.
+- `DIR NAME` for a directory shows it; in v1.47 it said `File not found`.
+- `WHICH` looks in each directory of `PATH`, and `DEL *.*` asks about the right directory.
+
+## v1.47 (2026-12-30)
+
+[Release](https://github.com/DnCraptor/murm386/releases/tag/v.1.47)
 
 Everything since v.1.38; v1.39 to v1.46 were not released.
 

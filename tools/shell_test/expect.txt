@@ -1,0 +1,65 @@
+1 list
+item A
+item B
+item C
+2 delimiters
+item A
+item B
+item C
+item D
+item E
+3 pattern with IF EXIST and COPY
+found D1\A1.TXT
+found D1\A2.TXT
+found D1\A3.TXT
+copied A1.TXT
+copied A2.TXT
+copied A3.TXT
+4 mixed
+item one
+item A1.TXT
+item A2.TXT
+item A3.TXT
+item two
+5 nested
+1a
+1b
+2a
+2b
+1x
+1y
+2x
+2y
+A1.TXTx
+A1.TXTy
+A2.TXTx
+A2.TXTy
+A3.TXTx
+A3.TXTy
+6 CALL and redirection
+sub p1 p2
+sub line
+sub end
+by IF
+by FOR A
+by FOR B
+7 REN
+after REN T one two
+file B1.DAT
+file C2.DAT
+file C3.DAT
+8 pipe
+[text of A1.TXT] [left]
+9 SET /E
+[value]
+quoted A B
+quoted C
+10 GOTO
+end
+11 WHICH and DEL
+TOOL	C:\D1\TOOL.BAT
+All files in 'D2' will be deleted!
+Are you sure (Y/N)? Y
+
+D2\A1.NEW
+last

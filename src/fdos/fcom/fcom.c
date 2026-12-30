@@ -602,14 +602,21 @@ static void dos_puts(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
                      const char *s)
 {
   size_t n = strlen(s);
-  if (n >= decltype(g.text())::size())
-    n = decltype(g.text())::size() - 1;
-  memcpy(g.text(), s, n);
-  g.text()[n++] = '$';
-  SET_DS(command_psp);
-  CPU_DX = FCOM_WORK_OFFSET + (UWORD)offsetof(struct fcom_guest_layout, text);
-  CPU_AH = 0x09;
-  fcom_intcall(cpu, command_psp, 0x21, "FCOM output");
+
+  /* Not with AH=09h: the text may have a "$" in it (PROMPT=$P$G, WIN$.EXE). */
+  while (n != 0) {
+    size_t part = n < decltype(g.text())::size()
+        ? n : decltype(g.text())::size();
+
+    memcpy(g.text(), s, part);
+    if (fcom_write(cpu, command_psp,
+                   FCOM_WORK_OFFSET +
+                     (UWORD)offsetof(struct fcom_guest_layout, text),
+                   (UWORD)part) < 0)
+      break;
+    s += part;
+    n -= part;
+  }
 }
 
 static unsigned fcom_readline(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g)
@@ -1225,23 +1232,14 @@ static int fcom_parse_dir_attr(char *p, struct fcom_dir_options *options)
   return 1;
 }
 
-static int fcom_parse_dir_options(const fcom_guest_ref &g, const char *args,
+/* The pattern stays where it is in the line. */
+static int fcom_parse_dir_options(char *line,
                                   struct fcom_dir_options *options)
 {
-  char *cursor;
+  char *cursor = line;
   char *arg;
 
   memset(options, 0, sizeof(*options));
-
-  if (strlen(args) >= decltype(g.redirect_command())::size())
-    return 0;
-
-  strcpy(g.redirect_command(), args);
-  /* Keep the pageable buffer proxy alive while the parser retains a pointer
-   * into its scoped host view.  A temporary g.redirect_command() would be
-   * destroyed at the end of the assignment expression. */
-  auto redirect_command = g.redirect_command();
-  cursor = redirect_command;
 
   while ((arg = fcom_dir_next_argument(&cursor)) != NULL) {
     if ((arg[0] == '/' || arg[0] == '-') && arg[1] != '\0') {
@@ -1389,11 +1387,19 @@ static void __hfa_func(builtin_dir)(CPU *cpu, UWORD command_psp,
   struct fcom_dir_options options;
   unsigned displayed_lines = 0;
   unsigned wide_column = 0;
+  int valid = strlen(args) < decltype(g.redirect_command())::size();
   int rc;
 
-  if (!fcom_parse_dir_options(g, args, &options) ||
-      !fcom_dir_pattern(cpu, command_psp, g, options.pattern,
-                        g.path2(), decltype(g.path2())::size())) {
+  if (valid) {
+    /* With paging this is a copy, and options.pattern points into it. */
+    auto line = g.redirect_command();
+
+    strcpy(line, args);
+    valid = fcom_parse_dir_options(line, &options) &&
+            fcom_dir_pattern(cpu, command_psp, g, options.pattern,
+                             g.path2(), decltype(g.path2())::size());
+  }
+  if (!valid) {
     dos_puts(cpu, command_psp, g, "Invalid DIR parameter.\r\n");
     return;
   }
@@ -2211,6 +2217,12 @@ static int fcom_set_delete_temp(CPU *cpu, UWORD command_psp,
   return !int21_failed(cpu);
 }
 
+static void fcom_set_temp_name(UWORD command_psp, const fcom_guest_ref &g)
+{
+  snprintf(g.pipe_temp(), decltype(g.pipe_temp())::size(),
+           "FC%04X.$$$", command_psp);
+}
+
 static int fcom_set_execute(CPU *cpu, UWORD command_psp,
                             const fcom_guest_ref &g,
                             const char *command,
@@ -2218,13 +2230,13 @@ static int fcom_set_execute(CPU *cpu, UWORD command_psp,
 {
   int handle;
   int count;
+  int stopped;
   size_t command_len;
   const uint32_t io = fcom_guest_linear(
       command_psp,
       FCOM_WORK_OFFSET + (UWORD)offsetof(struct fcom_guest_layout, io));
 
-  snprintf(g.pipe_temp(), decltype(g.pipe_temp())::size(),
-           "FC%04X.$$$", command_psp);
+  fcom_set_temp_name(command_psp, g);
   (void)fcom_set_delete_temp(cpu, command_psp, g);
 
   command_len = strlen(command);
@@ -2235,7 +2247,9 @@ static int fcom_set_execute(CPU *cpu, UWORD command_psp,
   g.for_command()[command_len++] = '>';
   strcpy(g.for_command() + command_len, g.pipe_temp());
 
-  if (execute_command_line(cpu, command_psp, g, g.for_command()) < 0) {
+  stopped = execute_command_line(cpu, command_psp, g, g.for_command()) < 0;
+  fcom_set_temp_name(command_psp, g);    /* a pipe has its file's name there */
+  if (stopped) {
     (void)fcom_set_delete_temp(cpu, command_psp, g);
     return 0;
   }
@@ -2413,8 +2427,16 @@ static void __hfa_func(builtin_set)(CPU *cpu, UWORD command_psp,
   }
 
   if (opt_execute) {
-    if (!fcom_set_execute(cpu, command_psp, g, value,
-                           value_buffer, sizeof(value_buffer)))
+    /* The command comes into the keyboard buffer, where the name is. */
+    char *name = strdup(assignment);
+    int done = name != NULL &&
+               fcom_set_execute(cpu, command_psp, g, value,
+                                value_buffer, sizeof(value_buffer));
+
+    if (done)
+      strcpy(assignment, name);
+    free(name);
+    if (!done)
       return;
     value = value_buffer;
   }
@@ -3939,9 +3961,11 @@ static void __hfa_func(builtin_del)(CPU *cpu, UWORD command_psp,
 
     if (!options.prompt &&
         fcom_del_is_all_pattern(g.batch_arg())) {
+      /* Not in one expression: g.path2() is written at the end of it. */
       if (!fcom_del_directory_text(g.path2(), decltype(g.path2())::size(),
-                                   g.batch_arg()) ||
-          !fcom_del_confirm_all(cpu, command_psp, g, g.path2()))
+                                   g.batch_arg()))
+        return;
+      if (!fcom_del_confirm_all(cpu, command_psp, g, g.path2()))
         return;
     }
 
@@ -4182,21 +4206,12 @@ static void __hfa_func(builtin_rename)(CPU *cpu, UWORD command_psp,
     return;
   }
 
-  if (strlen(source) >= decltype(g.batch_name())::size() ||
-      strlen(destination) >= decltype(g.batch_args())::size()) {
-    dos_puts(cpu, command_psp, g, "Filename too long.\r\n");
-    return;
-  }
-
-  strcpy(g.batch_name(), source);
-  strcpy(g.batch_args(), destination);
-
   memset(&g.find(), 0, sizeof(dmatch));
   if (set_find_dta(cpu, command_psp) < 0)
     return;
 
   rc = dos_find_first_attr(cpu, command_psp, g,
-                           g.batch_name(), 0x37);
+                           source, 0x37);
   if (rc < 0) {
     restore_default_dta(cpu, command_psp);
     dos_puts(cpu, command_psp, g, "File not found.\r\n");
@@ -4206,15 +4221,19 @@ static void __hfa_func(builtin_rename)(CPU *cpu, UWORD command_psp,
   do {
     if (strcmp(g.find()->dm_name, ".") != 0 &&
         strcmp(g.find()->dm_name, "..") != 0) {
-      if (!fcom_rename_apply_mask(
-              g.program(), decltype(g.program())::size(),
-              g.find()->dm_name, g.batch_args()) ||
-          !fcom_rename_build_path(
-              g.batch_arg(), decltype(g.batch_arg())::size(),
-              g.batch_name(), g.find()->dm_name) ||
-          !fcom_rename_build_path(
-              g.path2(), decltype(g.path2())::size(),
-              g.batch_name(), g.program())) {
+      /* A full expression each: with paging what one of them writes comes
+         to the guest at its end, and the last one reads the first one's. */
+      int ok = fcom_rename_apply_mask(
+          g.program(), decltype(g.program())::size(),
+          g.find()->dm_name, destination);
+
+      ok = ok && fcom_rename_build_path(
+          g.batch_arg(), decltype(g.batch_arg())::size(),
+          source, g.find()->dm_name);
+      ok = ok && fcom_rename_build_path(
+          g.path2(), decltype(g.path2())::size(),
+          source, g.program());
+      if (!ok) {
         restore_default_dta(cpu, command_psp);
         dos_puts(cpu, command_psp, g, "Filename too long.\r\n");
         return;
@@ -4940,9 +4959,12 @@ static int fcom_find_which(CPU *cpu, UWORD command_psp,
            (dir[len - 1] == ' ' || dir[len - 1] == '\t'))
       --len;
 
-    if (len != 0 &&
+    /* Not in one expression: g.text() is written at the end of it. */
+    int candidate = len != 0 &&
         make_path_candidate(g.text(), decltype(g.text())::size(),
-                            dir, len, name) &&
+                            dir, len, name);
+
+    if (candidate &&
         fcom_try_which_candidate(cpu, command_psp, g,
                                  g.text(), result, result_size)) {
       free(path_storage);
@@ -7068,12 +7090,11 @@ __hfa_func(fcom_net_recover)(CPU *cpu, UWORD command_psp, const fcom_guest_ref &
 static int __hfa_func(builtin_net)(CPU *cpu, UWORD command_psp,
                                    const fcom_guest_ref &g, char *args)
 {
-  const char *name = g.filename();
-  const int wifi = command_is(name, "WIFI");
-  const int ping = command_is(name, "PING");
-  const int web = command_is(name, "WEB");
+  const int wifi = command_is(g.filename(), "WIFI");
+  const int ping = command_is(g.filename(), "PING");
+  const int web = command_is(g.filename(), "WEB");
 
-  if (!wifi && !ping && !web && !command_is(name, "WGET"))
+  if (!wifi && !ping && !web && !command_is(g.filename(), "WGET"))
     return 0;
 
   fcom_net_context context = { cpu, command_psp, &g };
@@ -8511,7 +8532,11 @@ static int expand_batch_parameters_guest(UWORD command_psp)
       UBYTE code = fcom_guest_read8(src + 1u);
 
       if (code == '0') {
-        value = name;
+        /* SHIFT moves %1 to %0, too. */
+        value = fcom_gread8(command_psp,
+                            offsetof(struct fcom_guest_layout,
+                                     batch_shiftlevel)) == 0
+            ? name : batch_argument_at_guest(command_psp, 0u - 1u);
       } else if (code >= '1' && code <= '9') {
         value = batch_argument_at_guest(command_psp,
                                         (unsigned)(code - '1'));
@@ -9227,13 +9252,40 @@ static int for_pattern_has_wildcards(const char *s)
   return strchr(s, '*') != NULL || strchr(s, '?') != NULL;
 }
 
+/*
+ * What a FOR needs until its last item. Its line comes in the keyboard
+ * buffer and a found file in g.find(), and the commands that it runs use
+ * both, a batch file with a FOR of its own among them. In the heap, for the
+ * native stack is what the programs below it live on.
+ */
+struct fcom_for_state {
+  dmatch find;
+  char line[FCOM_LINE_MAX + 1];
+};
+
+/* COMMAND.COM: what parts the items is what parts the arguments of a line. */
+static int for_is_delimiter(char c)
+{
+  return c == ' ' || c == '\t' || c == ',' || c == ';' || c == '=';
+}
+
+/* The variable is the name, with the path of the pattern it was found by. */
 static int execute_for_value(CPU *cpu, UWORD command_psp,
                              const fcom_guest_ref &g,
-                             char variable, const char *value,
-                             const char *command)
+                             char variable, const char *path, size_t path_len,
+                             const char *name, const char *command)
 {
-  strncpy(g.for_item(), value, decltype(g.for_item())::size() - 1);
-  g.for_item()[decltype(g.for_item())::size() - 1] = '\0';
+  {
+    auto item = g.for_item();
+    size_t name_len = strlen(name);
+
+    if (path_len + name_len >= decltype(g.for_item())::size()) {
+      dos_puts(cpu, command_psp, g, "Filename too long.\r\n");
+      return 0;
+    }
+    memcpy(item, path, path_len);
+    memcpy(item + path_len, name, name_len + 1);
+  }
 
   expand_for_variable(command, variable, g.for_item(),
                       g.for_command(), decltype(g.for_command())::size());
@@ -9242,50 +9294,52 @@ static int execute_for_value(CPU *cpu, UWORD command_psp,
 
 static int execute_for_pattern(CPU *cpu, UWORD command_psp,
                                const fcom_guest_ref &g,
+                               struct fcom_for_state *state,
                                char variable, const char *pattern,
                                const char *command)
 {
+  size_t path_len = strlen(pattern);
   int rc;
+
+  while (path_len != 0 && strchr("\\/:", pattern[path_len - 1]) == NULL)
+    --path_len;
 
   memset(&g.find(), 0, sizeof(dmatch));
   if (set_find_dta(cpu, command_psp) < 0)
     return 0;
 
-  rc = dos_find_first(cpu, command_psp, g, pattern);
-  if (rc < 0) {
-    restore_default_dta(cpu, command_psp);
-    return 0;
-  }
-
-  do {
+  /* COMMAND.COM: no hidden files and no directories, "." and ".." among them. */
+  rc = dos_find_first_attr(cpu, command_psp, g, pattern, 0);
+  while (rc >= 0) {
     /* batch.c:406 chkCBreak(BREAK_FORCMD) - see execute_for() */
-    if (fcom_chk_cbreak(cpu, command_psp, g, BREAK_FORCMD)) {
-      restore_default_dta(cpu, command_psp);
-      return 0;
-    }
+    if (fcom_chk_cbreak(cpu, command_psp, g, BREAK_FORCMD))
+      break;
 
-    if (execute_for_value(cpu, command_psp, g, variable,
-                          g.find()->dm_name, command) < 0) {
+    memcpy(&state->find, &g.find(), sizeof(dmatch));
+    if (execute_for_value(cpu, command_psp, g, variable, pattern, path_len,
+                          state->find.dm_name, command) < 0) {
       restore_default_dta(cpu, command_psp);
       return -1;
     }
 
+    memcpy(&g.find(), &state->find, sizeof(dmatch));
     if (set_find_dta(cpu, command_psp) < 0) {
       restore_default_dta(cpu, command_psp);
       return -1;
     }
 
     rc = dos_find_next(cpu, command_psp);
-  } while (rc == 0);
+  }
 
   restore_default_dta(cpu, command_psp);
   return 0;
 }
 
-static int execute_for(CPU *cpu, UWORD command_psp,
-                       const fcom_guest_ref &g, char *args)
+static int execute_for_line(CPU *cpu, UWORD command_psp,
+                            const fcom_guest_ref &g,
+                            struct fcom_for_state *state)
 {
-  char *p = skip_space(args);
+  char *p = skip_space(state->line);
   char variable;
   char *list_start;
   char *list_end;
@@ -9366,13 +9420,12 @@ static int execute_for(CPU *cpu, UWORD command_psp,
   }
 
   p = list_start;
-  while (*p != '\0') {
+  for (;;) {
     char *item;
-    char *end;
-    int quoted = 0;
     int rc;
 
-    p = skip_space(p);
+    while (for_is_delimiter(*p))
+      ++p;
     if (*p == '\0')
       break;
 
@@ -9381,38 +9434,48 @@ static int execute_for(CPU *cpu, UWORD command_psp,
       return 0;
 
     if (*p == '"') {
-      quoted = 1;
       item = ++p;
       while (*p != '\0' && *p != '"')
         ++p;
-      end = p;
-      if (*p == '"')
-        ++p;
     } else {
       item = p;
-      while (*p != '\0' && *p != ' ' && *p != '\t')
+      while (*p != '\0' && !for_is_delimiter(*p))
         ++p;
-      end = p;
     }
-
-    if (*end != '\0')
-      *end = '\0';
+    if (*p != '\0')
+      *p++ = '\0';
 
     if (for_pattern_has_wildcards(item))
-      rc = execute_for_pattern(cpu, command_psp, g,
+      rc = execute_for_pattern(cpu, command_psp, g, state,
                                variable, item, command);
     else
       rc = execute_for_value(cpu, command_psp, g,
-                             variable, item, command);
+                             variable, "", 0, item, command);
 
     if (rc < 0)
       return rc;
-
-    if (quoted && *p == '"')
-      ++p;
   }
 
   return 0;
+}
+
+static int execute_for(CPU *cpu, UWORD command_psp,
+                       const fcom_guest_ref &g, const char *args)
+{
+  struct fcom_for_state *state =
+      (struct fcom_for_state *)malloc(sizeof(*state));
+  int rc;
+
+  if (state == NULL) {
+    dos_puts(cpu, command_psp, g, "Out of memory.\r\n");
+    return 0;
+  }
+
+  strncpy(state->line, args, sizeof(state->line) - 1);
+  state->line[sizeof(state->line) - 1] = '\0';
+  rc = execute_for_line(cpu, command_psp, g, state);
+  free(state);
+  return rc;
 }
 
 
@@ -9914,7 +9977,8 @@ static int split_pipe_command(const fcom_guest_ref &g, const char *line)
 
   memcpy(g.pipe_left(), line, left_len);
   g.pipe_left()[left_len] = '\0';
-  memcpy(g.pipe_right(), pipe, right_len + 1);
+  /* In A | B | C the line is g.pipe_right() itself. */
+  memmove(g.pipe_right(), pipe, right_len + 1);
   return 1;
 }
 
@@ -9946,6 +10010,7 @@ static int execute_pipeline(CPU *cpu, UWORD command_psp,
 {
   int saved_stdout = -1;
   int saved_stdin = -1;
+  char *waiting = NULL;
   int handle;
   int rc = 0;
   int left_rc;
@@ -9969,6 +10034,11 @@ static int execute_pipeline(CPU *cpu, UWORD command_psp,
   }
   fcom_close(cpu, command_psp, (UWORD)handle);
 
+  /* g.pipe_right() may be another's after this: of a batch file's lines, for
+     one. A copy waits in the heap. */
+  waiting = strdup(right);
+  if (waiting == NULL)
+    goto failed;
   left_rc = execute_command_line(cpu, command_psp, g, (char *)left);
 
   (void)dos_force_dup(cpu, command_psp, (UWORD)saved_stdout, 1);
@@ -9984,6 +10054,8 @@ static int execute_pipeline(CPU *cpu, UWORD command_psp,
   if (saved_stdin < 0)
     goto failed;
 
+  /* A pipe in what the left side ran has left its own name there. */
+  build_pipe_temp_name(command_psp, g);
   handle = dos_open_mode(cpu, command_psp, g, g.pipe_temp(), 0);
   if (handle < 0)
     goto failed;
@@ -9994,10 +10066,14 @@ static int execute_pipeline(CPU *cpu, UWORD command_psp,
   }
   fcom_close(cpu, command_psp, (UWORD)handle);
 
-  right_rc = execute_command_line(cpu, command_psp, g, (char *)right);
+  strcpy(g.pipe_right(), waiting);
+  free(waiting);
+  waiting = NULL;
+  right_rc = execute_command_line(cpu, command_psp, g, g.pipe_right());
   rc = right_rc;
 
 cleanup:
+  free(waiting);
   if (saved_stdin >= 0) {
     (void)dos_force_dup(cpu, command_psp, (UWORD)saved_stdin, 0);
     fcom_close(cpu, command_psp, (UWORD)saved_stdin);
@@ -10012,6 +10088,7 @@ cleanup:
   return rc;
 
 failed:
+  free(waiting);
   if (saved_stdin >= 0) {
     (void)dos_force_dup(cpu, command_psp, (UWORD)saved_stdin, 0);
     fcom_close(cpu, command_psp, (UWORD)saved_stdin);
@@ -10184,10 +10261,29 @@ static int execute_command_line(CPU *cpu, UWORD command_psp,
  * Keep both helpers out of line. Their frames are needed only before or after
  * the child lifetime, never during it.
  */
+/*
+ * The two handles that wait for the end of a redirected command. IF, FOR and
+ * CALL come back to execute_redirected_command() for what they run, so each
+ * level puts back those of the one above it: in one word, for that frame is
+ * there while the program runs.
+ */
+static uint32_t active_handles(const fcom_guest_ref &g)
+{
+  return (uint32_t)g.active_saved_stdin() |
+         (uint32_t)g.active_saved_stdout() << 16;
+}
+
+static void set_active_handles(const fcom_guest_ref &g, uint32_t handles)
+{
+  g.active_saved_stdin() = (UWORD)handles;
+  g.active_saved_stdout() = (UWORD)(handles >> 16);
+}
+
 static __attribute__((noinline))
 int prepare_redirections(CPU *cpu, UWORD command_psp,
                          const fcom_guest_ref &g, int append_output)
 {
+  const uint32_t outer = active_handles(g);
   int saved_stdin = -1;
   int saved_stdout = -1;
   int rc = apply_redirections(cpu, command_psp, g, append_output,
@@ -10199,8 +10295,7 @@ int prepare_redirections(CPU *cpu, UWORD command_psp,
   if (rc < 0) {
     restore_redirections(cpu, command_psp,
                          saved_stdin, saved_stdout);
-    g.active_saved_stdin() = 0xffffu;
-    g.active_saved_stdout() = 0xffffu;
+    set_active_handles(g, outer);
     dos_puts(cpu, command_psp, g, "Redirection failed\r\n");
     return 0;
   }
@@ -10211,7 +10306,8 @@ int prepare_redirections(CPU *cpu, UWORD command_psp,
 
 static __attribute__((noinline))
 void finish_redirected_command(CPU *cpu, UWORD command_psp,
-                               const fcom_guest_ref &g, int rc)
+                               const fcom_guest_ref &g, int rc,
+                               uint32_t outer)
 {
   int saved_stdin =
       g.active_saved_stdin() != 0xffffu ? (int)g.active_saved_stdin() : -1;
@@ -10220,8 +10316,7 @@ void finish_redirected_command(CPU *cpu, UWORD command_psp,
 
   restore_redirections(cpu, command_psp,
                        saved_stdin, saved_stdout);
-  g.active_saved_stdin() = 0xffffu;
-  g.active_saved_stdout() = 0xffffu;
+  set_active_handles(g, outer);
 
   {
     int n = snprintf(g.path(), decltype(g.path())::size(), "%d", rc);
@@ -10235,6 +10330,7 @@ int execute_redirected_command(CPU *cpu, UWORD command_psp,
                                const fcom_guest_ref &g,
                                int append_output)
 {
+  const uint32_t outer = active_handles(g);
   int rc;
 
   /*
@@ -10247,7 +10343,7 @@ int execute_redirected_command(CPU *cpu, UWORD command_psp,
     return 0;
 
   rc = execute_command_core(cpu, command_psp, g, g.redirect_command());
-  finish_redirected_command(cpu, command_psp, g, rc);
+  finish_redirected_command(cpu, command_psp, g, rc, outer);
 
   return rc;
 }
