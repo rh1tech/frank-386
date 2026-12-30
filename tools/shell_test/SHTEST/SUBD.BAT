@@ -1,0 +1,3 @@
+@ECHO OFF
+SUBC2 b|SET /P Q=
+ECHO wrong>>R.TXT

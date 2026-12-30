@@ -2689,10 +2689,17 @@ dispatch:                       /* re-entry point for AH=5Dh AL=00h
           }
           if (!far_is_null(get_dpb(drv)))
           {
+            CPU_regs live_saved;
             UWORD saveCX = R_CX;
+
             R_CX = (R_AL == 0) ? 0x0866 : 0x0846;
             R_AL = 0x0d;
+            /* It takes its arguments from the live registers, see AH=44h. */
+            cpu_save_regs(_cpu, &live_saved);
+            regs_ref.restore_cpu(_cpu);
             rc = DosDevIOctl();
+            regs_ref.save_cpu(_cpu);
+            cpu_restore_regs(_cpu, &live_saved);
             R_CX = saveCX;
             goto short_check;
           }

@@ -1,0 +1,4 @@
+@ECHO OFF
+ECHO c1
+SUBC2 a>>R.TXT
+ECHO wrong

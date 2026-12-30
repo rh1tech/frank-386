@@ -6,7 +6,7 @@ IF EXIST W\B1.DAT DEL W\*.DAT >NUL
 IF EXIST W\D1\A1.TXT DEL W\D1\*.TXT >NUL
 IF EXIST W\D2\A1.NEW DEL W\D2\*.NEW >NUL
 IF EXIST W\D2\A1.TXT DEL W\D2\*.TXT >NUL
-ECHO The test of the shell, five steps
+ECHO The test of the shell, six steps
 COMMAND /C T one two
 CD \SHTEST
 TXTCMP W\R.TXT EXPECT.TXT

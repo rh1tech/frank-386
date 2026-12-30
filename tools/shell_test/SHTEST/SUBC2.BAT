@@ -1,0 +1,2 @@
+@ECHO OFF
+ECHO c2 %1

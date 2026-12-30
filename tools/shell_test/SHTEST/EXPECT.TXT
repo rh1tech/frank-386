@@ -72,4 +72,22 @@ All files in 'D2' will be deleted!
 Are you sure (Y/N)? Y
 
 D2\A1.NEW
+13 parameters
+[a] [b] [c] [d] [e f] [g] []
+[c] [g]
+14 CALL of programs and commands
+the same
+[set by CALL]
+the serial number of the disk is not 0
+errorlevel 1 in SUBG
+errorlevel 2 of NOSUCH
+15 batch files without CALL
+[xxxxxxxxxxxxxxxxxxxx]
+c2 a
+c1
+16 a long line
+17 the current directory is before PATH
+here
 last
+[c2 b]
+by the last file

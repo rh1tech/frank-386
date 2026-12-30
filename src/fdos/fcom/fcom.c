@@ -88,9 +88,9 @@ static void build_tail(const fcom_guest_ref &g, const char *args);
 static int exec_once(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
                      UBYTE exec_mode);
 static int execute_command_line(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g, char *line);
-static int execute_batch_file(CPU *cpu, UWORD command_psp,
-                              const fcom_guest_ref &g,
-                              const char *name, const char *args);
+static int start_batch_file(CPU *cpu, UWORD command_psp,
+                            const fcom_guest_ref &g, int handle,
+                            const char *name, const char *args, int called);
 static const char *command_basename(const char *name);
 static void fcom_output_resource(CPU *cpu, UWORD command_psp,
                                  const fcom_guest_ref &g,
@@ -151,6 +151,8 @@ struct fcom_guest_layout {
   UBYTE trace_mode;
   UBYTE batch_depth;
   UBYTE batch_shiftlevel;
+  UBYTE batch_redirects;    /* redirections and pipes since the start of the batch file */
+  UWORD batch_next;         /* handle of the one that takes its place, 0 for none */
   UWORD active_saved_stdin;
   UWORD active_saved_stdout;
   UWORD saved_parent_psp;
@@ -166,6 +168,7 @@ struct fcom_batch_context {
   UBYTE active;
   UBYTE exit_batch_only;
   UBYTE shiftlevel;
+  UBYTE redirects;
 };
 #pragma pack(pop)
 
@@ -402,6 +405,8 @@ public:
   FCOM_SCALAR(UBYTE, trace_mode)
   FCOM_SCALAR(UBYTE, batch_depth)
   FCOM_SCALAR(UBYTE, batch_shiftlevel)
+  FCOM_SCALAR(UBYTE, batch_redirects)
+  FCOM_SCALAR(UWORD, batch_next)
   FCOM_SCALAR(UWORD, active_saved_stdin)
   FCOM_SCALAR(UWORD, active_saved_stdout)
   FCOM_SCALAR(UWORD, saved_parent_psp)
@@ -7538,7 +7543,10 @@ static int exec_once(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
   setvec(0x24, isv24);
   {
     int rc = int21_failed(cpu) ? -(int)CPU_AX : 0;
-    capture_exec_status(cpu, command_psp, g, rc);
+    /* Not found: the next candidate may be a batch file that asks for the
+       ERRORLEVEL of the last program. */
+    if (rc != -2 && rc != -3)
+      capture_exec_status(cpu, command_psp, g, rc);
     fcom_net_recover(cpu, command_psp, g);
     return rc;
   }
@@ -7602,8 +7610,74 @@ struct fcom_exec_search_workspace {
 
 static struct fcom_exec_search_workspace fcom_exec_search;
 
+static int name_has_extension_ci(const char *name, const char *extension)
+{
+  const char *dot = NULL;
+  const char *p;
+
+  for (p = name; *p != '\0'; ++p) {
+    if (*p == '\\' || *p == '/' || *p == ':')
+      dot = NULL;
+    else if (*p == '.')
+      dot = p;
+  }
+
+  return dot != NULL && strcasecmp(dot, extension) == 0;
+}
+
+static int open_batch_candidate(CPU *cpu, UWORD command_psp,
+                                const fcom_guest_ref &g, const char *name)
+{
+  size_t n = strlen(name);
+
+  if (name_has_extension_ci(name, ".BAT") ||
+      name_has_extension_ci(name, ".CMD"))
+    return dos_open_read(cpu, command_psp, g, name);
+
+  if (has_extension(name) || n + 4 >= decltype(g.text())::size())
+    return -2;
+
+  memcpy(g.text(), name, n);
+  memcpy(g.text() + n, ".BAT", 5);
+  {
+    int handle = dos_open_read(cpu, command_psp, g, g.text());
+
+    if (handle >= 0 || (handle != -2 && handle != -3))
+      return handle;
+  }
+
+  memcpy(g.text() + n, ".CMD", 5);
+  return dos_open_read(cpu, command_psp, g, g.text());
+}
+
+/* Beside the subfunction of AH=4Bh: a batch file comes back to the one that
+   started it (CALL), and it asks before each command (CALL /Y). */
+#define FCOM_EXEC_CALLED 0x0100u
+#define FCOM_EXEC_TRACED 0x0200u
+
+/* NAME.COM, NAME.EXE and NAME.BAT of one directory, before the next one. A
+   batch file is only opened: FCOM_BATCH_OPEN and its handle. */
+#define FCOM_BATCH_OPEN 0x10000
+
+static int exec_or_open_batch(CPU *cpu, UWORD command_psp,
+                              const fcom_guest_ref &g, const char *name,
+                              UBYTE exec_mode)
+{
+  int handle;
+
+  if (!name_has_extension_ci(name, ".BAT") &&
+      !name_has_extension_ci(name, ".CMD")) {
+    int rc = exec_program(cpu, command_psp, g, name, exec_mode);
+    if (rc != -2 && rc != -3)
+      return rc;
+  }
+
+  handle = open_batch_candidate(cpu, command_psp, g, name);
+  return handle < 0 ? handle : FCOM_BATCH_OPEN | handle;
+}
+
 static int exec_external(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
-                         const char *args, UBYTE exec_mode)
+                         const char *args, unsigned how)
 {
   char *path_storage = NULL;
 
@@ -7612,14 +7686,14 @@ static int exec_external(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
 
   /* Explicit drive/path names are never searched through PATH. */
   if (path_is_explicit(g.program())) {
-    fcom_exec_search.rc = exec_program(cpu, command_psp, g, g.program(),
-                                       exec_mode);
+    fcom_exec_search.rc = exec_or_open_batch(cpu, command_psp, g, g.program(),
+                                             (UBYTE)how);
     goto resolved;
   }
 
   /* DOS shells search the current directory before PATH. */
-  fcom_exec_search.rc = exec_program(cpu, command_psp, g, g.program(),
-                                     exec_mode);
+  fcom_exec_search.rc = exec_or_open_batch(cpu, command_psp, g, g.program(),
+                                           (UBYTE)how);
   if (fcom_exec_search.rc == 0 ||
       (fcom_exec_search.rc != -2 && fcom_exec_search.rc != -3))
     goto resolved;
@@ -7649,8 +7723,8 @@ static int exec_external(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
         make_path_candidate(g.text(), decltype(g.text())::size(),
                             fcom_exec_search.dir,
                             fcom_exec_search.len, g.program())) {
-      fcom_exec_search.rc = exec_program(cpu, command_psp, g, g.text(),
-                                         exec_mode);
+      fcom_exec_search.rc = exec_or_open_batch(cpu, command_psp, g, g.text(),
+                                               (UBYTE)how);
       if (fcom_exec_search.rc == 0 ||
           (fcom_exec_search.rc != -2 && fcom_exec_search.rc != -3))
         goto resolved;
@@ -7662,27 +7736,17 @@ static int exec_external(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
   }
 resolved:
   free(path_storage);
-  /*
-   * Keep BAT fallback and bad-command reporting here. A separate wrapper
-   * remained live for the whole exec_program()->DosExec() path and cost
-   * another 48 bytes of native stack without owning independent state.
-   */
-  if (fcom_exec_search.rc == -2 || fcom_exec_search.rc == -3) {
-    /*
-     * The name as typed: exec_program() has left its last .COM/.EXE
-     * candidate in filename (UFO.EXE for UFO), which find_batch_file()
-     * would not extend to UFO.BAT.
-     */
-    int batch_rc = execute_batch_file(cpu, command_psp, g, g.program(), args);
+  /* The name as typed: exec_program() has left its last candidate in filename. */
+  if (fcom_exec_search.rc > 0)
+    return start_batch_file(cpu, command_psp, g,
+                            fcom_exec_search.rc & ~FCOM_BATCH_OPEN,
+                            g.program(), args, (how & FCOM_EXEC_CALLED) != 0);
 
-    if (batch_rc == 0)
-      return 0;
-    if (batch_rc == -1)
-      return -1;
-  }
-
-  if (fcom_exec_search.rc < 0)
+  if (fcom_exec_search.rc < 0) {
+    if (fcom_exec_search.rc == -2 || fcom_exec_search.rc == -3)
+      capture_exec_status(cpu, command_psp, g, fcom_exec_search.rc);
     error_bad_command(cpu, command_psp, g, g.program());
+  }
   return 0;
 }
 
@@ -8237,7 +8301,8 @@ static int __hfa_func(builtin_loadhigh)(CPU *cpu, UWORD command_psp,
           memcpy(filename, fnam, filename_len);
           filename[filename_len] = '\0';
         }
-        exec_rc = exec_external(cpu, command_psp, g, rest, 0x80);
+        exec_rc = exec_external(cpu, command_psp, g, rest,
+                                0x80 | FCOM_EXEC_CALLED);
         if (exec_rc == -2 || exec_rc == -3)
           rc = LH_ERR_FILE_NOT_FOUND;
         else if (exec_rc < 0)
@@ -8266,92 +8331,6 @@ static int __hfa_func(builtin_loadhigh)(CPU *cpu, UWORD command_psp,
   return 0;
 }
 
-
-static int name_has_extension_ci(const char *name, const char *extension)
-{
-  const char *dot = NULL;
-  const char *p;
-
-  for (p = name; *p != '\0'; ++p) {
-    if (*p == '\\' || *p == '/' || *p == ':')
-      dot = NULL;
-    else if (*p == '.')
-      dot = p;
-  }
-
-  return dot != NULL && strcasecmp(dot, extension) == 0;
-}
-
-static int open_batch_candidate(CPU *cpu, UWORD command_psp,
-                                const fcom_guest_ref &g, const char *name)
-{
-  size_t n = strlen(name);
-
-  if (name_has_extension_ci(name, ".BAT") ||
-      name_has_extension_ci(name, ".CMD"))
-    return dos_open_read(cpu, command_psp, g, name);
-
-  if (has_extension(name) || n + 4 >= decltype(g.text())::size())
-    return -2;
-
-  memcpy(g.text(), name, n);
-  memcpy(g.text() + n, ".BAT", 5);
-  {
-    int handle = dos_open_read(cpu, command_psp, g, g.text());
-
-    if (handle >= 0 || (handle != -2 && handle != -3))
-      return handle;
-  }
-
-  memcpy(g.text() + n, ".CMD", 5);
-  return dos_open_read(cpu, command_psp, g, g.text());
-}
-
-static int find_batch_file(CPU *cpu, UWORD command_psp,
-                           const fcom_guest_ref &g, const char *name)
-{
-  char *path_storage;
-  const char *path;
-  int handle;
-
-  if (path_is_explicit(name))
-    return open_batch_candidate(cpu, command_psp, g, name);
-
-  handle = open_batch_candidate(cpu, command_psp, g, name);
-  if (handle >= 0 || (handle != -2 && handle != -3))
-    return handle;
-
-  path_storage = fcom_env_alloc_value(command_psp, "PATH", 1024u);
-  path = path_storage;
-  while (path && *path) {
-    const char *end = strchr(path, ';');
-    size_t len = end ? (size_t)(end - path) : strlen(path);
-    const char *dir = path;
-
-    while (len && (*dir == ' ' || *dir == '\t')) {
-      ++dir;
-      --len;
-    }
-    while (len && (dir[len - 1] == ' ' || dir[len - 1] == '\t'))
-      --len;
-
-    if (len && make_path_candidate(g.text(), decltype(g.text())::size(),
-                                   dir, len, name)) {
-      handle = open_batch_candidate(cpu, command_psp, g, g.text());
-      if (handle >= 0 || (handle != -2 && handle != -3)) {
-        free(path_storage);
-        return handle;
-      }
-    }
-
-    if (!end)
-      break;
-    path = end + 1;
-  }
-
-  free(path_storage);
-  return -2;
-}
 
 static int read_batch_byte(CPU *cpu, UWORD command_psp, UWORD handle)
 {
@@ -8382,51 +8361,61 @@ static int seek_batch_start(CPU *cpu, UWORD command_psp, UWORD handle)
   return int21_failed(cpu) ? -(int)CPU_AX : 0;
 }
 
+static int is_batch_delimiter(UBYTE c)
+{
+  return c == ' ' || c == '\t' || c == ',' || c == ';' || c == '=';
+}
+
+static uint32_t skip_batch_delimiters(uint32_t p)
+{
+  while (is_batch_delimiter(fcom_guest_read8(p)))
+    ++p;
+  return p;
+}
+
+/* p is at the first character: at the closing quote, or behind the last one. */
+static uint32_t batch_argument_end(uint32_t p)
+{
+  const int quoted = fcom_guest_read8(p) == '"';
+
+  p += quoted;
+  while (fcom_guest_read8(p) != 0 &&
+         !(quoted ? fcom_guest_read8(p) == '"'
+                  : is_batch_delimiter(fcom_guest_read8(p))))
+    ++p;
+  return p;
+}
+
 static uint32_t batch_argument_at_guest(UWORD command_psp,
                                        unsigned index)
 {
-  const uint32_t args =
-      fcom_gaddr(command_psp, offsetof(struct fcom_guest_layout, batch_args));
   const uint32_t out =
       fcom_gaddr(command_psp, offsetof(struct fcom_guest_layout, batch_arg));
-  uint32_t p = args;
+  uint32_t p =
+      fcom_gaddr(command_psp, offsetof(struct fcom_guest_layout, batch_args));
   unsigned logical = index +
       fcom_gread8(command_psp, offsetof(struct fcom_guest_layout, batch_shiftlevel));
+  size_t n = 0;
 
-  while (fcom_guest_read8(p) != 0) {
-    uint32_t begin;
+  for (;; --logical) {
+    uint32_t begin = skip_batch_delimiters(p);
 
-    p = fcom_gskip_space(p);
-    if (fcom_guest_read8(p) == 0)
+    if (fcom_guest_read8(begin) == 0)
       break;
-
-    if (fcom_guest_read8(p) == '"') {
-      begin = ++p;
-      while (fcom_guest_read8(p) != 0 && fcom_guest_read8(p) != '"')
-        ++p;
-    } else {
-      begin = p;
-      while (fcom_guest_read8(p) != 0 &&
-             fcom_guest_read8(p) != ' ' &&
-             fcom_guest_read8(p) != '\t')
-        ++p;
-    }
+    p = batch_argument_end(begin);
 
     if (logical == 0) {
-      size_t n = (size_t)(p - begin);
+      begin += fcom_guest_read8(begin) == '"';
+      n = (size_t)(p - begin);
       if (n >= sizeof(((struct fcom_guest_layout *)0)->batch_arg))
         n = sizeof(((struct fcom_guest_layout *)0)->batch_arg) - 1u;
       fcom_guest_copy(out, begin, n);
-      fcom_guest_write8(out + (uint32_t)n, 0);
-      return out;
+      break;
     }
-
-    if (fcom_guest_read8(p) == '"')
-      ++p;
-    --logical;
+    p += fcom_guest_read8(p) == '"';
   }
 
-  fcom_guest_write8(out, 0);
+  fcom_guest_write8(out + (uint32_t)n, 0);
   return out;
 }
 
@@ -8445,32 +8434,6 @@ static void batch_shift_args_guest(UWORD command_psp, const char *args)
 
   fcom_gwrite8(command_psp,
                offsetof(struct fcom_guest_layout, batch_shiftlevel), level);
-}
-
-static void split_call_target(char *args, char **target, char **tail)
-{
-  char *p = skip_space(args);
-  char *start;
-
-  *target = p;
-  *tail = p;
-
-  if (*p == '"') {
-    start = ++p;
-    while (*p != '\0' && *p != '"')
-      ++p;
-    if (*p == '"')
-      *p++ = '\0';
-    *target = start;
-    *tail = skip_space(p);
-    return;
-  }
-
-  while (*p != '\0' && *p != ' ' && *p != '\t')
-    ++p;
-  if (*p != '\0')
-    *p++ = '\0';
-  *tail = skip_space(p);
 }
 
 static int copy_environment_value_guest(UWORD command_psp,
@@ -8555,21 +8518,10 @@ static int expand_batch_parameters_guest(UWORD command_psp)
             fcom_gread8(command_psp,
                         offsetof(struct fcom_guest_layout, batch_shiftlevel));
 
-        while (skip-- != 0 && fcom_guest_read8(p) != 0) {
-          p = fcom_gskip_space(p);
-          if (fcom_guest_read8(p) == '"') {
-            ++p;
-            while (fcom_guest_read8(p) != 0 &&
-                   fcom_guest_read8(p) != '"')
-              ++p;
-            if (fcom_guest_read8(p) == '"')
-              ++p;
-          } else {
-            while (fcom_guest_read8(p) != 0 &&
-                   fcom_guest_read8(p) != ' ' &&
-                   fcom_guest_read8(p) != '\t')
-              ++p;
-          }
+        while (skip-- != 0) {
+          p = batch_argument_end(skip_batch_delimiters(p));
+          p += fcom_guest_read8(p) == '"';
+          p = skip_batch_delimiters(p);
         }
         value = fcom_gskip_space(p);
       } else if (code == '%') {
@@ -8762,11 +8714,9 @@ static int execute_batch_handle(CPU *cpu, UWORD command_psp, UWORD handle)
           if (!expand_batch_parameters_guest(command_psp)) {
             fresh = fcom_state(command_psp);
             dos_puts(cpu, command_psp, fresh, "Line too long.\r\n");
-            return 1;
-          }
-
-          if (execute_batch_command_legacy(cpu, command_psp) < 0)
+          } else if (execute_batch_command_legacy(cpu, command_psp) < 0) {
             return -1;
+          }
         }
       }
 
@@ -8814,11 +8764,9 @@ static int execute_batch_handle(CPU *cpu, UWORD command_psp, UWORD handle)
           if (!expand_batch_parameters_guest(command_psp)) {
             fresh = fcom_state(command_psp);
             dos_puts(cpu, command_psp, fresh, "Line too long.\r\n");
-            return 1;
-          }
-
-          if (execute_batch_command_legacy(cpu, command_psp) < 0)
+          } else if (execute_batch_command_legacy(cpu, command_psp) < 0) {
             return -1;
+          }
         }
 
         if (fcom_guest_read8(fcom_gaddr(command_psp, goto_off)) != 0) {
@@ -8840,6 +8788,35 @@ static int execute_batch_handle(CPU *cpu, UWORD command_psp, UWORD handle)
       fcom_guest_write8(fcom_gaddr(command_psp, line_off) + (uint32_t)used++,
               (UBYTE)ch);
   }
+}
+
+static void fcom_batch_set(UWORD command_psp, const char *host_name,
+                           uint32_t guest_name, const char *args)
+{
+  const uint32_t gbase = fcom_guest_linear(command_psp, FCOM_WORK_OFFSET);
+  const size_t name_off = offsetof(struct fcom_guest_layout, batch_name);
+  const size_t args_off = offsetof(struct fcom_guest_layout, batch_args);
+  const size_t goto_off = offsetof(struct fcom_guest_layout, batch_goto);
+
+  if (guest_name != FCOM_GUEST_NULL) {
+    size_t n = fcom_guest_strnlen(
+        guest_name, sizeof(((struct fcom_guest_layout *)0)->batch_name) - 1u);
+    fcom_guest_copy(fcom_gaddr(command_psp, name_off), guest_name, n);
+    fcom_guest_write8(fcom_gaddr(command_psp, name_off) + (uint32_t)n, 0);
+  } else {
+    fcom_gstr_copy_from_host(command_psp, name_off,
+                             sizeof(((struct fcom_guest_layout *)0)->batch_name),
+                             host_name ? host_name : "");
+  }
+
+  fcom_gstr_copy_from_host(command_psp, args_off,
+                           sizeof(((struct fcom_guest_layout *)0)->batch_args),
+                           args ? args : "");
+  fcom_guest_write8(fcom_gaddr(command_psp, goto_off), 0);
+  fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, batch_active), 1);
+  fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, exit_batch_only), 0);
+  fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, batch_shiftlevel), 0);
+  fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, batch_redirects), 0);
 }
 
 static int fcom_batch_push(UWORD command_psp, const char *host_name,
@@ -8880,28 +8857,14 @@ static int fcom_batch_push(UWORD command_psp, const char *host_name,
   fcom_guest_write8(saved_addr + offsetof(struct fcom_batch_context, shiftlevel),
           fcom_guest_read8(gbase +
               (uint32_t)offsetof(struct fcom_guest_layout, batch_shiftlevel)));
+  fcom_guest_write8(saved_addr + offsetof(struct fcom_batch_context, redirects),
+          fcom_guest_read8(gbase +
+              (uint32_t)offsetof(struct fcom_guest_layout, batch_redirects)));
 
   fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, batch_depth),
           (UBYTE)(depth + 1u));
 
-  if (guest_name != FCOM_GUEST_NULL) {
-    size_t n = fcom_guest_strnlen(
-        guest_name, sizeof(((struct fcom_guest_layout *)0)->batch_name) - 1u);
-    fcom_guest_copy(fcom_gaddr(command_psp, name_off), guest_name, n);
-    fcom_guest_write8(fcom_gaddr(command_psp, name_off) + (uint32_t)n, 0);
-  } else {
-    fcom_gstr_copy_from_host(command_psp, name_off,
-                             sizeof(((struct fcom_guest_layout *)0)->batch_name),
-                             host_name ? host_name : "");
-  }
-
-  fcom_gstr_copy_from_host(command_psp, args_off,
-                           sizeof(((struct fcom_guest_layout *)0)->batch_args),
-                           args ? args : "");
-  fcom_guest_write8(fcom_gaddr(command_psp, goto_off), 0);
-  fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, batch_active), 1);
-  fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, exit_batch_only), 0);
-  fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, batch_shiftlevel), 0);
+  fcom_batch_set(command_psp, host_name, guest_name, args);
 
   *depth_out = depth;
   *saved_addr_out = saved_addr;
@@ -8934,6 +8897,9 @@ static void fcom_batch_pop(UWORD command_psp, UBYTE depth,
   fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, batch_shiftlevel),
           fcom_guest_read8(saved_addr +
               offsetof(struct fcom_batch_context, shiftlevel)));
+  fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, batch_redirects),
+          fcom_guest_read8(saved_addr +
+              offsetof(struct fcom_batch_context, redirects)));
   fcom_guest_fill(saved_addr, 0, sizeof(struct fcom_batch_context));
   fcom_guest_write8(gbase + (uint32_t)offsetof(struct fcom_guest_layout, batch_depth), depth);
 }
@@ -8963,13 +8929,21 @@ static int execute_batch_opened(CPU *cpu, UWORD command_psp, int handle,
     {
       fcom_guest_ref fresh =
           fcom_state(command_psp);
-      dos_puts(cpu, command_psp, fresh, "Out of memory.\r\n");
+      dos_puts(cpu, command_psp, fresh, "Too many batch files\r\n");
     }
-    return rc;
+    return 0;
   }
 
-  rc = execute_batch_handle(cpu, command_psp, (UWORD)handle);
-  fcom_close(cpu, command_psp, (UWORD)handle);
+  do {
+    rc = execute_batch_handle(cpu, command_psp, (UWORD)handle);
+    fcom_close(cpu, command_psp, (UWORD)handle);
+    {
+      fcom_guest_ref fresh = fcom_state(command_psp);
+
+      handle = fresh.batch_next();
+      fresh.batch_next() = 0;
+    }
+  } while (handle != 0);
 
   if (fcom_guest_read8(
           gbase + (uint32_t)offsetof(struct fcom_guest_layout, exit_batch_only)))
@@ -8987,23 +8961,34 @@ static int execute_batch_opened(CPU *cpu, UWORD command_psp, int handle,
   return rc;
 }
 
-static int execute_batch_file(CPU *cpu, UWORD command_psp,
-                              const fcom_guest_ref &g, const char *name,
-                              const char *args)
+/*
+ * A batch file comes back to the command line and to CALL. Another batch file
+ * ends with the line that starts it, as in DOS: the new one takes its place
+ * and its level, so files may start each other without end. A redirection or
+ * a pipe on that line has to wait for the new one, so there it has a level of
+ * its own.
+ */
+static int start_batch_file(CPU *cpu, UWORD command_psp,
+                            const fcom_guest_ref &g, int handle,
+                            const char *name, const char *args, int called)
 {
-  int handle;
+  const int ends = !called && g.batch_active();
+
+  if (ends && g.batch_redirects() == 0) {
+    fcom_batch_set(command_psp, name, FCOM_GUEST_NULL, args);
+    g.batch_next() = (UWORD)handle;
+    return -1;
+  }
 
   {
-    fcom_guest_ref fresh =
-        fcom_state(command_psp);
-    handle = find_batch_file(cpu, command_psp, fresh, name);
+    int rc = execute_batch_opened(cpu, command_psp, handle,
+                                  name, FCOM_GUEST_NULL, args);
+    if (rc == -1)
+      return -1;
+    if (ends)
+      g.exit_batch_only() = 1;
+    return ends ? -1 : 0;
   }
-  if (handle < 0)
-    return handle;
-
-  (void)g;
-  return execute_batch_opened(cpu, command_psp, handle,
-                              name, FCOM_GUEST_NULL, args);
 }
 
 static int execute_batch_guest_path(CPU *cpu, UWORD command_psp,
@@ -9731,62 +9716,55 @@ static int execute_compact_echo(CPU *cpu, UWORD command_psp,
   return 1;
 }
 
-/*
- * Keep command dispatch out of execute_redirected_command().
- *
- * GCC otherwise inlines this large dispatcher into the redirection
- * coordinator.  That recreates a large frame which remains live across
- * synchronous DosExec(), even though redirection setup/teardown were already
- * split out.  noinline is therefore part of the native-stack lifetime model.
- */
+static int starts_with_call(const char *line)
+{
+  const char *p = skip_space((char *)line);
+
+  return strncasecmp(p, "CALL", 4) == 0 &&
+         (p[4] == '\0' || p[4] == ' ' || p[4] == '\t');
+}
+
+/* Takes CALL and its options from the start of the line: what follows is a
+   command as any other, only a batch file comes back. */
+static int take_call(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
+                     keyboard *input, unsigned *how)
+{
+  char *args = skip_space(skip_space(input->kb_buf) + 4);
+
+  while ((args[0] == '/' || args[0] == '-') && args[1] != '\0') {
+    const char option = (char)toupper((unsigned char)args[1]);
+
+    if ((option != 'Y' && option != 'S' && option != 'N') ||
+        (args[2] != '\0' && args[2] != ' ' && args[2] != '\t')) {
+      dos_puts(cpu, command_psp, g, "Invalid parameter.\r\n");
+      return 0;
+    }
+    if (option == 'Y')
+      *how |= FCOM_EXEC_TRACED;
+    args = skip_space(args + 2);
+  }
+
+  if (*args == '\0') {
+    dos_puts(cpu, command_psp, g, "Required parameter missing.\r\n");
+    return 0;
+  }
+
+  input->kb_count = (UBYTE)strlen(args);
+  memmove(input->kb_buf, args, (size_t)input->kb_count + 1u);
+  *how |= FCOM_EXEC_CALLED;
+  return 1;
+}
+
+/* The command in the input buffer. */
 static __attribute__((noinline))
-int __hfa_func(execute_command_core)(CPU *cpu, UWORD command_psp,
-                         const fcom_guest_ref &g, char *line)
+int __hfa_func(dispatch_command)(CPU *cpu, UWORD command_psp,
+                     const fcom_guest_ref &g,
+                     unsigned how)
 {
   auto input_ref = g.input();
   keyboard *input = input_ref.operator->();
   char *args;
-  char *command;
-  int suppress_echo = 0;
   int builtin;
-  int rc;
-  size_t n;
-
-  command = skip_space(line);
-  if (*command == '@') {
-    suppress_echo = 1;
-    command = skip_space(command + 1);
-  }
-
-  if (g.batch_active() && g.echo_enabled() &&
-      !suppress_echo && *command != '\0' && *command != ':') {
-    dos_puts(cpu, command_psp, g, command);
-    dos_puts(cpu, command_psp, g, "\r\n");
-  }
-
-  if (strncasecmp(command, "REM", 3) == 0 &&
-      (command[3] == '\0' || command[3] == ' ' || command[3] == '\t'))
-    return 0;
-
-  /*
-   * FreeCOM 0.86 maps TITLE to cmd_rem. It is accepted for compatibility
-   * but does not change a host window title.
-   */
-  if (strncasecmp(command, "TITLE", 5) == 0 &&
-      (command[5] == '\0' || command[5] == ' ' || command[5] == '\t'))
-    return 0;
-
-  if (execute_compact_echo(cpu, command_psp, g, command))
-    return 0;
-
-  if (command != input->kb_buf) {
-    n = strlen(command);
-    if (n > FCOM_LINE_MAX)
-      n = FCOM_LINE_MAX;
-    memcpy(input->kb_buf, command, n);
-    input->kb_buf[n] = '\0';
-    input->kb_count = (UBYTE)n;
-  }
 
   args = split_command(g, input);
   if (g.filename()[0] == '\0')
@@ -9864,61 +9842,6 @@ int __hfa_func(execute_command_core)(CPU *cpu, UWORD command_psp,
     return 0;
   }
 
-  if (command_is(g.filename(), "CALL")) {
-    char *target;
-    char *call_args;
-    int call_rc;
-    int force_trace = 0;
-
-    if (!g.batch_active())
-      return 1;
-
-    args = skip_space(args);
-    while ((args[0] == '/' || args[0] == '-') &&
-           args[1] != '\0') {
-      char *option = args;
-      char *next = option;
-
-      while (*next != '\0' && *next != ' ' && *next != '\t')
-        ++next;
-      if (*next != '\0')
-        *next++ = '\0';
-
-      if (strcasecmp(option, "/Y") == 0 ||
-          strcasecmp(option, "-Y") == 0) {
-        force_trace = 1;
-      } else if (strcasecmp(option, "/S") != 0 &&
-                 strcasecmp(option, "/N") != 0 &&
-                 strcasecmp(option, "-S") != 0 &&
-                 strcasecmp(option, "-N") != 0) {
-        dos_puts(cpu, command_psp, g, "Invalid parameter.\r\n");
-        return 1;
-      }
-
-      args = skip_space(next);
-    }
-
-    split_call_target(args, &target, &call_args);
-    if (*target == '\0') {
-      dos_puts(cpu, command_psp, g,
-               "Required parameter missing.\r\n");
-      return 1;
-    }
-
-    if (force_trace)
-      ++g.trace_mode();
-
-    call_rc = execute_batch_file(cpu, command_psp, g,
-                                 target, call_args);
-
-    if (force_trace)
-      --g.trace_mode();
-
-    if (call_rc < 0 && call_rc != -1)
-      error_bad_command(cpu, command_psp, g, target);
-    return call_rc == -1 ? -1 : 0;
-  }
-
   builtin = run_builtin(cpu, command_psp, g, args);
   if (builtin < 0)
     return -1;
@@ -9931,19 +9854,93 @@ int __hfa_func(execute_command_core)(CPU *cpu, UWORD command_psp,
     return 0;
   }
 
-  if (name_has_extension_ci(g.filename(), ".BAT") ||
-      name_has_extension_ci(g.filename(), ".CMD")) {
-    rc = execute_batch_file(cpu, command_psp, g, g.filename(), args);
-    if (rc < 0 && rc != -1)
-      error_bad_command(cpu, command_psp, g, g.filename());
-    return rc == -1 ? -1 : 0;
-  }
-
   /*
    * Direct return is intentional.  The large command-dispatch frame must end
    * before an external program enters synchronous DosExec().
    */
-  return exec_external(cpu, command_psp, g, args, 0);
+  return exec_external(cpu, command_psp, g, args, how);
+}
+
+
+
+/* The line without what the shell does itself, in the input buffer. Returns 0
+   if nothing is left to run. */
+static __attribute__((noinline))
+int prepare_command(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
+                    char *line, unsigned *how)
+{
+  auto input_ref = g.input();
+  keyboard *input = input_ref.operator->();
+  char *command;
+  int suppress_echo = 0;
+  size_t n;
+
+  command = skip_space(line);
+  if (*command == '@') {
+    suppress_echo = 1;
+    command = skip_space(command + 1);
+  }
+
+  if (g.batch_active() && g.echo_enabled() &&
+      !suppress_echo && *command != '\0' && *command != ':') {
+    dos_puts(cpu, command_psp, g, command);
+    dos_puts(cpu, command_psp, g, "\r\n");
+  }
+
+  if (strncasecmp(command, "REM", 3) == 0 &&
+      (command[3] == '\0' || command[3] == ' ' || command[3] == '\t'))
+    return 0;
+
+  /*
+   * FreeCOM 0.86 maps TITLE to cmd_rem. It is accepted for compatibility
+   * but does not change a host window title.
+   */
+  if (strncasecmp(command, "TITLE", 5) == 0 &&
+      (command[5] == '\0' || command[5] == ' ' || command[5] == '\t'))
+    return 0;
+
+  if (execute_compact_echo(cpu, command_psp, g, command))
+    return 0;
+
+  if (command != input->kb_buf) {
+    n = strlen(command);
+    if (n > FCOM_LINE_MAX)
+      n = FCOM_LINE_MAX;
+    memcpy(input->kb_buf, command, n);
+    input->kb_buf[n] = '\0';
+    input->kb_count = (UBYTE)n;
+  }
+
+  while (starts_with_call(input->kb_buf))
+    if (!take_call(cpu, command_psp, g, input, how))
+      return 0;
+  return 1;
+}
+
+/*
+ * Keep command dispatch out of execute_redirected_command().
+ *
+ * GCC otherwise inlines this large dispatcher into the redirection
+ * coordinator.  That recreates a large frame which remains live across
+ * synchronous DosExec(), even though redirection setup/teardown were already
+ * split out.  noinline is therefore part of the native-stack lifetime model.
+ */
+static __attribute__((noinline))
+int __hfa_func(execute_command_core)(CPU *cpu, UWORD command_psp,
+                         const fcom_guest_ref &g, char *line)
+{
+  unsigned how = 0;
+  int rc;
+
+  if (!prepare_command(cpu, command_psp, g, line, &how))
+    return 0;
+  if ((how & FCOM_EXEC_TRACED) == 0)
+    return dispatch_command(cpu, command_psp, g, how);
+
+  ++g.trace_mode();
+  rc = dispatch_command(cpu, command_psp, g, how);
+  --g.trace_mode();
+  return rc;
 }
 
 
@@ -10026,6 +10023,7 @@ static int execute_pipeline(CPU *cpu, UWORD command_psp,
   int right_rc;
 
   ++g.pipe_depth();
+  ++g.batch_redirects();
   build_pipe_temp_name(command_psp, g);
   (void)dos_delete_file(cpu, command_psp, g, g.pipe_temp());
 
@@ -10054,7 +10052,8 @@ static int execute_pipeline(CPU *cpu, UWORD command_psp,
   fcom_close(cpu, command_psp, (UWORD)saved_stdout);
   saved_stdout = -1;
 
-  if (left_rc < 0) {
+  /* A batch file that ends here has an output for the right side. */
+  if (left_rc < 0 && !g.exit_batch_only()) {
     rc = left_rc;
     goto cleanup;
   }
@@ -10079,7 +10078,7 @@ static int execute_pipeline(CPU *cpu, UWORD command_psp,
   free(waiting);
   waiting = NULL;
   right_rc = execute_command_line(cpu, command_psp, g, g.pipe_right());
-  rc = right_rc;
+  rc = left_rc < 0 ? left_rc : right_rc;
 
 cleanup:
   free(waiting);
@@ -10094,6 +10093,7 @@ cleanup:
   build_pipe_temp_name(command_psp, g);
   (void)dos_delete_file(cpu, command_psp, g, g.pipe_temp());
   --g.pipe_depth();
+  --g.batch_redirects();
   return rc;
 
 failed:
@@ -10109,6 +10109,7 @@ failed:
   build_pipe_temp_name(command_psp, g);
   (void)dos_delete_file(cpu, command_psp, g, g.pipe_temp());
   --g.pipe_depth();
+  --g.batch_redirects();
   dos_puts(cpu, command_psp, g, "Pipe failed\r\n");
   return 0;
 }
@@ -10309,6 +10310,8 @@ int prepare_redirections(CPU *cpu, UWORD command_psp,
     return 0;
   }
 
+  if (saved_stdin >= 0 || saved_stdout >= 0)
+    ++g.batch_redirects();
   return 1;
 }
 
@@ -10326,6 +10329,8 @@ void finish_redirected_command(CPU *cpu, UWORD command_psp,
   restore_redirections(cpu, command_psp,
                        saved_stdin, saved_stdout);
   set_active_handles(g, outer);
+  if (saved_stdin >= 0 || saved_stdout >= 0)
+    --g.batch_redirects();
 
   {
     int n = snprintf(g.path(), decltype(g.path())::size(), "%d", rc);

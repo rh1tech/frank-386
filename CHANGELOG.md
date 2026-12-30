@@ -2,6 +2,22 @@
 
 Versions with a release have their date and a link. The numbers between them were given to builds for tests.
 
+## v1.50
+
+Batch files, as in DOS now:
+
+- `CALL` runs programs and commands of the shell, too: `CALL GAME.EXE`, `CALL SET X=1`. It did only batch files, and nothing at all at the prompt.
+- A batch file that starts another one without `CALL` ends there. It went on with its next line after the other one, and files that start each other stopped with `Out of memory` after eight. Check your `AUTOEXEC.BAT`: what stands below such a line needs a `CALL` before the name.
+- A line that is longer than 126 characters with its variables is left out with `Line too long.`, and the file goes on. It ended there.
+- `%1` to `%9`: `,`, `;` and `=` separate the parameters, as a space does. A parameter with one of them needs quotes: `CALL X "A=B"`.
+- `NAME` without an extension: `NAME.COM`, `NAME.EXE` and `NAME.BAT` of one directory come before those of the next one in `PATH`. A program anywhere in `PATH` came before `NAME.BAT` of the current directory.
+- `ERRORLEVEL` stays as the last program left it when a batch file is started by its name without `.BAT`; it was 2 then.
+- `LH NAME.BAT` works with the extension, too.
+
+Disks:
+
+- `VOL` shows the serial number of the disk, not 0000-0000: INT 21h, AH=69h did not work.
+
 ## v1.49
 
 - There is no empty line any more before the output of a program, which came into the file of `PROGRAM > FILE`, too.
