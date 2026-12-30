@@ -15,6 +15,12 @@
 #include <signal.h>
 #include <ucontext.h>
 #include <string.h>
+#if EMULATE_LTEMS
+#include <stdint.h>
+uint32_t pload32(uint32_t a);
+void pstore8(uint32_t a, uint8_t v);
+void pstore32(uint32_t a, uint32_t v);
+#endif
 #include "../../src/fpu_state.h"
 #define CHECK_RAM_BOARDER_ENABLED 1      /* a wild address must not reach this program */
 #if F32_PAST_PAGES
@@ -100,6 +106,22 @@ static bool from_planes(uint32_t a, unsigned bytes, uint32_t *v)
     type iomem_read##bits(void *o, uint32_t a) { (void)o; uint32_t v; if (from_planes(a, (bits) / 8, &v)) return (type)v; last_read = a ^ (bits) << 24; return (type)(a * 0x9e3779b1u >> 7); } \
     void iomem_write##bits(void *o, uint32_t a, type v) { (void)o; if (to_planes(a, v, (bits) / 8)) return; bus_note(last_read); bus_note(a ^ (bits) << 26); bus_note(v); }
 IOMEM(8, uint8_t) IOMEM(16, uint16_t) IOMEM(32, uint32_t)
+#if EMULATE_LTEMS       /* the page frame of EMS: as the VGA, not RAM (fast16_test.c) */
+#define EMS_BYTES(bits, type) \
+    static type ems_r##bits(uint32_t a) { return iomem_read##bits(NULL, a); } \
+    static void ems_w##bits(uint32_t a, type v) { iomem_write##bits(NULL, a, v); } \
+    ems_read##bits##_fn ems_mem_read##bits = ems_r##bits; ems_write##bits##_fn ems_mem_write##bits = ems_w##bits;
+EMS_BYTES(8, uint8_t) EMS_BYTES(16, uint16_t) EMS_BYTES(32, uint32_t)
+ems_span_ptr_fn ems_mem_span_ptr;
+uint8_t ems_pages[4];
+uint32_t ems_backing_linear_base;
+uint32_t pload32(uint32_t a) { return VGA_WINDOW(a) || EMS_WINDOW(a) ? iomem_read32(NULL, a) : *(uint32_t *)(PC_RAM + a); }
+void pstore8(uint32_t a, uint8_t v) { if (VGA_WINDOW(a) || EMS_WINDOW(a)) iomem_write8(NULL, a, v); else { guest_note_write_n(a, 1u); PC_RAM[a] = v; } }
+void pstore32(uint32_t a, uint32_t v) { if (VGA_WINDOW(a) || EMS_WINDOW(a)) iomem_write32(NULL, a, v); else { guest_note_write_n(a, 4u); *(uint32_t *)(PC_RAM + a) = v; } }
+#define DEVICE_AT (below(2) ? 0xA0000u : 0xD0000u)
+#else
+#define DEVICE_AT 0xA0000u
+#endif
 /* Like VBE 101h (vga.c): a copy ends with a band, here of 64 bytes, also in the
  * middle of an element. */
 uint32_t pc_guest_video_write(uint32_t s, const uint8_t *data, uint32_t d, uint32_t n)
@@ -151,7 +173,7 @@ static uint32_t place(void)      /* an address, mostly of RAM */
 {
     switch (below(16)) {
         case 0: return below(LOW - 0x2000u) + 0x1000u;
-        case 1: return below(8) ? below(LOW) : 0xA0000u + below(0x10000u);
+        case 1: return below(8) ? below(LOW) : DEVICE_AT + below(0x10000u);
         case 2: return 0x13C000u + below(0x4010u);      /* the end of memory */
         case 3: return below(4) ? 0x100000u + below(0x100u) : 0xFFF00u + below(0x200u);
         default: return 0x101000u + below(0x3A000u);
@@ -708,7 +730,7 @@ static void a_loop(bool constants)
     for (unsigned k = 0; k < 7; ++k) {
         begin();
         put((uint8_t)(0xB8 | seven[k]));
-        put32(k >= 4 ? below(0x400) : below(3) ? place() : 0xA0000u + below(below(4) ? 0xF000u : 0x10000u));
+        put32(k >= 4 ? below(0x400) : below(3) ? place() : DEVICE_AT + below(below(4) ? 0xF000u : 0x10000u));
     }
     const unsigned head = code_len, patched = constants ? 2 : below(4);
     for (unsigned n = 1 + below(constants ? 5 : 10); n--;) {
