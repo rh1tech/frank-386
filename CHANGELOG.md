@@ -2,7 +2,9 @@
 
 Versions with a release have their date and a link. The numbers between them were given to builds for tests.
 
-## v1.50
+## v1.50 (2026-12-30)
+
+[Release](https://github.com/DnCraptor/murm386/releases/tag/v.1.50)
 
 Batch files, as in DOS now:
 

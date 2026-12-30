@@ -2,7 +2,7 @@
 
 Firmware that turns an RP2350 board into a PC/AT-compatible computer: a 386 with a native BIOS and FreeDOS 7.1 kernel, VGA or HDMI output, disks on the SD card or a USB drive, PS/2 and USB input, Sound Blaster and AdLib. It also has WINN, a native implementation of the Windows 3.x API.
 
-Current version: **1.47**. What is new: [CHANGELOG.md](CHANGELOG.md). Files: [Releases](https://github.com/DnCraptor/murm386/releases). More documentation: [wiki](https://github.com/DnCraptor/murm386/wiki/Overview) and `docs/`.
+Current version: **1.50**. What is new: [CHANGELOG.md](CHANGELOG.md). Files: [Releases](https://github.com/DnCraptor/murm386/releases). More documentation: [wiki](https://github.com/DnCraptor/murm386/wiki/Overview) and `docs/`.
 
 ## Builds
 
@@ -18,7 +18,7 @@ One `.uf2` file for each board, with or without paging, with or without EMS, and
 
 VGA or HDMI and the sound output are detected at the start or selected in the settings (Win+F11), so there are no separate files for them.
 
-The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.47-emm-jit32.uf2`:
+The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.50-emm-jit32.uf2`:
 
 | Part | Meaning |
 |---|---|
@@ -27,7 +27,7 @@ The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.47-emm-jit32.
 | `386` | the processor |
 | `HSTX` | M2, PC, C2: VGA and HDMI by the HSTX block of the RP2350. Without it: by PIO, the only way on M1 and Z2, see below |
 | `504MHz-1.6V-P66` | clock and voltage of the RP2350, PSRAM up to 66 MHz. These are the defaults, `config.ini` can change them |
-| `v1.47` | the version |
+| `v1.50` | the version |
 | `emm` | with 2 MB of EMS, see [EMM](#emm-for--emmuf2-only). Slower than without: take it only for programs that need EMS |
 | `jit32` | with the translator from x86 to ARM, always together with `p` |
 
@@ -55,7 +55,7 @@ The authoritative GPIO map is `src/board_config.h`. Board-specific Pico SDK head
 
 ## Programs for the disk
 
-GCC, TinyCC, WINN (the native Windows), Frank DEV Commander and native Doom, Duke Nukem 3D and UFO: Enemy Unknown are not in the firmware. They are files for the disk, in one archive with the release: `murm386-v1.47-programs.zip`.
+GCC, TinyCC, WINN (the native Windows), Frank DEV Commander and native Doom, Duke Nukem 3D and UFO: Enemy Unknown are not in the firmware. They are files for the disk, in one archive with the release: `murm386-v1.50-programs.zip`.
 
 1. Unpack it to the root of the SD card, which is the disk C: of the PC. That gives `C:\WINN`, `C:\GCC`, `C:\TCC`, `C:\FDC` and `C:\NATIVE`; nothing else on the card changes.
 2. Add three lines to `AUTOEXEC.BAT` (`FDAUTO.BAT`, if there is one) and `FILES=60` to `CONFIG.SYS`, as `MURM386.TXT` in the archive says.

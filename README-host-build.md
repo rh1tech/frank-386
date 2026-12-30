@@ -52,7 +52,7 @@ Video by HSTX needs 504 MHz: with another clock M2, PC and C2 are built with PIO
 
 A build directory that Visual Studio/MSBuild made is made anew, as the scripts use Ninja.
 
-The firmware is written to `bin/<build type>/`, for example `bin/Release/m2p2p-386-HSTX-504MHz-1.6V-P66-v1.47-jit32.uf2`.
+The firmware is written to `bin/<build type>/`, for example `bin/Release/m2p2p-386-HSTX-504MHz-1.6V-P66-v1.50-jit32.uf2`.
 
 ## All of them
 
