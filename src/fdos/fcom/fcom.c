@@ -14,6 +14,7 @@ extern "C" int snprintf(char *s, size_t n, const char *fmt, ...);
 #define FCOM_LOCAL_STATIC_ASSERT_MACRO 1
 #endif
 extern "C" {
+#include <pico.h>
 #include "fdos/hdrs.h"
 #include "bios/bios.h"
 #include "fdos/fcom/fcom.h"
@@ -199,12 +200,32 @@ int fcom_is_command_com(const char *name)
 using fdos_guest::linear_t;
 using fdos_guest::scalar_proxy;
 
+#if !defined(NO_PAGING)
+static __attribute__((noinline)) void *fcom_load_copy(linear_t addr, size_t size)
+{
+  void *copy = malloc(size);
+
+  /* Going on with another text could delete the wrong file. */
+  if (copy == NULL)
+    panic("FCOM: out of memory");
+  guest_read_block(addr, copy, size);
+  return copy;
+}
+#endif
+
+/*
+ * With paging: a copy of a guest buffer, read when it is first used and
+ * written back at the end of its life if it could have been changed. It is in
+ * the heap. On the stack these copies took 1.5 to 2 KB of 12 for each FOR or
+ * CALL that waits for its command, and a program started from a few of them
+ * found no stack left.
+ */
 template <typename T, size_t N>
 class fcom_buffer_ref {
 public:
   __attribute__((always_inline)) explicit fcom_buffer_ref(linear_t addr)
 #if !defined(NO_PAGING)
-      : addr_(addr), loaded_(false), dirty_(false) {}
+      : addr_(addr), buffer_(NULL), dirty_(false) {}
 #else
       : ptr_(reinterpret_cast<T *>(X86_RAM_BASE + addr)) {}
 #endif
@@ -214,15 +235,14 @@ public:
 
 #if !defined(NO_PAGING)
   fcom_buffer_ref(fcom_buffer_ref &&other) noexcept
-      : addr_(other.addr_), loaded_(other.loaded_), dirty_(other.dirty_) {
-    if (loaded_)
-      memcpy(buffer_, other.buffer_, sizeof(buffer_));
+      : addr_(other.addr_), buffer_(other.buffer_), dirty_(other.dirty_) {
+    other.buffer_ = NULL;
     other.dirty_ = false;
   }
 
   ~fcom_buffer_ref() {
-    if (dirty_)
-      guest_write_block(addr_, buffer_, sizeof(buffer_));
+    commit();
+    free(buffer_);
   }
 #else
   fcom_buffer_ref(fcom_buffer_ref &&) = default;
@@ -278,7 +298,7 @@ public:
   __attribute__((always_inline)) void commit() {
 #if !defined(NO_PAGING)
     if (dirty_) {
-      guest_write_block(addr_, buffer_, sizeof(buffer_));
+      guest_write_block(addr_, buffer_, N * sizeof(T));
       dirty_ = false;
     }
 #endif
@@ -287,14 +307,11 @@ public:
 private:
 #if !defined(NO_PAGING)
   __attribute__((always_inline)) void load() const {
-    if (!loaded_) {
-      guest_read_block(addr_, buffer_, sizeof(buffer_));
-      loaded_ = true;
-    }
+    if (buffer_ == NULL)
+      buffer_ = static_cast<T *>(fcom_load_copy(addr_, N * sizeof(T)));
   }
   linear_t addr_;
-  mutable T buffer_[N];
-  mutable bool loaded_;
+  mutable T *buffer_;
   mutable bool dirty_;
 #else
   T *ptr_;
@@ -7592,14 +7609,6 @@ static int exec_external(CPU *cpu, UWORD command_psp, const fcom_guest_ref &g,
 
   build_tail(g, args);
   strcpy(g.program(), g.filename());
-
-  /*
-   * INT 21h/AH=0Ah leaves the entered command visible on the current
-   * console row.  Terminate the parent command line before EXEC: exec_program()
-   * is synchronous, so doing this after it returns is already too late for
-   * the child's first output.
-   */
-  dos_puts(cpu, command_psp, g, "\r\n");
 
   /* Explicit drive/path names are never searched through PATH. */
   if (path_is_explicit(g.program())) {

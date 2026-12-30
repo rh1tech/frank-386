@@ -2,6 +2,12 @@
 
 Versions with a release have their date and a link. The numbers between them were given to builds for tests.
 
+## v1.49
+
+- There is no empty line any more before the output of a program, which came into the file of `PROGRAM > FILE`, too.
+- In the files without `p` after the board: a program starts from many levels of `CALL`, `FOR` and `COMMAND /C`. Before, there was `native stack low` and `Bad command or filename` after a few of them. The shell has its copies of guest memory in the heap now, not on the stack.
+- `tools/shell_test`: a test of the shell for the board, `C:\SHTEST\RUN.BAT`.
+
 ## v1.48
 
 The command shell:

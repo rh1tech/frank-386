@@ -1,8 +1,14 @@
-# Batch files in the shell
+# A test of the shell
 
-`card/` is the root of an empty disk C:, a FAT image or an SD card. Its `AUTOEXEC.BAT` runs `T.BAT`, which writes `C:\R.TXT`. Without the `CR`s it is to be the same as `expect.txt`; on the screen there are five lines, `on the screen 1` to `on the screen 5`.
+`SHTEST/` goes to the root of drive C:, and there
 
-`T.BAT` has `FOR` with lists, patterns, nested and in called files, `CALL` and `IF` with a redirected output, `REN`, pipes, `SET /E`, `GOTO`, `WHICH` and `DEL *.*`.
+    C:\SHTEST\RUN.BAT
+
+It takes a few seconds and ends with `SHELL TEST: PASSED`, or with the number of the first line of `C:\SHTEST\W\R.TXT` that is not as in `EXPECT.TXT`. It writes only into `C:\SHTEST\W` and may be run again.
+
+What it does: `FOR` with lists, patterns, nested and in called files, `CALL` and `IF` with a redirected output, programs started from there, `REN`, pipes, `SET /E`, `SHIFT`, `GOTO`, `WHICH`, `DIR` and `DEL *.*`, all in a second shell (`COMMAND /C`).
+
+`TXTCMP.COM` compares two short files: `nasm -f bin -o SHTEST/TXTCMP.COM txtcmp.asm`.
 
 Run it on a firmware with `p` after the board and on one without: with paging the shell works on copies of its buffers (`fcom_buffer_ref` in `src/fdos/fcom/fcom.c`). Two rules follow from this:
 
