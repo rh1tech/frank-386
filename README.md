@@ -210,6 +210,11 @@ In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager hig
 
 This version was made and tried on M2, mostly without paging. For M1, PC, Z2 and C2, and for the `emm` files, there are no reports yet; in an emulator of the RP2350 all of them start to the DOS prompt. Video by HSTX is new on PC and C2; for the RP2350pc it follows the schematic of Olimex.
 
+### Olimex RP2350pc
+
+- [ ] A picture in the files without `HSTX`: the PIO driver writes six data pins in a row (`drivers/hdmi/hdmi.c:1662`), and here the clock is between them (GPIO14 and 15).
+- [ ] Sound without HDMI: the board has a codec at GPIO23 and GPIO28 to 31, and no driver for it (`drivers/audio/audio.c:322`).
+
 ### Guest-RAM paging speed
 
 - [x] Table of cached pages for the CPU, `REP MOVS` and `REP STOS` by blocks.

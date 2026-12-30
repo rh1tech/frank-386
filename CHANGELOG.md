@@ -24,7 +24,7 @@ Everything since v.1.38; v1.39 to v1.46 were not released.
 - Two new adapters in Win+F11: `HERCULES` (Hercules Graphics Card and MDA text) and `TGA` (Tandy 1000).
 - `VGA512`: 512 KiB of video memory with VBE 101h (640×480, 256 colors), with guest RAM in PSRAM.
 - VBE 10Dh, 10Eh and 10Fh (320×200 with 15, 16 and 24 bits a pixel); 800×600 on HSTX VGA, HSTX HDMI and PIO HDMI.
-- PC and C2 have video by HSTX, as M2 (files with `-HSTX`): all pixels of the modes with 256 colors, and sound through the HDMI cable. The Olimex RP2350pc has the HDMI pins in another order than the PICO-PC; these files follow its schematic, the PIO driver cannot.
+- PC and C2 have video by HSTX, as M2 (files with `-HSTX`): all pixels of 640×400 and 640×480 with 256 colors, and sound through the HDMI cable. The Olimex RP2350pc has the HDMI pins in another order than the PICO-PC; these files follow its schematic, the PIO driver cannot.
 - CGA modes in the BIOS; mode 0Fh for monochrome displays; 640×400 with 256 colors is sharper on HSTX HDMI.
 
 ### Sound
