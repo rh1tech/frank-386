@@ -37,6 +37,8 @@ target_link_options(usbhid INTERFACE
     LINKER:--wrap=hcd_edpt_open
     LINKER:--wrap=hcd_edpt_xfer
     LINKER:--wrap=hcd_event_handler
+    # usbhost_guard.c: when an interrupt endpoint was armed
+    LINKER:--wrap=hw_endpoint_xfer_start
 )
 
 message(STATUS "USB runtime roles enabled: HOST HID+CDC / DEVICE MSC")

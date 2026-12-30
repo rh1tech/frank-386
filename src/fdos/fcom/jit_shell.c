@@ -92,6 +92,8 @@ static void say_clocks(const struct jit_shell *shell, const char *before)
     if (usbhost_guard_seen[0] || usbhost_guard_seen[1] || usbhost_guard_seen[2])
         say(shell, "USB, would have stopped us: wake signals %lu, wrong toggles %lu, quick connects %lu\n",
             (unsigned long)usbhost_guard_seen[0], (unsigned long)usbhost_guard_seen[1], (unsigned long)usbhost_guard_seen[2]);
+    if (usbhost_guard_seen[3])
+        say(shell, "USB devices that were silent and are heard again: %lu\n", (unsigned long)usbhost_guard_seen[3]);
 #endif
 #endif
 }
