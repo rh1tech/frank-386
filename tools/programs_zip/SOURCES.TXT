@@ -1,0 +1,38 @@
+Licenses of the programs and their sources
+==========================================
+
+murm386 @VERSION@: https://github.com/DnCraptor/murm386/tree/@TAG@
+frank-dev v1.00:
+https://github.com/rh1tech/frank-dev/tree/ab53dbd596049701e0a99f84ee65feaacbfca550
+
+What                          License        Sources
+----------------------------  -------------  --------------------------------
+WINN\                         MURM386.TXT    murm386: apps/win, apps/winapps,
+                                             apps/windll, apps/windrv
+GCC\GCC.COM                   MURM386.TXT    murm386: apps/gcc
+GCC\ELF2EZ.COM,               MURM386.TXT    murm386: apps/elf2ez
+  TCC\ELF2EZ.COM
+GCC\CC1.EXE (GCC 2.95.3)      GPL-2.TXT      frank-dev: third_party/gcc-2.95.3,
+                              or later       tools/gcc295
+GCC\FKAS.COM                  GPL-3.TXT      frank-dev; murm386: apps/fkas
+                              or later
+GCC\INCLUDE\                  GPL-3.TXT      frank-dev: src/cc/include
+                              or later
+GCC\TCC.COM, TCC\             LGPL-21.TXT    murm386: apps/tcc
+                              or later
+FDC\                          GPL-3.TXT      murm386: apps/fc; frank-dev
+                              or later
+NATIVE\DOOM\                  GPL-2.TXT,     murm386: apps/doom
+                              DOOM.TXT
+NATIVE\DUKE3D\                GPL-2.TXT,     https://github.com/DnCraptor/dukenukem3d
+                              for the Build
+                              engine that of
+                              Ken Silverman
+NATIVE\UFO\                   MURM386.TXT    murm386: apps/geoscape,
+                                             apps/tactical
+
+"Build Engine & Tools" Copyright (c) 1993-1997 Ken Silverman
+Ken Silverman's official web site: "http://www.advsys.net/ken"
+
+No data of the games is here. The names of the games and of Windows belong to
+their owners.

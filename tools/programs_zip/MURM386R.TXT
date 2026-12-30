@@ -1,0 +1,165 @@
+murm386 @VERSION@: программы для диска
+======================================
+
+Это нативные программы: код ARM, который DOS на murm386 запускает как любую
+другую программу. На настоящем PC они не работают. Берите их и прошивку из
+одного релиза.
+
+  WINN\            Native Windows: программный интерфейс Windows 3.x в коде
+                   ARM. Запускает свои программы и 16- и 32-разрядные
+                   программы Windows.
+  GCC\             компиляторы Си: GCC 2.95 и TinyCC, ассемблер, конвертер
+  TCC\             TinyCC с библиотеками, заголовками, примерами и исходниками
+  FDC\             Frank DEV Commander: файловый менеджер, редактор, оболочка
+                   компилятора
+  NATIVE\DOOM\     Doom           (нужен WAD от игры)
+  NATIVE\DUKE3D\   Duke Nukem 3D  (нужен DUKE3D.GRP от игры)
+  NATIVE\UFO\      GEOSCAPE и TACTICAL для UFO: Enemy Unknown
+                   (нужна русская версия игры для DOS)
+  LICENSES\        лицензии и где взять исходники
+
+DOS здесь нет: она вместе с командной оболочкой находится в прошивке.
+
+
+1. Скопировать на диск
+----------------------
+
+SD-карта - это диск C: эмулируемого PC. Распакуйте архив в корень карты:
+получатся C:\WINN, C:\GCC и так далее.
+
+Если вы подключаете образы дисков (Win+F12), поставьте там SD-CARD в First:
+тогда карта будет диском C: раньше образов, и по кабелю USB видна она.
+
+- Картридером: выключите плату, вставьте карту в компьютер, распакуйте.
+- Кабелем USB: нажмите Win+F10. Плата перезапустится как USB-диск, и карта
+  станет диском компьютера. Распакуйте, извлеките диск на компьютере, нажмите
+  Esc на плате (с USB-клавиатурой: отключите кабель).
+
+Файлы прежней версии в этих каталогах нужно заменить. Больше на карте ничего
+не меняется: ни C:\WINDOWS, ни CONFIG.SYS, ни AUTOEXEC.BAT.
+
+
+2. Настройка DOS
+----------------
+
+В конец C:\AUTOEXEC.BAT, а если есть C:\FDAUTO.BAT, то в него (DOS тогда
+читает только его), добавьте:
+
+    SET PATH=C:\GCC;C:\FDC;%PATH%
+    SET GCC_INCLUDE=C:\GCC\INCLUDE
+    SET TEMP=C:\TEMP
+
+В C:\CONFIG.SYS, а если есть C:\FDCONFIG.SYS, то в нём, должно быть:
+
+    FILES=60
+
+Если этих файлов нет, создайте их только с этими строками. Затем
+
+    MD C:\TEMP
+
+и перезапустите плату.
+
+
+3. WINN
+-------
+
+    CD \WINN
+    WIN
+
+WIN PROGRAM.EXE сразу запускает программу, WIN : не показывает логотип.
+В WINN\SYSTEM.INI:
+
+    shell=prog98.exe         вид Windows 95 (progman.exe: вид 3.1)
+    display.drv=VGA800.DRV   800x600, 16 цветов; с точкой с запятой в начале
+                             этой строки 640x480, 16 цветов
+
+Если на диске есть своя Windows 3.x, то есть два пути:
+
+а) Не трогать её и дать WINN её шрифты:
+
+    COPY C:\WINDOWS\SYSTEM\*.FON C:\WINN\SYSTEM
+    COPY C:\WINDOWS\SYSTEM\*.FOT C:\WINN\SYSTEM
+    COPY C:\WINDOWS\SYSTEM\*.TTF C:\WINN\SYSTEM
+
+б) Положить WINN поверх неё, чтобы были её программы (Write, Paintbrush и
+   другие) и всё, что в неё установлено:
+
+    CD \WINN
+    OVERWIN C:\WINDOWS
+
+   OVERWIN сохраняет то, что заменяет, в C:\WINDOWS\MSWIN: WIN.COM, программы
+   и DLL с теми же именами, WIN.INI, SYSTEM.INI и PROGMAN.INI. В PROGMAN.INI
+   он добавляет группы WINN, а два других файла не меняет. После этого
+   поправьте C:\WINDOWS\SYSTEM.INI: в [boot]
+
+    display.drv=VGA800.DRV
+
+   и в [drivers]
+
+    wave=SBWAVE.DLL
+    midi=MPUMIDI.DLL
+    midi1=OPLMIDI.DLL
+
+   Запуск: CD \WINDOWS и WIN. Прежняя Windows возвращается командами
+
+    COPY /Y C:\WINDOWS\MSWIN\*.* C:\WINDOWS
+    COPY /Y C:\WINDOWS\MSWIN\SYSTEM\*.* C:\WINDOWS\SYSTEM
+
+
+4. GCC и TinyCC
+---------------
+
+Для GCC нужна настройка из части 2. Программа из HELLO.C:
+
+    GCC -O2 HELLO.C -o HELLO.ELF
+    HELLO.ELF
+
+.ELF запускается в DOS как есть; .EXE из него меньше:
+
+    ELF2EZ /y -o HELLO.EXE HELLO.ELF
+
+TinyCC со своими библиотеками лежит в C:\TCC, настройка ему не нужна. Так
+собирается и запускается пример:
+
+    CD \TCC\SRC
+    CHECK.BAT
+
+Остальное в C:\TCC\README.TXT (по-английски).
+
+
+5. Frank DEV Commander
+----------------------
+
+    FDC
+
+F1 показывает клавиши, F10 - выход. Три файла из C:\FDC держите вместе.
+
+
+6. Игры
+-------
+
+Doom: скопируйте DOOM1.WAD, DOOM.WAD или DOOM2.WAD в C:\NATIVE\DOOM, затем
+
+    CD \NATIVE\DOOM
+    DOOM
+
+или положите программу рядом с WAD под другим именем, чтобы остался
+оригинальный DOOM.EXE:
+
+    COPY C:\NATIVE\DOOM\DOOM.EXE C:\DOOM\DOOMARM.EXE
+
+Duke Nukem 3D: то же самое с DUKE3D.GRP и C:\NATIVE\DUKE3D. SETUP.EXE там
+настраивает звук и управление и пишет DUKE3D.CFG; запустите его один раз
+перед DUKE3D.
+
+UFO: Enemy Unknown (X-COM), если игра в C:\UFO и в ней есть UFOEXE и UFO2EXE:
+
+    CD \NATIVE\UFO
+    PUTINTO C:\UFO
+
+Оригинальные программы остаются там как GEOSCAPE.ORG и TACTICAL.ORG, новые их
+читают. Запуск игры прежний, UFO.BAT.
+
+
+Сообщения об ошибках: https://github.com/DnCraptor/murm386/issues
+Подробнее о программах: https://github.com/DnCraptor/murm386/wiki

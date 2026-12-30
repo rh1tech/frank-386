@@ -53,6 +53,16 @@ M2, PC and C2 have files with `HSTX` and without. Take the one with it; the othe
 
 The authoritative GPIO map is `src/board_config.h`. Board-specific Pico SDK headers are in `boards/`.
 
+## Programs for the disk
+
+GCC, TinyCC, WINN (the native Windows), Frank DEV Commander and native Doom, Duke Nukem 3D and UFO: Enemy Unknown are not in the firmware. They are files for the disk, in one archive with the release: `murm386-v1.47-programs.zip`.
+
+1. Unpack it to the root of the SD card, which is the disk C: of the PC. That gives `C:\WINN`, `C:\GCC`, `C:\TCC`, `C:\FDC` and `C:\NATIVE`; nothing else on the card changes.
+2. Add three lines to `AUTOEXEC.BAT` (`FDAUTO.BAT`, if there is one) and `FILES=60` to `CONFIG.SYS`, as `MURM386.TXT` in the archive says.
+3. `CD \WINN` and `WIN` start Windows; `GCC -O2 HELLO.C -o HELLO.ELF` compiles; `FDC` is the commander.
+
+`MURM386.TXT` (in Russian `MURM386R.TXT`) and the [wiki](https://github.com/DnCraptor/murm386/wiki/Installing-Programs) have all of it: WINN beside or over an installed Windows 3.x, what the games need, licenses. The archive is made of [apps/compiled](apps/compiled) by [tools/programs_zip](tools/programs_zip).
+
 ## CPU and DOS
 
 - The processor is a 386, with an 80387 if it is switched on in the settings (Win+F11).
@@ -209,6 +219,11 @@ In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager hig
 ### Not run on a board yet
 
 This version was made and tried on M2, mostly without paging. For M1, PC, Z2 and C2, and for the `emm` files, there are no reports yet; in an emulator of the RP2350 all of them start to the DOS prompt. Video by HSTX is new on PC and C2; for the RP2350pc it follows the schematic of Olimex.
+
+### Batch files in the shell
+
+- [ ] `FOR %%F IN (A B C)` takes only the first item (`src/fdos/fcom/fcom.c:9398`), and `FOR %%F IN (*.TXT)` loses its place when its command looks for files itself, as `COPY` and `IF EXIST` do: both use `g.find()` (`src/fdos/fcom/fcom.c:9243`).
+- [ ] `%1` to `%9` are lost after a `REN` in the same batch file, which uses their buffer (`src/fdos/fcom/fcom.c:4192`). `SET NAME=%1` before it helps.
 
 ### Olimex RP2350pc
 

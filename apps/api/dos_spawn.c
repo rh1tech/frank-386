@@ -32,9 +32,9 @@ int dos_getenv_copy(const char *name, char *out, size_t cap)
     if (!name || !*name || strchr(name, '=') || !out || !cap) return -1;
     out[0] = 0;
     union REGS r = {0};
-    r.w.ax = 0x6200;
+    r.w.ax = 0x6200;                    /* leaves CF as it was: no check */
     int386(0x21, &r, &r);
-    if (r.x.cflag || !r.w.bx) return -1;
+    if (!r.w.bx) return -1;
     const uint32_t psp = (uint32_t)r.w.bx << 4;
     if (psp > 0x100000u - 0x2eu) return -1;
     const uint16_t seg = dos_phys_read16(psp + 0x2cu);
@@ -218,9 +218,8 @@ int dos_spawnv_env(const char *path, const char *const args[], uint16_t env_seg,
     r = (union REGS){0}; r.w.ax = 0x4b00;
     r.w.dx = offsetof(spawn_block, path); r.w.bx = offsetof(spawn_block, params);
     if (!call(seg, &r)) { result->dos_error = r.w.ax; goto done; }
-    r = (union REGS){0}; r.w.ax = 0x4d00;
+    r = (union REGS){0}; r.w.ax = 0x4d00;   /* leaves CF as it was, too */
     int386(0x21, &r, &r);
-    if (r.x.cflag) { result->dos_error = r.w.ax; goto done; }
     result->termination_type = r.h.ah; result->exit_code = r.h.al;
     rc = 0;
 done:

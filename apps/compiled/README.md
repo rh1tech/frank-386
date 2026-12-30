@@ -5,6 +5,11 @@ here and nowhere else, laid out as it is copied there. The places are in
 `apps/api/ez-publish.cmake`; intermediate files stay in the build
 directories, the firmware goes to `bin/`.
 
+A release has most of it as one archive for the root of the disk, with
+instructions: `tools/programs_zip/make.py` makes it. There WINN is the
+directory `WINN`, beside an installed Windows, and `OVERWIN.BAT` does what is
+said below.
+
 | Directory | On the disk | Contents |
 |-----------|-------------|----------|
 | `win31x/` | the Windows directory (`C:\WINDOWS`) | native Windows: `win.com`, `winn.exe`, the applications, the start-up logos, sample `.INI` files |
@@ -18,8 +23,10 @@ directories, the firmware goes to `bin/`.
 
 ## Copying `win31x` over an installed Windows 3.x
 
-- It replaces `WIN.COM` and, in `SYSTEM`, `COMMDLG.DLL`, `DDEML.DLL`,
-  `LZEXPAND.DLL`, `MMSYSTEM.DLL`, `OLECLI.DLL`, `OLESVR.DLL` and `VER.DLL`.
+- It replaces `WIN.COM`, `CALC`, `CLOCK`, `CONTROL`, `NOTEPAD`, `PROGMAN`,
+  `TASKMAN`, `WINFILE`, `WINHELP` and `WINMINE.EXE` and, in `SYSTEM`,
+  `COMMDLG.DLL`, `DDEML.DLL`, `LZEXPAND.DLL`, `MMSYSTEM.DLL`, `OLECLI.DLL`,
+  `OLESVR.DLL` and `VER.DLL`.
   Keep a copy of them if Microsoft's Windows is to start from there again.
 - `SYSTEM.INI` and `WIN.INI` are samples: over an installed Windows keep its
   own and take the lines needed, or its settings are lost.

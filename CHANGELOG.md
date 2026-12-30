@@ -68,6 +68,7 @@ With an ESP32 (ZiModem) as the USB modem on COM1:
 ### Files and builds
 
 - **New names.** There is no build with a fixed video adapter any more. `m2p2p-…` with a **p** after the board needs PSRAM and has no paging (`-np` in v.1.38); without the **p** it is the firmware with paging (`-RUNTIME-` in v.1.38). See [Builds](README.md#builds).
+- The programs for the disk come with the release, `murm386-v1.47-programs.zip`: WINN, GCC, TinyCC, Frank DEV Commander, native Doom, Duke Nukem 3D and UFO, with instructions ([README](README.md#programs-for-the-disk)). Those that were older than the libraries they use are built anew. `GCC` and `FDC` no longer report a compiler as missing that is in `PATH`.
 - 32 files: five boards, each with and without paging, each with and without EMS (`-emm`), and M2, PC and C2 with video by HSTX (`-HSTX`) or by PIO.
 - `build.sh` and `build.bat`: the translator is on by default with `--no-paging`; `--no-xlat` leaves it out. `--pio` builds M2, PC and C2 with PIO video.
 
