@@ -37,6 +37,7 @@ Windows takes the same options: `build.bat -M2 --no-paging`.
 | `-b`, `--board` or `-M1 -M2 -PC -Z2 -C2` | the board | `M1` |
 | `--no-paging` | guest RAM in QSPI PSRAM, no paging | with paging |
 | `--no-xlat` | with `--no-paging`: without the translator from x86 to ARM | with it |
+| `--pio` | M2, PC, C2: video by PIO instead of HSTX | HSTX at 504 MHz |
 | `--emm` | 2 MB of EMS | without |
 | `-c`, `--clock` or `-252 -378 -504` | clock of the RP2350, MHz | `504` |
 | `-p`, `--psram` | highest clock of the PSRAM, MHz | `66` |
@@ -47,11 +48,11 @@ Windows takes the same options: `build.bat -M2 --no-paging`.
 | `-j`, `--jobs` | parallel jobs | all |
 | `--clean` | delete the build directory first | Windows: always |
 
-M2 is built with HSTX, which needs 504 MHz. Clocks are defaults: `cpu_freq`, `psram_freq` and `flash_freq` in `config.ini` override them.
+Video by HSTX needs 504 MHz: with another clock M2, PC and C2 are built with PIO, as M1 and Z2 always are. What the two can do: [Builds](README.md#builds). Clocks are defaults: `cpu_freq` (not with HSTX), `psram_freq` and `flash_freq` in `config.ini` override them.
 
 A build directory that Visual Studio/MSBuild made is made anew, as the scripts use Ninja.
 
-The firmware is written to `bin/<build type>/`, for example `bin/Release/m2p2p-386-HSTX-504MHz-1.6V-P66-v1.46-jit32.uf2`.
+The firmware is written to `bin/<build type>/`, for example `bin/Release/m2p2p-386-HSTX-504MHz-1.6V-P66-v1.47-jit32.uf2`.
 
 ## All of them
 
@@ -59,7 +60,7 @@ The firmware is written to `bin/<build type>/`, for example `bin/Release/m2p2p-3
 ./build_all.sh
 ```
 
-or `build_all.bat`: five boards, each with and without paging, each with and without EMS, 20 files. Further options go to every build, `./build_all.sh -p 133` for example, except `--emm`. Every variant has its own directory in `build/all/`, so that none takes options from another one's CMake cache.
+or `build_all.bat`: five boards, each with and without paging, each with and without EMS, and M2, PC and C2 with HSTX and with PIO, 32 files. Further options go to every build, `./build_all.sh -p 133` for example, except `--emm` and `--pio`. Every variant has its own directory in `build/all/`, so that none takes options from another one's CMake cache.
 
 Video adapter, video output and sound output are selected when the firmware runs, not when it is built.
 
@@ -76,6 +77,7 @@ More options:
 
 | Option | Meaning |
 |---|---|
+| `M2P2_HSTX_AUDIO=OFF` | M2, PC, C2: video by PIO |
 | `FAST16_STATS=ON` | counters for the command `JITMODE` ([docs/JIT-commands.md](docs/JIT-commands.md)) |
 | `MIDI_GM_DLS=ON` | General MIDI from a wavetable on the SD card ([README](README.md#general-midi-wavetable)) |
 | `PIN_CLOCKS=ON` | the clocks of the build, not those of `config.ini` |

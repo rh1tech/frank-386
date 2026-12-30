@@ -20,6 +20,7 @@ set "DIAG=OFF"
 set "EMM=OFF"
 set "NO_PAGING=OFF"
 set "XLAT=ON"
+set "PIO=OFF"
 
 :parse
 if "%~1"=="" goto validate
@@ -35,6 +36,7 @@ if /I "%~1"=="--emm" set "EMM=ON"& shift& goto parse
 if /I "%~1"=="--no-paging" set "NO_PAGING=ON"& shift& goto parse
 if /I "%~1"=="--xlat" set "XLAT=ON"& shift& goto parse
 if /I "%~1"=="--no-xlat" set "XLAT=OFF"& shift& goto parse
+if /I "%~1"=="--pio" set "PIO=ON"& shift& goto parse
 
 if /I "%~1"=="-M1" set "BOARD=M1"& shift& goto parse
 if /I "%~1"=="-M2" set "BOARD=M2"& shift& goto parse
@@ -86,6 +88,11 @@ goto usage_error
 for %%B in (M1 M2 PC Z2 C2) do if /I "!BOARD!"=="%%B" set "BOARD=%%B"& set "BOARD_OK=1"
 if not defined BOARD_OK echo Invalid board: !BOARD! 1>&2& exit /b 2
 if "!NO_PAGING!"=="OFF" set "XLAT=OFF"
+rem HSTX has the video pins of these boards, and needs 504 MHz
+set "HSTX=OFF"
+for %%B in (M2 PC C2) do if "!BOARD!"=="%%B" set "HSTX=ON"
+if "!PIO!"=="ON" set "HSTX=OFF"
+if not "!CPU_SPEED!"=="504" set "HSTX=OFF"
 if "!CLEAN!"=="1" if exist "!BUILD_DIR!" rmdir /s /q "!BUILD_DIR!"
 
 rem build.bat/build_all.bat intentionally use Ninja.  If this directory was
@@ -121,12 +128,13 @@ echo   PSRAM max  : !PSRAM_SPEED! MHz
 echo   EMM        : !EMM!
 echo   NO_PAGING  : !NO_PAGING!
 echo   XLAT       : !XLAT!
+echo   HSTX       : !HSTX!
 echo   Build type : !BUILD_TYPE!
 echo   Build dir  : !BUILD_DIR!
 echo   Ninja      : !NINJA_EXE!
 echo.
 
-cmake -G Ninja "-DCMAKE_MAKE_PROGRAM:FILEPATH=!NINJA_EXE!" -S "%ROOT%." -B "!BUILD_DIR!" -DCMAKE_BUILD_TYPE=!BUILD_TYPE! -DBOARD=!BOARD! -DCPU_SPEED=!CPU_SPEED! -DPSRAM_SPEED=!PSRAM_SPEED! -DFORCE_HDMI=!FORCE_HDMI! -DFORCE_VGA=!FORCE_VGA! -DDEBUG_ENABLED=!DEBUG! -DDIAG_ENABLED=!DIAG! -DEMM=!EMM! -DNO_PAGING=!NO_PAGING! -DXLAT=!XLAT!
+cmake -G Ninja "-DCMAKE_MAKE_PROGRAM:FILEPATH=!NINJA_EXE!" -S "%ROOT%." -B "!BUILD_DIR!" -DCMAKE_BUILD_TYPE=!BUILD_TYPE! -DBOARD=!BOARD! -DCPU_SPEED=!CPU_SPEED! -DPSRAM_SPEED=!PSRAM_SPEED! -DFORCE_HDMI=!FORCE_HDMI! -DFORCE_VGA=!FORCE_VGA! -DDEBUG_ENABLED=!DEBUG! -DDIAG_ENABLED=!DIAG! -DEMM=!EMM! -DNO_PAGING=!NO_PAGING! -DXLAT=!XLAT! -DM2P2_HSTX_AUDIO=!HSTX!
 if errorlevel 1 exit /b %errorlevel%
 if defined JOBS (
     cmake --build "!BUILD_DIR!" --config "!BUILD_TYPE!" --parallel !JOBS!
@@ -154,6 +162,7 @@ echo   -p, --psram MHz
 echo       --hdmi / --vga
 echo       --debug / --diag / --emm / --no-paging
 echo       --no-xlat  with --no-paging: leave out the x86 to ARM translator
+echo       --pio  M2, PC, C2: video by PIO instead of HSTX
 echo       --build-type TYPE
 echo       --build-dir DIR
 echo   -j, --jobs N

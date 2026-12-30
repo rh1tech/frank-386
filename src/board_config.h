@@ -308,7 +308,9 @@ static inline char get_rp2350_package_letter(void) {
 //=============================================================================
 #ifdef BOARD_PC
 
-// HDMI Pins
+// HDMI Pins of the PICO-PC: CK- CK+ D0- D0+ D2- D2+ D1- D1+. The RP2350pc has
+// D0+ D0- CK+ CK- D2+ D2- D1+ D1-, for which the PIO driver has no program:
+// only the builds with HSTX have a picture there (hstx_video.c).
 #define HDMI_PIN_CLKN 12
 
 #define HDMI_BASE_PIN HDMI_PIN_CLKN

@@ -2,15 +2,15 @@
 
 Versions with a release have their date and a link. The numbers between them were given to builds for tests.
 
-## v1.46
+## v1.47
 
-Everything since v.1.38; v1.39 to v1.45 were not released.
+Everything since v.1.38; v1.39 to v1.46 were not released.
 
 ### Speed
 
 - **A new interpreter for 16-bit programs** (`fast16`, `src/xrip386/fast16_m33.S`): ARM assembly in SRAM instead of C in flash, for real mode, 16-bit protected mode, code in upper memory and x87. What runs often is translated into short pieces of ARM code, the *traces*.
 - **A new interpreter for 32-bit programs** (`fast32`): DOS extenders with a flat address space (Doom), and with paging (Quake, CWSDPMI). It has traces, too, and does x87 on the FPU of the RP2350. The display memory a program does not use is lent to the traces.
-- On one board (M2, 504 MHz, PSRAM 133 MHz and flash 100 MHz in the settings): Doom 1.9 with sound, `-timedemo demo1`, 1142 realtics, about 52 frames per second; Doom 286, `-nosound -timedemo demo1`, 70 frames per second, a little more than 3 with the builds of mid-December; Quake shareware, `-nosound +timedemo demo1`, 14.7 frames per second.
+- On one board (M2, 504 MHz, PSRAM 133 MHz and flash 100 MHz in the settings): Doom 1.9 with sound, `-timedemo demo1`, 1097 realtics, about 55 frames per second; Doom 286, `-nosound -timedemo demo1`, 70 frames per second, a little more than 3 with the builds of mid-December; Quake shareware, `-nosound +timedemo demo1`, 14.7 frames per second.
 - The interpreters are the default (`JITMODE 2`). `JITMODE 0` is the translator of v.1.38; `JITMODE 1` leaves out the traces.
 - `JITMODE` and `JITMEM` are commands of the shell (`docs/JIT-commands.md`). The programs `JITMODE.COM` and `JITMEM.COM` of older disks can be deleted.
 - The firmware with paging has `fast16`, too: always with PSRAM, without it for the adapters with up to 128 KiB of video memory. Pages are 1 KiB instead of 2 KiB, the page to replace is chosen better, `REP MOVS`, `REP STOS` and XMS moves go by blocks.
@@ -24,6 +24,7 @@ Everything since v.1.38; v1.39 to v1.45 were not released.
 - Two new adapters in Win+F11: `HERCULES` (Hercules Graphics Card and MDA text) and `TGA` (Tandy 1000).
 - `VGA512`: 512 KiB of video memory with VBE 101h (640×480, 256 colors), with guest RAM in PSRAM.
 - VBE 10Dh, 10Eh and 10Fh (320×200 with 15, 16 and 24 bits a pixel); 800×600 on HSTX VGA, HSTX HDMI and PIO HDMI.
+- PC and C2 have video by HSTX, as M2 (files with `-HSTX`): all pixels of the modes with 256 colors, and sound through the HDMI cable. The Olimex RP2350pc has the HDMI pins in another order than the PICO-PC; these files follow its schematic, the PIO driver cannot.
 - CGA modes in the BIOS; mode 0Fh for monochrome displays; 640×400 with 256 colors is sharper on HSTX HDMI.
 
 ### Sound
@@ -67,8 +68,8 @@ With an ESP32 (ZiModem) as the USB modem on COM1:
 ### Files and builds
 
 - **New names.** There is no build with a fixed video adapter any more. `m2p2p-…` with a **p** after the board needs PSRAM and has no paging (`-np` in v.1.38); without the **p** it is the firmware with paging (`-RUNTIME-` in v.1.38). See [Builds](README.md#builds).
-- 20 files: five boards, each with and without paging, each with and without EMS (`-emm`).
-- `build.sh` and `build.bat`: the translator is on by default with `--no-paging`; `--no-xlat` leaves it out.
+- 32 files: five boards, each with and without paging, each with and without EMS (`-emm`), and M2, PC and C2 with video by HSTX (`-HSTX`) or by PIO.
+- `build.sh` and `build.bat`: the translator is on by default with `--no-paging`; `--no-xlat` leaves it out. `--pio` builds M2, PC and C2 with PIO video.
 
 ## v.1.38 (2026-12-14)
 

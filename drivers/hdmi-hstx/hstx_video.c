@@ -31,6 +31,9 @@
 #include <hardware/structs/hstx_fifo.h>
 #include <hardware/structs/pads_bank0.h>
 #include <hardware/structs/dma_debug.h>
+#if defined(BOARD_PC)
+#include "board_config.h"
+#endif
 
 #if !PICO_RP2350
 #error "The HSTX backend requires RP2350"
@@ -242,14 +245,27 @@ static void __time_critical_func(hstx_configure_serializer)(void) {
         5u << HSTX_CTRL_CSR_CLKDIV_LSB |
         5u << HSTX_CTRL_CSR_N_SHIFTS_LSB |
         2u << HSTX_CTRL_CSR_SHIFT_LSB;
-    hstx_ctrl_hw->bit[0] = HSTX_CTRL_BIT0_CLK_BITS | HSTX_CTRL_BIT0_INV_BITS;
-    hstx_ctrl_hw->bit[1] = HSTX_CTRL_BIT0_CLK_BITS;
+    /* The pins in pairs: `clock`, and a digit of `lanes` for each lane, count from
+     * GPIO12; `minus` is the pin of a pair with the inverted signal. No table:
+     * it would be in flash. */
+#if defined(BOARD_PC)
+    // PICO-PC:  CK- CK+ D0- D0+ D2- D2+ D1- D1+
+    // RP2350pc: D0+ D0- CK+ CK- D2+ D2- D1+ D1-
+    const bool rp2350pc = board_is_rp2350pc();
+    const uint clock = rp2350pc ? 2u : 0u, lanes = rp2350pc ? 0x460u : 0x462u, minus = rp2350pc;
+#else
+    // CK- CK+ D0- D0+ D1- D1+ D2- D2+
+    const uint clock = 0u, lanes = 0x642u, minus = 0u;
+#endif
+    hstx_ctrl_hw->bit[clock + minus] = HSTX_CTRL_BIT0_CLK_BITS | HSTX_CTRL_BIT0_INV_BITS;
+    hstx_ctrl_hw->bit[clock + (minus ^ 1u)] = HSTX_CTRL_BIT0_CLK_BITS;
     for (uint lane = 0; lane < 3; ++lane) {
+        const uint pair = lanes >> lane * 4u & 15u;
         const uint32_t select =
             (lane * 10u) << HSTX_CTRL_BIT0_SEL_P_LSB |
             (lane * 10u + 1u) << HSTX_CTRL_BIT0_SEL_N_LSB;
-        hstx_ctrl_hw->bit[2u + lane * 2u] = select | HSTX_CTRL_BIT0_INV_BITS;
-        hstx_ctrl_hw->bit[3u + lane * 2u] = select;
+        hstx_ctrl_hw->bit[pair + minus] = select | HSTX_CTRL_BIT0_INV_BITS;
+        hstx_ctrl_hw->bit[pair + (minus ^ 1u)] = select;
     }
 }
 

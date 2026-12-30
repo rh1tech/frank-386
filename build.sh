@@ -20,6 +20,7 @@ DIAG="OFF"
 EMM="OFF"
 NO_PAGING="OFF"
 XLAT="ON"
+PIO="OFF"
 
 usage() {
     cat <<'USAGE'
@@ -33,6 +34,7 @@ Main options:
   -p, --psram MHz                   QSPI PSRAM max clock (default: 66)
       --hdmi                        Force HDMI output
       --vga                         Force VGA output
+      --pio                         M2, PC, C2: video by PIO instead of HSTX
       --debug                       Enable DEBUG_ENABLED
       --diag                        Enable DIAG_ENABLED
       --emm                         Enable EMM
@@ -52,6 +54,7 @@ Examples:
   ./build.sh -M1 -504 -p 66 --clean
   ./build.sh -M2 --hdmi
   ./build.sh -M2 --no-paging
+  ./build.sh -M2 --no-paging --pio
 USAGE
 }
 
@@ -82,6 +85,7 @@ while [[ $# -gt 0 ]]; do
         --no-paging) NO_PAGING="ON"; shift ;;
         --xlat) XLAT="ON"; shift ;;             # the default
         --no-xlat) XLAT="OFF"; shift ;;
+        --pio) PIO="ON"; shift ;;
         --clean|-clean) CLEAN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -90,6 +94,9 @@ done
 
 case "$BOARD" in M1|M2|PC|Z2|C2) ;; *) echo "Invalid board: $BOARD" >&2; exit 2 ;; esac
 [[ "$NO_PAGING" == "ON" ]] || XLAT="OFF"
+# HSTX has the video pins of these boards, and needs 504 MHz
+HSTX="OFF"
+case "$BOARD" in M2|PC|C2) [[ "$PIO" == "ON" || "$CPU_SPEED" != "504" ]] || HSTX="ON" ;; esac
 
 if [[ $CLEAN -eq 1 ]]; then
     rm -rf "$BUILD_DIR"
@@ -120,6 +127,7 @@ CMAKE_ARGS=(
     "-DEMM=$EMM"
     "-DNO_PAGING=$NO_PAGING"
     "-DXLAT=$XLAT"
+    "-DM2P2_HSTX_AUDIO=$HSTX"
 )
 
 printf 'murm386 build\n'
@@ -130,6 +138,7 @@ printf '  PSRAM max  : %s MHz\n' "$PSRAM_SPEED"
 printf '  EMM        : %s\n' "$EMM"
 printf '  NO_PAGING  : %s\n' "$NO_PAGING"
 printf '  XLAT       : %s\n' "$XLAT"
+printf '  HSTX       : %s\n' "$HSTX"
 printf '  Build type : %s\n' "$BUILD_TYPE"
 printf '  Build dir  : %s\n\n' "$BUILD_DIR"
 

@@ -219,16 +219,22 @@ message(STATUS "CPU target: 386 (XRIP)")
 # Firmware version string (set by release.sh or manually)
 # FIRMWARE_VERSION is derived from version.txt after parsing (see below)
 
-if(BOARD STREQUAL "M2")
-    option(M2P2_HSTX_AUDIO "Use HSTX VGA or HDMI with audio on M2P2" ON)
+# HSTX has GPIO12..19 only, and these boards have the video there. It needs
+# clk_sys at 504 MHz; OFF is the PIO driver, as on the other boards.
+if(BOARD MATCHES "^(M2|PC|C2)$")
+    if(CPU_SPEED STREQUAL "504")
+        set(HSTX_DEFAULT ON)
+    else()
+        set(HSTX_DEFAULT OFF)
+    endif()
+    option(M2P2_HSTX_AUDIO "VGA or HDMI with audio by HSTX (M2, PC, C2)" ${HSTX_DEFAULT})
 endif()
 
 # The autonomous C0 slave uses its own HSTX driver, just like M2 SLAVE.
 # Ignore a cached standalone M2P2_HSTX_AUDIO setting in a C0 build.
 if(M2P2_HSTX_AUDIO AND NOT (SLAVE AND BOARD STREQUAL "C0"))
-    if(NOT BOARD STREQUAL "M2" OR NOT PICO_BOARD STREQUAL "pico2"
-       OR NOT CPU_SPEED STREQUAL "504")
-        message(FATAL_ERROR "M2P2_HSTX_AUDIO requires BOARD=M2, PICO_BOARD=pico2 and CPU_SPEED=504")
+    if(NOT BOARD MATCHES "^(M2|PC|C2)$" OR NOT CPU_SPEED STREQUAL "504")
+        message(FATAL_ERROR "M2P2_HSTX_AUDIO requires BOARD=M2, PC or C2 and CPU_SPEED=504")
     endif()
     string(APPEND BUILD_NAME "-HSTX")
 endif()

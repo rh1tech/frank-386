@@ -2,43 +2,54 @@
 
 Firmware that turns an RP2350 board into a PC/AT-compatible computer: a 386 with a native BIOS and FreeDOS 7.1 kernel, VGA or HDMI output, disks on the SD card or a USB drive, PS/2 and USB input, Sound Blaster and AdLib. It also has WINN, a native implementation of the Windows 3.x API.
 
-Current version: **1.46**. What is new: [CHANGELOG.md](CHANGELOG.md). Files: [Releases](https://github.com/DnCraptor/murm386/releases). More documentation: [wiki](https://github.com/DnCraptor/murm386/wiki/Overview) and `docs/`.
+Current version: **1.47**. What is new: [CHANGELOG.md](CHANGELOG.md). Files: [Releases](https://github.com/DnCraptor/murm386/releases). More documentation: [wiki](https://github.com/DnCraptor/murm386/wiki/Overview) and `docs/`.
 
 ## Builds
 
-One `.uf2` file for each board, with or without paging, with or without EMS: 20 files.
+One `.uf2` file for each board, with or without paging, with or without EMS, and for M2, PC and C2 with video by HSTX or by PIO: 32 files.
 
-| Prefix | Board | Chip | Video | Sound |
+| Prefix | Board | Chip | Video | Sound (HDMI: files with `HSTX`) |
 |---|---|---|---|---|
 | `m1p2` | Murmulator 1.x, FRANK M1 pinout | RP2350 | VGA, HDMI | I2S, PWM |
-| `m2p2` | Murmulator 2.0, FRANK M2 pinout | RP2350 | VGA, HDMI (HSTX) | I2S, PWM, HDMI |
-| `PCp2` | Olimex RP2040-PICO-PC with a Pico 2, Olimex RP2350pc | RP2350 | HDMI | PWM (not on the RP2350pc) |
+| `m2p2` | Murmulator 2.0, FRANK M2 pinout | RP2350 | VGA, HDMI | I2S, PWM, HDMI |
+| `PCp2` | Olimex RP2040-PICO-PC with a Pico 2, Olimex RP2350pc | RP2350 | HDMI (RP2350pc: files with `HSTX` only) | HDMI; PWM on the PICO-PC |
 | `z0p2` | Waveshare RP2350-PiZero | RP2350B | HDMI | I2S, PWM |
-| `c2p2` | FRANK Core 2 | RP2350B | HDMI | I2S |
+| `c2p2` | FRANK Core 2 | RP2350B | HDMI | I2S, HDMI |
 
-Video and sound outputs are detected at the start or selected in the settings (Win+F11), so there are no separate files for them.
+VGA or HDMI and the sound output are detected at the start or selected in the settings (Win+F11), so there are no separate files for them.
 
-The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.46-emm-jit32.uf2`:
+The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.47-emm-jit32.uf2`:
 
 | Part | Meaning |
 |---|---|
 | `m2p2` | the board, see above |
 | **`p`** after the board | **needs QSPI PSRAM** and has no paging: the fastest one. Without the `p`: the firmware with paging, for boards **without PSRAM**, too |
 | `386` | the processor |
-| `HSTX` | M2 only: VGA and HDMI by the HSTX block of the RP2350 |
+| `HSTX` | M2, PC, C2: VGA and HDMI by the HSTX block of the RP2350. Without it: by PIO, the only way on M1 and Z2, see below |
 | `504MHz-1.6V-P66` | clock and voltage of the RP2350, PSRAM up to 66 MHz. These are the defaults, `config.ini` can change them |
-| `v1.46` | the version |
+| `v1.47` | the version |
 | `emm` | with 2 MB of EMS, see [EMM](#emm-for--emmuf2-only). Slower than without: take it only for programs that need EMS |
 | `jit32` | with the translator from x86 to ARM, always together with `p` |
 
 Which one to take:
 
-- the board has QSPI PSRAM: the file with **`p`**, `m2p2p-…-jit32.uf2` for M2;
-- it has none: the file without `p`, `m2p2-….uf2` for M2. The memory of the PC is then in a swap file on the SD card (on M1 also in SPI PSRAM).
+- the board has QSPI PSRAM: the file with **`p`**, `m2p2p-386-HSTX-…-jit32.uf2` for M2;
+- it has none: the file without `p`, `m2p2-386-HSTX-….uf2` for M2. The memory of the PC is then in a swap file on the SD card (on M1 also in SPI PSRAM).
 
 Without QSPI PSRAM the files with `p` stop at the start and say so. The start screen shows how much PSRAM was found.
 
 The files with `p` take 2.06 MB of flash. The usual 4 MB of an RP2350 board are enough; a board with only 2 MB takes the files without `p`.
+
+M2, PC and C2 have files with `HSTX` and without. Take the one with it; the other one is for a monitor that does not like it, or for another clock:
+
+| | with `HSTX` | without (PIO) |
+|---|---|---|
+| Clock (`cpu_freq`) | 504 MHz only | VGA 252 to 564 MHz, HDMI 504 to 564 |
+| Sound through the HDMI cable | yes | no |
+| 640×400 and 640×480 with 256 colors on HDMI | every pixel | every second pixel |
+| Colors on VGA | 13 levels of each color | 4 levels and dithering |
+| 800×600 on VGA | 60 Hz | 60 or 72 Hz |
+| Olimex RP2350pc | yes | no picture: its HDMI pins are in another order |
 
 The authoritative GPIO map is `src/board_config.h`. Board-specific Pico SDK headers are in `boards/`.
 
@@ -106,9 +117,9 @@ DEVICEHIGH=C:\LTEMM.EXE /P:D000
 
 ## Audio
 
-The sound goes out by I2S (a TDA1387), PWM or, on M2 with HDMI, by the HDMI cable; an AY-3-8910 or AY8930 on the audio pins can play the AY music. The emulated PC audio devices include PC speaker, AdLib/OPL, Sound Blaster-compatible paths, Tandy, Covox and Disney Sound Source support.
+The sound goes out by I2S (a TDA1387), PWM or, in the files with `HSTX`, by the HDMI cable; an AY-3-8910 or AY8930 on the audio pins can play the AY music. The emulated PC audio devices include PC speaker, AdLib/OPL, Sound Blaster-compatible paths, Tandy, Covox and Disney Sound Source support.
 
-The board decides what there is to choose from: PWM and I2S on M1, M2 and Z2, PWM on PC, I2S on C2.
+The board decides what there is to choose from: PWM and I2S on M1, M2 and Z2, PWM on PC, I2S on C2. The codec of the Olimex RP2350pc has no driver: its sound is on HDMI only, to be selected in the settings.
 
 ### General MIDI wavetable
 
@@ -163,7 +174,7 @@ If the board does not start with them, delete the lines on a PC, or hold **Del**
 ```sh
 ./build.sh -M2 --no-paging      # Linux, macOS, WSL; build.bat on Windows
 ./build.sh -M1                  # with paging
-./build_all.sh                  # all 20 files; build_all.bat on Windows
+./build_all.sh                  # all 32 files; build_all.bat on Windows
 ```
 
 See [README-host-build.md](README-host-build.md) for the toolchain, all options and direct CMake use. The files are written to `bin/<CMAKE_BUILD_TYPE>/`; their names are explained in [Builds](#builds).
@@ -181,11 +192,11 @@ At power-on these keys can be held on a PS/2 or USB keyboard: **V** for VGA, **H
 
 The item **VGA/HDMI** at the bottom of the settings (Win+F11) selects the output for every start. **Autodetect** is the default; **VGA** creates the file `force_vga` in `.config/386/<BOARD>/`, **HDMI** the file `force_dvi`, and Autodetect removes both. The files are written at once, the output changes with the next start.
 
-On M2P2 HSTX builds, VGA and HDMI share GPIO12–19. VGA uses an RGB222 resistor DAC: GPIO12/13 blue, GPIO14/15 green, GPIO16/17 red, GPIO18 HSYNC, GPIO19 VSYNC. Connect the VGA monitor before power-on for autodetection, or force VGA at boot. HSTX VGA runs at 640×480/60 Hz and uses four PWM steps per pixel for 13 intensity levels per color channel. VGA uses the board's local audio output. HSTX HDMI continues to offer VBE 102h (800×600) and LPCM audio.
+In the files with `HSTX`, VGA and HDMI share GPIO12–19. VGA uses an RGB222 resistor DAC: GPIO12/13 blue, GPIO14/15 green, GPIO16/17 red, GPIO18 HSYNC, GPIO19 VSYNC. Connect the VGA monitor before power-on for autodetection, or force VGA at boot. HSTX VGA runs at 640×480/60 Hz and uses four PWM steps per pixel for 13 intensity levels per color channel. VGA uses the board's local audio output. HSTX HDMI continues to offer VBE 102h (800×600) and LPCM audio.
 
 ### Physical audio output
 
-On boards with both I2S and PWM, **Autodetect** is the default and probes the audio pins at the start. The item **Audio output** in the settings creates a file in `.config/386/<BOARD>/` in the same way: `force_pwm`, `force_i2s`, `force_hdmi_audio` (M2), `force_hway` for an AY-3-8910 or `force_hway8930` for an AY8930; Autodetect removes them. It takes effect with the next start.
+On boards with both I2S and PWM, **Autodetect** is the default and probes the audio pins at the start. The item **Audio output** in the settings creates a file in `.config/386/<BOARD>/` in the same way: `force_pwm`, `force_i2s`, `force_hdmi_audio` (files with `HSTX`), `force_hway` for an AY-3-8910 or `force_hway8930` for an AY8930; Autodetect removes them. It takes effect with the next start.
 
 For automatic detection on dual-backend boards the firmware first drives the probe pins low for 50 ms to discharge residual RC-filter charge, then uses the same `testPins()` electrical-link test used by video detection. A probe that still reads HIGH under pull-down is treated as external back-feed and falls back to PWM. The selected backend is initialized after `config.ini` has been loaded.
 The Win+F11 **NumPad Mouse** item turns the numeric keypad into a mouse for machines without a real one: 8/2/4/6 (and 5 as down) move the cursor, 7/9/1/3 move diagonally, keypad Enter is the left button and keypad 0 the right one. A short press moves one mickey; a held key speeds up, and the common **Mouse speed** scaler applies. It works only while the guest's NumLock is off, so NumLock gives the keypad digits back without opening the menu. It is not exclusive with a PS/2, USB or NES mouse. The INT 33h driver is installed at boot, so if no mouse was enabled, save with Enter and restart once.
@@ -197,7 +208,7 @@ In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager hig
 
 ### Not run on a board yet
 
-This version was made and tried on M2, mostly without paging. For M1, PC, Z2 and C2, and for the `emm` files, there are no reports yet; in an emulator of the RP2350 all of them start to the DOS prompt.
+This version was made and tried on M2, mostly without paging. For M1, PC, Z2 and C2, and for the `emm` files, there are no reports yet; in an emulator of the RP2350 all of them start to the DOS prompt. Video by HSTX is new on PC and C2; for the RP2350pc it follows the schematic of Olimex.
 
 ### Guest-RAM paging speed
 
