@@ -19,7 +19,7 @@ DEBUG="OFF"
 DIAG="OFF"
 EMM="OFF"
 NO_PAGING="OFF"
-XLAT="OFF"
+XLAT="ON"
 
 usage() {
     cat <<'USAGE'
@@ -37,7 +37,7 @@ Main options:
       --diag                        Enable DIAG_ENABLED
       --emm                         Enable EMM
       --no-paging                   Disable guest-RAM paging
-      --xlat                        Enable the x86 -> ARM loop translator
+      --no-xlat                     With --no-paging: leave out the x86 -> ARM translator
       --build-type TYPE             CMake build type (default: Release)
       --build-dir DIR               Build directory (default: ./build)
   -j, --jobs N                      Parallel build jobs
@@ -51,7 +51,7 @@ Short forms:
 Examples:
   ./build.sh -M1 -504 -p 66 --clean
   ./build.sh -M2 --hdmi
-  ./build.sh -M2 --no-paging --xlat
+  ./build.sh -M2 --no-paging
 USAGE
 }
 
@@ -80,7 +80,8 @@ while [[ $# -gt 0 ]]; do
         --diag) DIAG="ON"; shift ;;
         --emm) EMM="ON"; shift ;;
         --no-paging) NO_PAGING="ON"; shift ;;
-        --xlat) XLAT="ON"; shift ;;
+        --xlat) XLAT="ON"; shift ;;             # the default
+        --no-xlat) XLAT="OFF"; shift ;;
         --clean|-clean) CLEAN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -88,6 +89,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$BOARD" in M1|M2|PC|Z2|C2) ;; *) echo "Invalid board: $BOARD" >&2; exit 2 ;; esac
+[[ "$NO_PAGING" == "ON" ]] || XLAT="OFF"
 
 if [[ $CLEAN -eq 1 ]]; then
     rm -rf "$BUILD_DIR"

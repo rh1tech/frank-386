@@ -116,6 +116,7 @@ else()
 # boards with PSRAM, and without it for the video profiles whose page cache is
 # not there (MCGA, EGA128, VGA128, TGA, Hercules). XRIP runs the rest.
     option(FAST16 "Fast interpreter for real-mode code, in RAM_4_EXT" ON)
+    set(XLAT OFF)       # the translator needs NO_PAGING
 endif()
 # CPU overclock configuration (252, 378, 504 MHz)
 # 252 - very basic overclock, 378 = stable overclock, 504 = high overclock

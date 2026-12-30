@@ -2291,7 +2291,6 @@ static void bios_post_hdd_text(char *dst, size_t dst_size, uint8_t bios_index)
 
 static void bios_post_components(PC *pc, size_t psram_size)
 {
-    (void)psram_size;
     char left[40], right[40];
     char serial[40], parallel[40];
     char hdd[6][40];
@@ -2323,10 +2322,8 @@ static void bios_post_components(PC *pc, size_t psram_size)
     if (ega128_paging_active())
         snprintf(right, sizeof(right), "%s", ega128_paging_post_label());
     else
-        snprintf(right, sizeof(right), "QSPI PSRAM Up to 16 MB");
-#else
-    snprintf(right, sizeof(right), "QSPI PSRAM Up to 16 MB");
 #endif
+        snprintf(right, sizeof(right), "PSRAM    : %u MB QSPI", (unsigned)(psram_size >> 20));
     bios_post_table_row(pc, left, right);
 #if EMULATE_LTEMS
     if (phys_mem_size >= (4u << 20)) {

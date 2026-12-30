@@ -19,7 +19,7 @@ set "DEBUG=OFF"
 set "DIAG=OFF"
 set "EMM=OFF"
 set "NO_PAGING=OFF"
-set "XLAT=OFF"
+set "XLAT=ON"
 
 :parse
 if "%~1"=="" goto validate
@@ -34,6 +34,7 @@ if /I "%~1"=="--diag" set "DIAG=ON"& shift& goto parse
 if /I "%~1"=="--emm" set "EMM=ON"& shift& goto parse
 if /I "%~1"=="--no-paging" set "NO_PAGING=ON"& shift& goto parse
 if /I "%~1"=="--xlat" set "XLAT=ON"& shift& goto parse
+if /I "%~1"=="--no-xlat" set "XLAT=OFF"& shift& goto parse
 
 if /I "%~1"=="-M1" set "BOARD=M1"& shift& goto parse
 if /I "%~1"=="-M2" set "BOARD=M2"& shift& goto parse
@@ -84,6 +85,7 @@ goto usage_error
 :validate
 for %%B in (M1 M2 PC Z2 C2) do if /I "!BOARD!"=="%%B" set "BOARD=%%B"& set "BOARD_OK=1"
 if not defined BOARD_OK echo Invalid board: !BOARD! 1>&2& exit /b 2
+if "!NO_PAGING!"=="OFF" set "XLAT=OFF"
 if "!CLEAN!"=="1" if exist "!BUILD_DIR!" rmdir /s /q "!BUILD_DIR!"
 
 rem build.bat/build_all.bat intentionally use Ninja.  If this directory was
@@ -150,7 +152,8 @@ echo   -b, --board M1^|M2^|PC^|Z2^|C2
 echo   -c, --clock MHz
 echo   -p, --psram MHz
 echo       --hdmi / --vga
-echo       --debug / --diag / --emm / --no-paging / --xlat
+echo       --debug / --diag / --emm / --no-paging
+echo       --no-xlat  with --no-paging: leave out the x86 to ARM translator
 echo       --build-type TYPE
 echo       --build-dir DIR
 echo   -j, --jobs N
