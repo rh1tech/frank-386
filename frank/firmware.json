@@ -1,0 +1,68 @@
+{
+  "$schema": "https://raw.githubusercontent.com/rh1tech/frank-firmware/main/schema/firmware.schema.json",
+  "schema": 1,
+  "slug": "murm386",
+  "name": "murm386",
+  "category": "computer",
+  "authors": ["DnCraptor", "xrip", "Mikhail Matveev", "Chunhui He"],
+  "psram": "optional",
+  "audio": ["I2S", "PWM", "HDMI"],
+  "text": {
+    "en": {
+      "excerpt": "A 386 PC with its own FreeDOS, a translator from x86 to ARM code, Sound Blaster, WiFi and a native Windows 3.x.",
+      "summary": "A PC/AT-compatible computer with a 386 and an optional 387. The BIOS and the FreeDOS 7.1 kernel are in the firmware, and the SD card itself is drive C:, so no ROM files or disk images are needed. Code that runs often is translated to ARM. The files with p after the board (m2p2p) need QSPI PSRAM and are the fastest ones; the others also run without it. The release has an archive of programs for the card: WINN (a native implementation of the Windows 3.x API), GCC, TinyCC, a file manager with an editor, and native Doom, Duke Nukem 3D and UFO: Enemy Unknown; the games need their own data files.",
+      "highlights": [
+        "Hercules, Tandy, MCGA, EGA and VGA up to 512 KB, with VESA modes; VGA or HDMI is detected at the start.",
+        "Sound Blaster, AdLib, Tandy, Covox, Disney Sound Source, the PC speaker and General MIDI.",
+        "WiFi through a USB modem: a packet driver for DOS programs, WGET, PING and a text browser in the shell, and WinWeb, a graphical browser for WINN.",
+        "WINN runs native programs and programs for Windows 3.x; GCC and TinyCC compile on the board.",
+        "Images of floppies, hard disks and CDs are changed while the PC runs, with Win+F12.",
+        "PS/2 and USB keyboards and mice, NES, SNES and USB gamepads.",
+        "Win+F10 shows the SD card or a disk image to another computer as a USB drive."
+      ]
+    },
+    "ru": {
+      "excerpt": "386-й компьютер со своим FreeDOS, трансляцией x86 в код ARM, Sound Blaster, WiFi и собственной Windows 3.x.",
+      "summary": "PC/AT-совместимый компьютер с процессором 386 и, по желанию, сопроцессором 387. BIOS и ядро FreeDOS 7.1 встроены в прошивку, диском C: служит сама SD-карта, поэтому файлы ПЗУ и образы дисков не нужны. Часто выполняемый код переводится в код ARM. Файлам с p после платы (m2p2p) нужна QSPI PSRAM, они самые быстрые; остальные работают и без неё. В релизе есть архив программ для карты: WINN (собственная реализация Windows 3.x API), GCC, TinyCC, файловый менеджер с редактором, а также Doom, Duke Nukem 3D и UFO: Enemy Unknown в родном коде ARM; к играм нужны их файлы данных.",
+      "highlights": [
+        "Hercules, Tandy, MCGA, EGA и VGA до 512 КБ, есть режимы VESA; VGA или HDMI определяется при старте.",
+        "Sound Blaster, AdLib, Tandy, Covox, Disney Sound Source, PC Speaker и General MIDI.",
+        "WiFi через USB-модем: пакетный драйвер для программ DOS, WGET, PING и текстовый браузер в оболочке, графический браузер WinWeb в WINN.",
+        "WINN запускает родные программы и программы для Windows 3.x; GCC и TinyCC собирают программы прямо на плате.",
+        "Образы дискет, жёстких дисков и CD меняются на ходу, Win+F12.",
+        "Клавиатуры и мыши PS/2 и USB, геймпады NES, SNES и USB.",
+        "По Win+F10 SD-карта или образ диска виден другому компьютеру как USB-диск."
+      ]
+    }
+  },
+  "screenshots": ["screens/1.png", "screens/2.png", "screens/3.png", "screens/4.png"],
+  "entries": [
+    {
+      "id": "murm386",
+      "title": "murm386",
+      "description": "A fast 386 PC: DOS from the SD card, Sound Blaster, WiFi, compilers and a native Windows 3.x. The BIOS is built in.",
+      "controls": "Win+F11: settings, Win+F12: disks, Win+F10: USB drive mode, Ctrl+Alt+Del: reset.",
+      "cover": "cover.png",
+      "launcher": false
+    }
+  ],
+  "files": [
+    { "match": "*-{clock}MHz-*" },
+    { "match": "m1p2*-386-*", "boards": ["M1"], "video": "HDMI + VGA" },
+    { "match": "m2p2*-386-*", "boards": ["M2"], "video": "HDMI + VGA (PIO)" },
+    { "match": "m2p2*-386-HSTX-*", "video": "HDMI + VGA (HSTX)" },
+    { "match": "PCp2*-386-*", "boards": ["OP"], "video": "HDMI (PIO)" },
+    { "match": "PCp2*-386-HSTX-*", "video": "HDMI (HSTX)" },
+    { "match": "PCp2p-386-HSTX-*", "boards": ["OP", "OL"] },
+    { "match": "z0p2*-386-*", "boards": ["Z0"], "video": "HDMI" },
+    { "match": "c2p2*-386-*", "boards": ["C2"], "video": "HDMI (PIO)" },
+    { "match": "c2p2*-386-HSTX-*", "video": "HDMI (HSTX)" },
+    { "match": "*p2-386-*", "variant": "with or without PSRAM" },
+    { "match": "*p2-386-*-emm*", "variant": "with or without PSRAM, 2 MB of EMS" },
+    { "match": "*p2p-386-*", "variant": "needs PSRAM, fastest" },
+    { "match": "*p2p-386-*-emm*", "variant": "needs PSRAM, 2 MB of EMS" },
+    { "match": "m2p2p-386-HSTX-*", "prefer": true },
+    { "match": "c2p2p-386-HSTX-*", "prefer": true },
+    { "match": "*-emm*", "prefer": false }
+  ]
+}
