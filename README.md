@@ -1,25 +1,51 @@
-# murm286/386 RP2350 "PC" firmware
+# murm386: a PC on the RP2350
 
-RP2350-based PC/AT-compatible firmware with 286 and 386-class x86 cores, native FreeDOS kernel integration, VGA/HDMI output, SD/USB storage, PS/2/USB input and multiple audio backends.
+Firmware that turns an RP2350 board into a PC/AT-compatible computer: a 386 with a native BIOS and FreeDOS 7.1 kernel, VGA or HDMI output, disks on the SD card or a USB drive, PS/2 and USB input, Sound Blaster and AdLib. It also has WINN, a native implementation of the Windows 3.x API.
 
-Version **1.18.0** restores the 386 core to the Windows release build path. See [WHATS_NEW.md](WHATS_NEW.md) for the short overview and [RELEASE_NOTES-1.18.0.md](RELEASE_NOTES-1.18.0.md) for detailed release notes.
+Current version: **1.46**. What is new: [CHANGELOG.md](CHANGELOG.md). Files: [Releases](https://github.com/DnCraptor/murm386/releases). More documentation: [wiki](https://github.com/DnCraptor/murm386/wiki/Overview) and `docs/`.
 
-## Current status
+## Builds
 
-The firmware is actively developed around the RP2350 and currently targets these board profiles:
+One `.uf2` file for each board, with or without paging, with or without EMS: 20 files.
 
-- **M1** — Murmulator/FRANK M1 pinout
-- **M2** — Murmulator/FRANK M2 pinout
-- **PC** — Olimex PICO-PC profile
-- **Z2** — Waveshare RP2350-PiZero profile
-- **C2** — FRANK Core 2 profile
+| Prefix | Board | Chip | Video | Sound |
+|---|---|---|---|---|
+| `m1p2` | Murmulator 1.x, FRANK M1 pinout | RP2350 | VGA, HDMI | I2S, PWM |
+| `m2p2` | Murmulator 2.0, FRANK M2 pinout | RP2350 | VGA, HDMI (HSTX) | I2S, PWM, HDMI |
+| `PCp2` | Olimex RP2040-PICO-PC with a Pico 2, Olimex RP2350pc | RP2350 | HDMI | PWM (not on the RP2350pc) |
+| `z0p2` | Waveshare RP2350-PiZero | RP2350B | HDMI | I2S, PWM |
+| `c2p2` | FRANK Core 2 | RP2350B | HDMI | I2S |
+
+Video and sound outputs are detected at the start or selected in the settings (Win+F11), so there are no separate files for them.
+
+The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.46-emm-jit32.uf2`:
+
+| Part | Meaning |
+|---|---|
+| `m2p2` | the board, see above |
+| **`p`** after the board | **needs QSPI PSRAM** and has no paging: the fastest one. Without the `p`: the firmware with paging, for boards **without PSRAM**, too |
+| `386` | the processor |
+| `HSTX` | M2 only: VGA and HDMI by the HSTX block of the RP2350 |
+| `504MHz-1.6V-P66` | clock and voltage of the RP2350, PSRAM up to 66 MHz. These are the defaults, `config.ini` can change them |
+| `v1.46` | the version |
+| `emm` | with 2 MB of EMS, see [EMM](#emm-for--emmuf2-only). Slower than without: take it only for programs that need EMS |
+| `jit32` | with the translator from x86 to ARM, always together with `p` |
+
+Which one to take:
+
+- the board has QSPI PSRAM: the file with **`p`**, `m2p2p-…-jit32.uf2` for M2;
+- it has none: the file without `p`, `m2p2-….uf2` for M2. The memory of the PC is then in a swap file on the SD card (on M1 also in SPI PSRAM).
+
+Without QSPI PSRAM the files with `p` stop at the start and say so. The start screen shows how much PSRAM was found.
+
+The files with `p` take 2.06 MB of flash. The usual 4 MB of an RP2350 board are enough; a board with only 2 MB takes the files without `p`.
 
 The authoritative GPIO map is `src/board_config.h`. Board-specific Pico SDK headers are in `boards/`.
 
 ## CPU and DOS
 
-- Supported CPU targets: **286** (`CPU_TARGET=286`), **386** (`CPU_TARGET=386`, i386/486/586), and **386_XRIP** (`CPU_TARGET=386_XRIP`, pico-286 386). Both 386 builds use `386/` on the SD card.
-- Both Windows and Unix build wrappers support 286 and 386 CPU targets.
+- The processor is a 386, with an 80387 if it is switched on in the settings (Win+F11).
+- Four things run its code: `fast16` and `fast32`, interpreters in ARM assembly for 16-bit and 32-bit code (`src/xrip386/fast16_m33.S`, `fast32_m33.S`), short pieces of ARM code they make of what runs often (*traces*), and XRIP, the interpreter in C for the rest (`src/xrip386/cpu.c`). The firmware with paging has `fast16` and XRIP. `docs/FDOS-JIT-architecture.md` (in Russian) describes them.
 - The DOS environment uses the RP2350 port of the FreeDOS kernel in `src/fdos/`.
 - The native command shell is FCOM (`src/fdos/fcom/`).
 - `WIFI` in the shell connects DOS programs to the network through a USB modem (ESP32 with ZiModem): it starts a packet driver at INT 60h, for mTCP and others. `/T` sets the clock from the Internet; the variable `TZ` is the time zone, `SET TZ=EET-2EEST` for example. `WIFI /?` shows the parameters; the modem has to be set to COM1 in the settings (Win+F11).
@@ -27,11 +53,11 @@ The authoritative GPIO map is `src/board_config.h`. Board-specific Pico SDK head
 - `WEB` is a text browser in the shell, also through this modem: `WEB https://host/path`, or `WEB` with words to search for. It shows text, links, tables and forms, in Russian too, and saves files. There are no pictures, scripts and logins. Tab, Shift+Tab or the left and right arrows go to the next link or field and to the one before; a text field takes letters at once. Backspace goes back to the last page, F8 forward again. The mouse works, too (Win+F11 turns it on): links, fields and what the first and the last line offer. F1 shows the keys.
 - WinWeb (`WINWEB.EXE`) is a graphical browser for WINN, the native Windows: pictures (GIF, PNG, JPEG, SVG), tables, forms, cookies, bookmarks, frames, style sheets (CSS) and scripts (JavaScript). The last three can be turned off in its View menu: pages come faster then. F6 goes to the address, Tab to the links and fields of the page, F1 shows the keys. It is in the group Accessories of the Program Manager. The JavaScript engine is QuickJS-ng (`src/quickjs`, MIT license); it is in the firmware, for other programs too.
 - `JITMODE` and `JITMEM` in the shell control the translation of x86 code to ARM code and its memory (`docs/JIT-commands.md`): `JITMEM 0` gives the memory to a game that wants more XMS, `JITMODE` shows what ran the last program.
-- BIOS and DOS services are integrated into the firmware; the project is no longer the old “SeaBIOS + external VGA BIOS” layout described by earlier versions of this README.
+- BIOS and DOS services are integrated into the firmware.
 
 ## Video profiles
 
-Every firmware contains all the video profiles; there is no build option for them. Win+F11 selects the guest-visible adapter profile and stores it in `.config/386/config.ini`; the change takes effect after restart.
+Every firmware contains all the video profiles; there is no build option for them. Win+F11 selects the guest-visible adapter profile and stores it in `config.ini`; the change takes effect after restart.
 
 | Runtime profile | Guest video RAM | Notes |
 |---|---:|---|
@@ -56,10 +82,10 @@ Physical output is VGA or HDMI depending on the board and runtime/forced output 
 
 ### Guest RAM backends
 
-The production build has two memory-model classes:
+There are two kinds of firmware (see [Builds](#builds)):
 
-- `NO_PAGING=OFF` — normal paging firmware;
-- `NO_PAGING=ON` — separate direct-QSPI guest-RAM firmware, named with the `-np` suffix. The video profile does not change its SRAM layout.
+- `NO_PAGING=ON` — guest RAM in QSPI PSRAM, addressed directly; **`p`** after the board in the name;
+- `NO_PAGING=OFF` — guest-RAM paging, for boards without QSPI PSRAM. When it finds PSRAM it uses that directly, too.
 
 In the paging firmware, with a profile of 64/128 KiB VRAM, the unused tail of the 256 KiB `gfx_buffer` is used as the guest paging cache: MCGA gets 192 KiB / 192 pages, while EGA128 and VGA128 get 128 KiB / 128 pages. HERCULES and TGA get 120 KiB / 120 pages: the other 8 KiB hold the code of the profile, which stays in flash with every other one. EGA256 and VGA256 use the dedicated 40 KiB `RAM_4_EXT` cache (40 pages). The selected `video=` profile is loaded before this memory layout is configured.
 
@@ -80,14 +106,9 @@ DEVICEHIGH=C:\LTEMM.EXE /P:D000
 
 ## Audio
 
-Supported firmware audio backends are:
+The sound goes out by I2S (a TDA1387), PWM or, on M2 with HDMI, by the HDMI cable; an AY-3-8910 or AY8930 on the audio pins can play the AY music. The emulated PC audio devices include PC speaker, AdLib/OPL, Sound Blaster-compatible paths, Tandy, Covox and Disney Sound Source support.
 
-- **I2S**
-- **PWM**
-
-The emulated PC audio devices include PC speaker, AdLib/OPL, Sound Blaster-compatible paths, Tandy, Covox and Disney Sound Source support.
-
-Backend availability follows the board pinout at runtime: M1/M2/Z2 can select PWM or I2S, `PC` is PWM-only, and `C2` is I2S-only.
+The board decides what there is to choose from: PWM and I2S on M1, M2 and Z2, PWM on PC, I2S on C2.
 
 ### General MIDI wavetable
 
@@ -108,96 +129,77 @@ The wavetable engine is adapted from pico-286 under its MIT license.
 Depending on board capabilities:
 
 - PS/2 keyboard and mouse;
-- USB HID host keyboard/mouse;
-- NES/SNES-style gamepad support.
+- USB keyboard, mouse and gamepads, also behind a hub;
+- NES/SNES gamepads.
 
-USB host/device role is a runtime configuration; there is no longer a build-time `USB_HID_ENABLED` switch in the normal build scripts.
+The USB port is a HOST for these, or a DEVICE that shows a disk to a PC: Win+F10 switches.
 
 ## SD card layout
 
-Builds use the CPU target as their data directory. For example, a 286 build uses:
-
 ```text
 SD root/
-└── .config/
-    └── 386/config.ini
-└── 386/
-    └── disk images ...
-└── tmp/
-    └── pagefile.sys      # created/used by SD paging when needed
+├── .config/386/<BOARD>/      # M1, M2, PC, Z2 or C2
+│   ├── config.ini            # the settings
+│   └── force_vga ...         # see "Runtime controls"
+├── 386/                      # disk images
+└── tmp/pagefile.sys          # made by the firmware with paging when it needs it
 ```
 
-`config.ini` is optional; the firmware can start with defaults and the runtime settings/disk manager can create or update configuration.
+All of it is optional: without `config.ini` the firmware starts with defaults, and the settings (Win+F11) and the disk manager (Win+F12) write it. The card itself is the hard disk of the PC.
+
+The clocks are in the section `[murm-286]` of `config.ini` (`[murm386]` is read, too). PSRAM and flash run at 66 MHz without these lines; most boards take more, and much of the speed depends on it:
+
+```ini
+[murm-286]
+cpu_freq=504
+psram_freq=133
+flash_freq=100
+```
+
+If the board does not start with them, delete the lines on a PC, or hold **Del** at power-on for the safe setup.
 
 ## Building
 
-The recommended entry points are:
-
-- Linux/macOS/WSL: `./build.sh`
-- Windows: `build.bat`
-- Windows 286+386 release matrix: `build_all.bat`
-- Unix 286+386 release matrix: `build_all.sh`
-
-Examples:
-
 ```sh
-./build.sh -M1 -504 -p 66 --clean
-./build.sh -M2 --hdmi
-./build.sh -M2 --no-paging
-./build_all.sh
-build.bat -M1 -504 -p 66 --clean
-build_all.bat
+./build.sh -M2 --no-paging      # Linux, macOS, WSL; build.bat on Windows
+./build.sh -M1                  # with paging
+./build_all.sh                  # all 20 files; build_all.bat on Windows
 ```
 
-Both `build.sh` and `build.bat` default to 286 and accept `--cpu 286|386` (or `-286` / `-386`). Both `build_all` wrappers default to `all` (286 and 386); an optional first argument `286`, `386` or `all` selects the release matrix. For each CPU target it builds both `EMM=OFF` and `EMM=ON` variants and, for each board/EMM combination, one paging firmware plus one `--no-paging` firmware: **20 builds per CPU target, 40 for `all`**. Audio output is runtime-selected and does not multiply the build matrix.
-
-The single-build wrappers default to paging enabled. `--no-paging` selects the separate direct-QSPI memory model.
-
-See [README-host-build.md](README-host-build.md) for toolchain setup, script options, build matrix and output locations.
-
-## Output names
-
-CMake encodes the important build parameters in the firmware name. Typical output looks like:
-
-```text
-m1p2-386-504MHz-1.6V-P66-v1.18.uf2
-```
-
-Outputs are written under:
-
-```text
-bin/<CMAKE_BUILD_TYPE>/
-```
+See [README-host-build.md](README-host-build.md) for the toolchain, all options and direct CMake use. The files are written to `bin/<CMAKE_BUILD_TYPE>/`; their names are explained in [Builds](#builds).
 
 ## Runtime controls
 
-At power-on, the physical video output can be overridden before video autodetection starts. Hold **V** on a PS/2 or USB keyboard, or **SELECT+B** on the NES/SNES-style gamepad, to force VGA. Hold **H**, or **SELECT+A**, to force HDMI. When either override is detected, normal VGA/HDMI pin autodetection is skipped for that boot. Compile-time `--vga` / `--hdmi` forced builds keep their explicit build-time selection.
+```text
+Win+F10       USB HOST or DEVICE, restarts the board
+Win+F11       hardware setup
+Win+F12       disks, and what is shown to a PC in USB DEVICE mode
+Ctrl+Alt+Del  soft reset
+```
 
-The **VGA/HDMI** item at the bottom of the Win+F11 Hardware setup menu controls the persistent boot selection. **Autodetect** is the default and removes both marker files. **VGA** creates `/.config/286/force_vga`; **HDMI** creates `/.config/286/force_dvi`. Selecting either forced output removes the opposite marker. The marker files are updated immediately when the value is changed; no Apply or restart is requested by this setting itself. The selected physical output is used on the next boot.
+At power-on these keys can be held on a PS/2 or USB keyboard: **V** for VGA, **H** for HDMI, **Del** for the safe setup. On a NES/SNES gamepad **SELECT+B** is VGA and **SELECT+A** HDMI. The output is then not detected for that start. Files built with `--vga` or `--hdmi` keep to that output.
 
+The item **VGA/HDMI** at the bottom of the settings (Win+F11) selects the output for every start. **Autodetect** is the default; **VGA** creates the file `force_vga` in `.config/386/<BOARD>/`, **HDMI** the file `force_dvi`, and Autodetect removes both. The files are written at once, the output changes with the next start.
 
 On M2P2 HSTX builds, VGA and HDMI share GPIO12–19. VGA uses an RGB222 resistor DAC: GPIO12/13 blue, GPIO14/15 green, GPIO16/17 red, GPIO18 HSYNC, GPIO19 VSYNC. Connect the VGA monitor before power-on for autodetection, or force VGA at boot. HSTX VGA runs at 640×480/60 Hz and uses four PWM steps per pixel for 13 intensity levels per color channel. VGA uses the board's local audio output. HSTX HDMI continues to offer VBE 102h (800×600) and LPCM audio.
 
 ### Physical audio output
 
-The physical audio backend is selected at runtime; separate I2S and PWM firmware builds are no longer required. On boards that provide both backends, **Autodetect** is the default and probes the audio pins at startup. The Win+F11 **Audio output** item selects `Autodetect / PWM / I2S` using the same early sticky-marker mechanism as video: **PWM** creates `/.config/286/force_pwm`, **I2S** creates `/.config/286/force_i2s`, and **Autodetect** removes both files. Selecting either forced output removes the opposite marker. Marker files are updated immediately; no Apply or restart is requested by this setting itself. The selected physical backend is used on the next boot. PC hardware is PWM-only and C2 is I2S-only, so those boards show their fixed backend.
+On boards with both I2S and PWM, **Autodetect** is the default and probes the audio pins at the start. The item **Audio output** in the settings creates a file in `.config/386/<BOARD>/` in the same way: `force_pwm`, `force_i2s`, `force_hdmi_audio` (M2), `force_hway` for an AY-3-8910 or `force_hway8930` for an AY8930; Autodetect removes them. It takes effect with the next start.
 
 For automatic detection on dual-backend boards the firmware first drives the probe pins low for 50 ms to discharge residual RC-filter charge, then uses the same `testPins()` electrical-link test used by video detection. A probe that still reads HIGH under pull-down is treated as external back-feed and falls back to PWM. The selected backend is initialized after `config.ini` has been loaded.
 The Win+F11 **NumPad Mouse** item turns the numeric keypad into a mouse for machines without a real one: 8/2/4/6 (and 5 as down) move the cursor, 7/9/1/3 move diagonally, keypad Enter is the left button and keypad 0 the right one. A short press moves one mickey; a held key speeds up, and the common **Mouse speed** scaler applies. It works only while the guest's NumLock is off, so NumLock gives the keypad digits back without opening the menu. It is not exclusive with a PS/2, USB or NES mouse. The INT 33h driver is installed at boot, so if no mouse was enabled, save with Enter and restart once.
 
-The project contains the on-screen settings and disk-management UI. Current key bindings are implemented in `src/main.c`; consult that source when changing input mappings so documentation does not drift from code again.
-
-```text
-Win+F10 - Toggle USB HOST/DEVICE mode and reboot
-Win+F11 - Hardware setup
-Win+F12 - Attached disks / USB-device setup
-Ctrl+Alt+Del - soft reset
-```
-
 In USB DEVICE mode the board shows one drive to the PC, and the Disk Manager highlights its row. It is the first there is of: the SD card if the **SD-CARD** row says `First`, FDD-0, FDD-1, the hard disk images ATA0-0 to ATA1-1, the SD card if the row says `Last`. CD-ROM drives and their images are never shown. If nothing is left to show, the SD card is switched on as `Last`.
 
 
-## TODO: guest-RAM paging speed
+## TODO
+
+### Not run on a board yet
+
+This version was made and tried on M2, mostly without paging. For M1, PC, Z2 and C2, and for the `emm` files, there are no reports yet; in an emulator of the RP2350 all of them start to the DOS prompt.
+
+### Guest-RAM paging speed
 
 - [x] Table of cached pages for the CPU, `REP MOVS` and `REP STOS` by blocks.
 - [x] Time both on a board (M2P2, 504 MHz, `VGA512` in `config.ini`), with and without PSRAM: SI 10.6 and 9.4, CheckIt 1.1 3034 and 2529 Dhrystones, 1500K and 1146K Whetstones.
@@ -230,4 +232,4 @@ slave/               FRANK Core 2 slave firmware sources
 
 ## Upstream
 
-The x86 emulator is derived from Tiny386 by Chunhui He and has since accumulated substantial RP2350-specific CPU, memory, BIOS, DOS, video and peripheral work.
+The project began with Tiny386 by Chunhui He; the interpreter XRIP comes from pico-286. Both have changed much since.
