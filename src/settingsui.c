@@ -17,6 +17,7 @@
 #include "audio.h"
 #include "video_profile.h"
 #include "board_config.h"
+#include "psram_init.h"
 #include "ff.h"
 #ifdef MURM_EXT_HOST
 #include "ext_host_client.h"
@@ -138,11 +139,11 @@ static int orig_mips_limit;
 static const int cpu_freq_options[] = { 252, 378, 504, 524, 564 };
 static const int cpu_freq_option_count = 5;
 
-static const int psram_freq_options[] = { 66, 84, 100, 133, 166 };
-static const int psram_freq_option_count = 5;
+static const int psram_freq_options[] = { 0, 66, 84, 100, 133, 166 };
+static const int psram_freq_option_count = 6;
 
-static const int flash_freq_options[] = { 66, 84, 100, 133, 166 };
-static const int flash_freq_option_count = 5;
+static const int flash_freq_options[] = { 0, 66, 84, 100, 133, 166 };
+static const int flash_freq_option_count = 6;
 
 /* Voltage options: -1 = Auto, then vreg_voltage enum values.
  * Only values meaningful for RP2350 overclocking are listed.
@@ -486,6 +487,13 @@ static int find_option_index(const int *options, int count, int value) {
         if (options[i] == value) return i;
     }
     return 0;
+}
+
+/* 0 is automatic: with the clock as it is, if that was the setting at the start, too */
+static void format_memory_clock(char *value, size_t size, int mhz, unsigned window) {
+    if (mhz > 0) snprintf(value, size, "< %d MHz >", mhz);
+    else if (config_safe_setup || (window ? orig_psram_freq : orig_flash_freq) > 0) snprintf(value, size, "< Auto >");
+    else snprintf(value, size, "< Auto: %d MHz >", qmi_clock_mhz(window));
 }
 
 static void cycle_option(int direction) {
@@ -898,10 +906,10 @@ static void draw_settings_menu(void) {
                 break;
             }
             case SETTING_PSRAM_FREQ:
-                snprintf(value, sizeof(value), "< %d MHz >", config_get_psram_freq());
+                format_memory_clock(value, sizeof(value), config_get_psram_freq(), 1);
                 break;
             case SETTING_FLASH_FREQ:
-                snprintf(value, sizeof(value), "< %d MHz >", config_get_flash_freq());
+                format_memory_clock(value, sizeof(value), config_get_flash_freq(), 0);
                 break;
             case SETTING_AUDIO_OUTPUT: {
 #if HAS_AUDIO_HWAY || defined(M2P2_HSTX_AUDIO)

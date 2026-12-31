@@ -2055,7 +2055,7 @@ static int memory_clocks_ini(void *user, const char *section, const char *name, 
 }
 static void tune_memory_clocks(void) {
 #ifndef PIN_CLOCKS
-    int mhz[2] = { FLASH_MAX_FREQ_MHZ, PSRAM_MAX_FREQ_MHZ };
+    int mhz[2] = { 0, 0 };              /* automatic */
     FIL fp;
     if (f_open(&fp, CONFIG_FILE_PATH, FA_READ) == FR_OK) {
         const FSIZE_t size = f_size(&fp);
@@ -2408,8 +2408,9 @@ static bool init_hardware(void) {
 #else
         int cfg_cpu = config_get_cpu_freq();
 #endif
-        int cfg_psram = config_get_psram_freq();
-        int cfg_flash = config_get_flash_freq();
+        /* Automatic: the safe ones, and then what qspi_tune() found */
+        int cfg_psram = config_get_psram_freq() > 0 ? config_get_psram_freq() : PSRAM_MAX_FREQ_MHZ;
+        int cfg_flash = config_get_flash_freq() > 0 ? config_get_flash_freq() : FLASH_MAX_FREQ_MHZ;
         // If HDMI boosted the clock (to 504 MHz for jitter-free TMDS),
         // keep it — only reconfigure PSRAM frequency.
         extern bool SELECT_VGA;
@@ -2431,8 +2432,8 @@ static bool init_hardware(void) {
             current_vreg_mv != vreg_to_mv(get_voltage_for_freq(cfg_cpu))) {
             boot_watch_step(BOOT_RECLOCK);
             reconfigure_clocks(cfg_cpu, cfg_psram, psram_pin, cfg_flash);
-            psram_use_tuned();
         }
+        if (!config_safe_setup) psram_use_tuned();
 #endif
     }
 
@@ -2461,7 +2462,7 @@ static bool init_hardware(void) {
      * current PSRAM clock; otherwise detect it through the uncached XIP alias. */
     {
         int cached_mb = config_get_psram_size_mb();
-        int cfg_psram = config_get_psram_freq();
+        int cfg_psram = config_psram_clock();
         int test_freq = config_get_psram_test_freq();
         size_t detected_psram;
 
@@ -3115,7 +3116,8 @@ static void show_welcome_screen(void) {
     // Hardware info
     char hw_str[50];
     snprintf(hw_str, sizeof(hw_str), "RP: %d, PSRAM: %d, Flash: %d",
-             config_get_cpu_freq(), config_get_psram_freq(), config_get_flash_freq());
+             config_get_cpu_freq(), config_psram_clock(),
+             config_get_flash_freq() > 0 ? config_get_flash_freq() : qmi_clock_mhz(0));
     osd_print_center(wy + 9, hw_str, OSD_ATTR(OSD_LIGHTCYAN, OSD_BLUE));
 
     // Platform (green text)

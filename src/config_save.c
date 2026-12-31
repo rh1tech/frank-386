@@ -11,6 +11,7 @@
 #include "ini.h"
 #include "gameport.h"
 #include "board_config.h"
+#include "psram_init.h"
 #include "disk.h"
 #include "ff.h"
 #include <stdio.h>
@@ -51,10 +52,10 @@ static int cfg_mouse_joystick = 0;
 static int cfg_joystick_swap_buttons = 0;
 static int cfg_cpu_freq = CPU_CLOCK_MHZ;
 int config_mips_limit_milli = -1;
-static int cfg_psram_freq = PSRAM_MAX_FREQ_MHZ;
+static int cfg_psram_freq = 0;          /* 0: automatic */
 static int cfg_psram_size_mb = 0;
 static int cfg_psram_test_freq = 0;
-static int cfg_flash_freq = FLASH_MAX_FREQ_MHZ;
+static int cfg_flash_freq = 0;
 static int cfg_volume = 15;
 static int cfg_voltage = -1;  /* -1 = auto (by cpu_freq) */
 static int cfg_mouse_invert_y = 0;
@@ -425,6 +426,7 @@ void config_set_cpu_freq(int mhz) {
 }
 
 int config_get_psram_freq(void) { return cfg_psram_freq; }
+int config_psram_clock(void) { return cfg_psram_freq > 0 ? cfg_psram_freq : qmi_clock_mhz(1); }
 int config_get_psram_size_mb(void) { return cfg_psram_size_mb; }
 int config_get_psram_test_freq(void) { return cfg_psram_test_freq; }
 void config_set_psram_test_cache(int size_mb, int test_freq_mhz) {
@@ -840,16 +842,21 @@ bool config_save_all(void) {
                  config_mips_limit_milli / 1000, config_mips_limit_milli % 1000);
         write_line(&fp, line);
     }
-    snprintf(line, sizeof(line), "psram_freq=%d\r\n", cfg_psram_freq);
-    write_line(&fp, line);
+    /* Automatic: no line. (A version before 1.51 takes its default then, but 0 as it is) */
+    if (cfg_psram_freq > 0) {
+        snprintf(line, sizeof(line), "psram_freq=%d\r\n", cfg_psram_freq);
+        write_line(&fp, line);
+    }
     if (cfg_psram_size_mb) {
         snprintf(line, sizeof(line), "psram_size=%d\r\n", cfg_psram_size_mb);
         write_line(&fp, line);
         snprintf(line, sizeof(line), "psram_test_freq=%d\r\n", cfg_psram_test_freq);
         write_line(&fp, line);
     }
-    snprintf(line, sizeof(line), "flash_freq=%d\r\n", cfg_flash_freq);
-    write_line(&fp, line);
+    if (cfg_flash_freq > 0) {
+        snprintf(line, sizeof(line), "flash_freq=%d\r\n", cfg_flash_freq);
+        write_line(&fp, line);
+    }
     snprintf(line, sizeof(line), "volume=%d\r\n", cfg_volume);
     write_line(&fp, line);
     snprintf(line, sizeof(line), "voltage=%d\r\n", cfg_voltage);

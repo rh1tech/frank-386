@@ -54,9 +54,15 @@ void psram_reset_init(uint cs_pin);
  * Boot only, before core 1 runs: try the clocks of flash and PSRAM that the
  * settings ask for. Flash has its clock then; PSRAM gets one above 133 MHz
  * from psram_use_tuned(), after psram_init_with_freq().
+ * 0: automatic, the fastest that works of those up to FLASH_AUTO_MHZ and
+ * PSRAM_AUTO_MHZ; psram_use_tuned() for each clock of PSRAM, too.
  */
+#define FLASH_AUTO_MHZ 100
+#define PSRAM_AUTO_MHZ 133
 void qspi_tune(int flash_mhz, int psram_mhz);
 void psram_use_tuned(void);
+/** The clock of flash (window 0) or PSRAM (1) as it is, in MHz. */
+int qmi_clock_mhz(unsigned window);
 
 /**
  * Boot only, before core 1 runs: flash reads without a command each time from

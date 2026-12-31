@@ -26,7 +26,7 @@ The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.50-emm-jit32.
 | **`p`** after the board | **needs QSPI PSRAM** and has no paging: the fastest one. Without the `p`: the firmware with paging, for boards **without PSRAM**, too |
 | `386` | the processor |
 | `HSTX` | M2, PC, C2: VGA and HDMI by the HSTX block of the RP2350. Without it: by PIO, the only way on M1 and Z2, see below |
-| `504MHz-1.6V-P66` | clock and voltage of the RP2350, PSRAM up to 66 MHz. These are the defaults, `config.ini` can change them |
+| `504MHz-1.6V-P66` | clock and voltage of the RP2350, 66 MHz as the safe clock of the PSRAM. The firmware finds a faster one at the start, up to 133 MHz; `config.ini` can set it |
 | `v1.50` | the version |
 | `emm` | with 2 MB of EMS, see [EMM](#emm-for--emmuf2-only). Slower than without: take it only for programs that need EMS |
 | `jit32` | with the translator from x86 to ARM, always together with `p` |
@@ -168,7 +168,7 @@ SD root/
 
 All of it is optional: without `config.ini` the firmware starts with defaults, and the settings (Win+F11) and the disk manager (Win+F12) write it. The card itself is the hard disk of the PC.
 
-The clocks are in the section `[murm-286]` of `config.ini` (`[murm386]` is read, too). PSRAM and flash run at 66 MHz without these lines; most boards take more, and much of the speed depends on it:
+The clocks are in the section `[murm-286]` of `config.ini` (`[murm386]` is read, too). Without `psram_freq` and `flash_freq` (`Auto` in Win+F11) the firmware tries at each start how fast PSRAM and flash read without a fault, up to 133 and 100 MHz; much of the speed depends on that. If the memory test of the BIOS then finds a fault, 66 MHz is set for the PSRAM and saved. A clock in the file is taken as it is. Versions before 1.51 always saved `66` there, so set both to `Auto` once, or delete the two lines:
 
 ```ini
 [murm-286]

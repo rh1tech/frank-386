@@ -125,10 +125,13 @@ extern int config_mips_limit_milli;
 static inline int config_get_mips_limit(void) { return config_mips_limit_milli; }
 void config_set_mips_limit(int milli);
 
+/* MHz; 0: automatic, qspi_tune() finds it */
 int config_get_psram_freq(void);
 void config_set_psram_freq(int mhz);
 int config_get_psram_size_mb(void);
 int config_get_psram_test_freq(void);
+/* What the PSRAM test is remembered for: the setting, or the clock that was found */
+int config_psram_clock(void);
 void config_set_psram_test_cache(int size_mb, int test_freq_mhz);
 void config_invalidate_psram_test_cache_runtime(void);
 int config_get_flash_freq(void);
