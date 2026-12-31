@@ -196,7 +196,7 @@ static void ensure_marker_dirs(void) {
 // Original values (to detect changes)
 static int orig_fpu, orig_video_adapter;
 static int orig_pcspeaker, orig_adlib, orig_soundblaster, orig_tandy, orig_covox, orig_dss, orig_mouse, orig_nes_mouse, orig_nes_joystick, orig_mpu401;
-static int orig_cpu_freq, orig_psram_freq, orig_flash_freq, orig_volume, orig_voltage, orig_mouse_invert_y, orig_mouse_sensitivity, orig_usb_modem;
+static int orig_cpu_freq, orig_psram_max_freq, orig_flash_max_freq, orig_volume, orig_voltage, orig_mouse_invert_y, orig_mouse_sensitivity, orig_usb_modem;
 static int orig_audio_output;
 static int orig_stretch_350;
 static int orig_svga_refresh;
@@ -409,8 +409,8 @@ void settingsui_open(void) {
     orig_nes_joystick = config_get_nes_joystick();
     orig_cpu_freq = config_get_cpu_freq();
     orig_mips_limit = config_get_mips_limit();
-    orig_psram_freq = config_get_psram_freq();
-    orig_flash_freq = config_get_flash_freq();
+    orig_psram_max_freq = config_get_psram_max_freq();
+    orig_flash_max_freq = config_get_flash_max_freq();
     orig_volume = config_safe_setup ? config_get_volume() : audio_get_volume();
     orig_voltage = config_get_voltage();
     orig_mouse_invert_y = config_get_mouse_invert_y();
@@ -449,8 +449,8 @@ void settingsui_close(void) {
         config_set_cpu_freq(orig_cpu_freq);
 #endif
         config_set_mips_limit(orig_mips_limit);
-        config_set_psram_freq(orig_psram_freq);
-        config_set_flash_freq(orig_flash_freq);
+        config_set_psram_max_freq(orig_psram_max_freq);
+        config_set_flash_max_freq(orig_flash_max_freq);
         config_set_voltage(orig_voltage);
         config_set_mouse_invert_y(orig_mouse_invert_y);
         config_set_mouse_sensitivity(orig_mouse_sensitivity);
@@ -492,7 +492,7 @@ static int find_option_index(const int *options, int count, int value) {
 /* 0 is automatic: with the clock as it is, if that was the setting at the start, too */
 static void format_memory_clock(char *value, size_t size, int mhz, unsigned window) {
     if (mhz > 0) snprintf(value, size, "< %d MHz >", mhz);
-    else if (config_safe_setup || (window ? orig_psram_freq : orig_flash_freq) > 0) snprintf(value, size, "< Auto >");
+    else if (config_safe_setup || (window ? orig_psram_max_freq : orig_flash_max_freq) > 0) snprintf(value, size, "< Auto >");
     else snprintf(value, size, "< Auto: %d MHz >", qmi_clock_mhz(window));
 }
 
@@ -657,17 +657,17 @@ static void cycle_option(int direction) {
         case SETTING_PSRAM_FREQ:
             options = psram_freq_options;
             count = psram_freq_option_count;
-            idx = find_option_index(options, count, config_get_psram_freq());
+            idx = find_option_index(options, count, config_get_psram_max_freq());
             idx = (idx + direction + count) % count;
-            config_set_psram_freq(options[idx]);
+            config_set_psram_max_freq(options[idx]);
             break;
 
         case SETTING_FLASH_FREQ:
             options = flash_freq_options;
             count = flash_freq_option_count;
-            idx = find_option_index(options, count, config_get_flash_freq());
+            idx = find_option_index(options, count, config_get_flash_max_freq());
             idx = (idx + direction + count) % count;
-            config_set_flash_freq(options[idx]);
+            config_set_flash_max_freq(options[idx]);
             break;
 
         case SETTING_AUDIO_OUTPUT: {
@@ -760,8 +760,8 @@ static void draw_settings_menu(void) {
         "RP2350 Freq:",
 #endif
         "CPU Voltage:",
-        "PSRAM Freq:",
-        "Flash Freq:",
+        "PSRAM Max Freq:",
+        "Flash Max Freq:",
         "Audio output:",
 #ifdef MURM_EXT_HOST
         "VGA/HDMI (SLAVE):",
@@ -906,10 +906,10 @@ static void draw_settings_menu(void) {
                 break;
             }
             case SETTING_PSRAM_FREQ:
-                format_memory_clock(value, sizeof(value), config_get_psram_freq(), 1);
+                format_memory_clock(value, sizeof(value), config_get_psram_max_freq(), 1);
                 break;
             case SETTING_FLASH_FREQ:
-                format_memory_clock(value, sizeof(value), config_get_flash_freq(), 0);
+                format_memory_clock(value, sizeof(value), config_get_flash_max_freq(), 0);
                 break;
             case SETTING_AUDIO_OUTPUT: {
 #if HAS_AUDIO_HWAY || defined(M2P2_HSTX_AUDIO)

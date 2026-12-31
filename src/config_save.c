@@ -14,6 +14,7 @@
 #include "psram_init.h"
 #include "disk.h"
 #include "ff.h"
+#include "pico/unique_id.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,10 +53,13 @@ static int cfg_mouse_joystick = 0;
 static int cfg_joystick_swap_buttons = 0;
 static int cfg_cpu_freq = CPU_CLOCK_MHZ;
 int config_mips_limit_milli = -1;
-static int cfg_psram_freq = 0;          /* 0: automatic */
+/* The firmware takes the fastest clock up to these that works; 0: up to those
+ * of psram_init.h. (Before 1.52 there were psram_freq and flash_freq, and 66
+ * was saved for both without being asked for: they are not read any more.) */
+static int cfg_psram_max_freq = 0;
 static int cfg_psram_size_mb = 0;
 static int cfg_psram_test_freq = 0;
-static int cfg_flash_freq = 0;
+static int cfg_flash_max_freq = 0;
 static int cfg_volume = 15;
 static int cfg_voltage = -1;  /* -1 = auto (by cpu_freq) */
 static int cfg_mouse_invert_y = 0;
@@ -425,8 +429,7 @@ void config_set_cpu_freq(int mhz) {
     }
 }
 
-int config_get_psram_freq(void) { return cfg_psram_freq; }
-int config_psram_clock(void) { return cfg_psram_freq > 0 ? cfg_psram_freq : qmi_clock_mhz(1); }
+int config_get_psram_max_freq(void) { return cfg_psram_max_freq; }
 int config_get_psram_size_mb(void) { return cfg_psram_size_mb; }
 int config_get_psram_test_freq(void) { return cfg_psram_test_freq; }
 void config_set_psram_test_cache(int size_mb, int test_freq_mhz) {
@@ -441,17 +444,17 @@ void config_invalidate_psram_test_cache_runtime(void) {
     cfg_psram_size_mb = 0;
     cfg_psram_test_freq = 0;
 }
-void config_set_psram_freq(int mhz) {
-    if (cfg_psram_freq != mhz) {
-        cfg_psram_freq = mhz;
+void config_set_psram_max_freq(int mhz) {
+    if (cfg_psram_max_freq != mhz) {
+        cfg_psram_max_freq = mhz;
         cfg_changed = true;
         cfg_hw_changed = true;
     }
 }
-int config_get_flash_freq(void) { return cfg_flash_freq; }
-void config_set_flash_freq(int mhz) {
-    if (cfg_flash_freq != mhz) {
-        cfg_flash_freq = mhz;
+int config_get_flash_max_freq(void) { return cfg_flash_max_freq; }
+void config_set_flash_max_freq(int mhz) {
+    if (cfg_flash_max_freq != mhz) {
+        cfg_flash_max_freq = mhz;
         cfg_changed = true;
         cfg_hw_changed = true;
     }
@@ -667,9 +670,9 @@ static bool safe_write_values(FIL *fp) {
                  config_mips_limit_milli / 1000, config_mips_limit_milli % 1000);
         if (!write_line(fp, line)) return false;
     }
-    SAVE_NUM("psram_freq", cfg_psram_freq);
+    SAVE_NUM("psram_max_freq", cfg_psram_max_freq);
     if (cfg_hw_changed) SAVE_NUM("psram_test_freq", 0);
-    SAVE_NUM("flash_freq", cfg_flash_freq);
+    SAVE_NUM("flash_max_freq", cfg_flash_max_freq);
     SAVE_NUM("volume", cfg_volume);
     SAVE_NUM("voltage", cfg_voltage);
     SAVE_NUM("mouse_invert_y", cfg_mouse_invert_y);
@@ -720,6 +723,66 @@ bool config_safe_save(void) {
     }
     config_clear_changes();
     return true;
+}
+
+/* What qspi_tune() finds may still be too fast for this board, and then it
+ * stops somewhere on the way, at each start. So a file says that a start with
+ * automatic clocks is under way, and in INT 19h that it has come that far. If
+ * the next start finds the first, it takes 66 MHz. The proof is for this
+ * version, these settings and this board: later starts write nothing. */
+#define CLOCK_TRIAL_PATH CONFIG_BOARD_DIR "/clocks.txt"
+static enum { TRIAL_NONE, TRIAL_RUNS, TRIAL_FAILED } clock_trial;
+static char clock_trial_text[96];
+
+static bool clock_trial_write(char mark) {
+    FIL fp;
+    UINT bw;
+    clock_trial_text[0] = mark;
+    if (!config_ensure_data_dir() || f_open(&fp, CLOCK_TRIAL_PATH, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
+        return false;
+    const UINT n = strlen(clock_trial_text);
+    const bool ok = f_write(&fp, clock_trial_text, n, &bw) == FR_OK && bw == n;
+    return f_close(&fp) == FR_OK && ok;
+}
+
+void config_clock_trial(int mhz[2]) {
+    if (mhz[0] > 0 && mhz[1] > 0) return;
+    pico_unique_board_id_t id;
+    char last[sizeof clock_trial_text] = "";
+    FIL fp;
+    UINT br;
+    pico_get_unique_board_id(&id);
+    int n = snprintf(clock_trial_text, sizeof clock_trial_text, "? v%d.%d flash %d PSRAM %d board ",
+                     FRANK_386_VERSION_MAJOR, FRANK_386_VERSION_MINOR, mhz[0], mhz[1]);
+    for (unsigned k = 0; k < sizeof id.id; ++k)
+        n += snprintf(clock_trial_text + n, sizeof clock_trial_text - (unsigned)n, "%02X", id.id[k]);
+    if (f_open(&fp, CLOCK_TRIAL_PATH, FA_READ) == FR_OK) {
+        if (f_read(&fp, last, sizeof last - 1u, &br) != FR_OK) br = 0;
+        last[br] = '\0';
+        f_close(&fp);
+    }
+    if (strcmp(last + (last[0] != 0), clock_trial_text + 1) == 0) {
+        if (last[0] == '+') return;
+        clock_trial = TRIAL_FAILED;
+        if (mhz[0] <= 0) mhz[0] = FLASH_MAX_FREQ_MHZ;
+        if (mhz[1] <= 0) mhz[1] = PSRAM_MAX_FREQ_MHZ;
+    } else if (clock_trial_write('?'))
+        clock_trial = TRIAL_RUNS;
+}
+
+bool config_clock_trial_failed(void) {
+    if (clock_trial != TRIAL_FAILED) return false;
+    clock_trial = TRIAL_NONE;
+    if (cfg_flash_max_freq <= 0) config_set_flash_max_freq(FLASH_MAX_FREQ_MHZ);
+    if (cfg_psram_max_freq <= 0) config_set_psram_max_freq(PSRAM_MAX_FREQ_MHZ);
+    if (config_save_all()) (void)f_unlink(CLOCK_TRIAL_PATH);
+    return true;
+}
+
+void config_clock_trial_passed(void) {
+    if (clock_trial != TRIAL_RUNS) return;
+    clock_trial = TRIAL_NONE;
+    (void)clock_trial_write('+');
 }
 
 bool config_save_all(void) {
@@ -842,9 +905,9 @@ bool config_save_all(void) {
                  config_mips_limit_milli / 1000, config_mips_limit_milli % 1000);
         write_line(&fp, line);
     }
-    /* Automatic: no line. (A version before 1.51 takes its default then, but 0 as it is) */
-    if (cfg_psram_freq > 0) {
-        snprintf(line, sizeof(line), "psram_freq=%d\r\n", cfg_psram_freq);
+    /* Automatic: no line */
+    if (cfg_psram_max_freq > 0) {
+        snprintf(line, sizeof(line), "psram_max_freq=%d\r\n", cfg_psram_max_freq);
         write_line(&fp, line);
     }
     if (cfg_psram_size_mb) {
@@ -853,8 +916,8 @@ bool config_save_all(void) {
         snprintf(line, sizeof(line), "psram_test_freq=%d\r\n", cfg_psram_test_freq);
         write_line(&fp, line);
     }
-    if (cfg_flash_freq > 0) {
-        snprintf(line, sizeof(line), "flash_freq=%d\r\n", cfg_flash_freq);
+    if (cfg_flash_max_freq > 0) {
+        snprintf(line, sizeof(line), "flash_max_freq=%d\r\n", cfg_flash_max_freq);
         write_line(&fp, line);
     }
     snprintf(line, sizeof(line), "volume=%d\r\n", cfg_volume);
@@ -950,16 +1013,16 @@ int parse_frank_386_ini(void* user, const char* section,
             config_mips_limit_milli = -1;
         else if (end != value && !*end && mips >= 0.001 && mips <= 1000.0)
             config_mips_limit_milli = (int)(mips * 1000.0 + 0.5);
-    } else if (strcmp(name, "psram_freq") == 0) {
-        cfg_psram_freq = atoi(value);
+    } else if (strcmp(name, "psram_max_freq") == 0) {
+        cfg_psram_max_freq = atoi(value);
     } else if (strcmp(name, "psram_size") == 0) {
         int mb = atoi(value);
         if (mb == 1 || mb == 2 || mb == 4 || mb == 8 || mb == 16)
             cfg_psram_size_mb = mb;
     } else if (strcmp(name, "psram_test_freq") == 0) {
         cfg_psram_test_freq = atoi(value);
-    } else if (strcmp(name, "flash_freq") == 0) {
-        cfg_flash_freq = atoi(value);
+    } else if (strcmp(name, "flash_max_freq") == 0) {
+        cfg_flash_max_freq = atoi(value);
     } else if (strcmp(name, "volume") == 0) {
         cfg_volume = atoi(value);
     } else if (strcmp(name, "voltage") == 0) {

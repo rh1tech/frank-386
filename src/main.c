@@ -2049,13 +2049,13 @@ static void __attribute__((noreturn)) run_safe_setup(void) {
 static int memory_clocks_ini(void *user, const char *section, const char *name, const char *value) {
     int *const mhz = user;
     if (strcmp(section, "murm-286") != 0 && strcmp(section, "murm386") != 0) return 1;
-    if (strcmp(name, "flash_freq") == 0) mhz[0] = atoi(value);
-    else if (strcmp(name, "psram_freq") == 0) mhz[1] = atoi(value);
+    if (strcmp(name, "flash_max_freq") == 0) mhz[0] = atoi(value);
+    else if (strcmp(name, "psram_max_freq") == 0) mhz[1] = atoi(value);
     return 1;
 }
 static void tune_memory_clocks(void) {
 #ifndef PIN_CLOCKS
-    int mhz[2] = { 0, 0 };              /* automatic */
+    int mhz[2] = { 0, 0 };              /* the highest; 0: automatic */
     FIL fp;
     if (f_open(&fp, CONFIG_FILE_PATH, FA_READ) == FR_OK) {
         const FSIZE_t size = f_size(&fp);
@@ -2068,6 +2068,7 @@ static void tune_memory_clocks(void) {
         free(content);
         f_close(&fp);
     }
+    config_clock_trial(mhz);
     qspi_tune(mhz[0], mhz[1]);
 #endif
 }
@@ -2408,15 +2409,20 @@ static bool init_hardware(void) {
 #else
         int cfg_cpu = config_get_cpu_freq();
 #endif
-        /* Automatic: the safe ones, and then what qspi_tune() found */
-        int cfg_psram = config_get_psram_freq() > 0 ? config_get_psram_freq() : PSRAM_MAX_FREQ_MHZ;
-        int cfg_flash = config_get_flash_freq() > 0 ? config_get_flash_freq() : FLASH_MAX_FREQ_MHZ;
+        int cfg_psram = config_get_psram_max_freq(), cfg_flash = FLASH_MAX_FREQ_MHZ;
+        if (cfg_psram <= 0 || cfg_psram > PSRAM_MAX_FREQ_MHZ) cfg_psram = PSRAM_MAX_FREQ_MHZ;
         // If HDMI boosted the clock (to 504 MHz for jitter-free TMDS),
         // keep it — only reconfigure PSRAM frequency.
         extern bool SELECT_VGA;
         int cur_mhz = clock_get_hz(clk_sys) / 1000000;
         if (!SELECT_VGA && cur_mhz > cfg_cpu) {
             cfg_cpu = cur_mhz;  // preserve HDMI-boosted clock
+        }
+        /* With the clock of now psram_use_tuned() sets what qspi_tune() found.
+         * For another one its delays are wrong: the frequencies are kept. */
+        if (cfg_cpu != cur_mhz && !config_safe_setup) {
+            if (psram_tuned_mhz()) cfg_psram = psram_tuned_mhz();
+            if (qmi_clock_mhz(0) > cfg_flash) cfg_flash = qmi_clock_mhz(0);
         }
 #ifdef PIN_CLOCKS
         /* Ignore the SD card's cpu_freq/psram_freq so a clock-scaling
@@ -2462,7 +2468,7 @@ static bool init_hardware(void) {
      * current PSRAM clock; otherwise detect it through the uncached XIP alias. */
     {
         int cached_mb = config_get_psram_size_mb();
-        int cfg_psram = config_psram_clock();
+        int cfg_psram = qmi_clock_mhz(1);
         int test_freq = config_get_psram_test_freq();
         size_t detected_psram;
 
@@ -3116,8 +3122,7 @@ static void show_welcome_screen(void) {
     // Hardware info
     char hw_str[50];
     snprintf(hw_str, sizeof(hw_str), "RP: %d, PSRAM: %d, Flash: %d",
-             config_get_cpu_freq(), config_psram_clock(),
-             config_get_flash_freq() > 0 ? config_get_flash_freq() : qmi_clock_mhz(0));
+             config_get_cpu_freq(), qmi_clock_mhz(1), qmi_clock_mhz(0));
     osd_print_center(wy + 9, hw_str, OSD_ATTR(OSD_LIGHTCYAN, OSD_BLUE));
 
     // Platform (green text)

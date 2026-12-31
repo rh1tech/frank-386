@@ -222,6 +222,7 @@ bool bios_19h(CPU* cpu) {
     SET_CS ( 0xFFEF ); // -> FFEFF
     SET_IP ( 0x000F );
     set_bios_callback(cpu, &params, false);
+    config_clock_trial_passed();
     boot_watch_step(BOOT_TICKS);
     while(!params.done) {
         if (pc->paused) boot_watch_step(BOOT_TICKS);    /* a menu is open */

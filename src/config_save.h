@@ -125,17 +125,20 @@ extern int config_mips_limit_milli;
 static inline int config_get_mips_limit(void) { return config_mips_limit_milli; }
 void config_set_mips_limit(int milli);
 
-/* MHz; 0: automatic, qspi_tune() finds it */
-int config_get_psram_freq(void);
-void config_set_psram_freq(int mhz);
+/* MHz, the limit for qspi_tune(); 0: its own */
+int config_get_psram_max_freq(void);
+void config_set_psram_max_freq(int mhz);
 int config_get_psram_size_mb(void);
-int config_get_psram_test_freq(void);
-/* What the PSRAM test is remembered for: the setting, or the clock that was found */
-int config_psram_clock(void);
+int config_get_psram_test_freq(void);     /* the clock that was tested, not the setting */
 void config_set_psram_test_cache(int size_mb, int test_freq_mhz);
 void config_invalidate_psram_test_cache_runtime(void);
-int config_get_flash_freq(void);
-void config_set_flash_freq(int mhz);
+int config_get_flash_max_freq(void);
+void config_set_flash_max_freq(int mhz);
+/* A start with automatic clocks for which there is no proof that this board
+ * takes them: see config_save.c. mhz: flash, PSRAM. */
+void config_clock_trial(int mhz[2]);
+bool config_clock_trial_failed(void);   /* the last start: 66 MHz is saved now */
+void config_clock_trial_passed(void);
 int config_get_volume(void);
 void config_set_volume(int vol);
 int config_get_voltage(void);

@@ -2456,7 +2456,7 @@ static bool bios_post_psram_test(PC *pc, size_t psram_size)
     const size_t step = 256u << 10;
     bool ok = true;
     int size_mb = (int)(psram_size >> 20);
-    int psram_freq = config_psram_clock();
+    int psram_freq = qmi_clock_mhz(1);
 
     if (config_get_psram_size_mb() == size_mb &&
         config_get_psram_test_freq() == psram_freq)
@@ -2488,11 +2488,11 @@ static bool bios_post_psram_test(PC *pc, size_t psram_size)
         bios_printf(pc->cpu, "  OK\n");
         config_set_psram_test_cache(size_mb, psram_freq);
         (void)config_save_all();
-    } else if (config_get_psram_freq() <= 0 && psram_freq > PSRAM_MAX_FREQ_MHZ) {
+    } else if (psram_freq > PSRAM_MAX_FREQ_MHZ) {
         /* The clock was found at the start, but it is too fast for some of
          * the words: the safe one from now on. (Not saved: no restart, or it
          * would never end.) */
-        config_set_psram_freq(PSRAM_MAX_FREQ_MHZ);
+        config_set_psram_max_freq(PSRAM_MAX_FREQ_MHZ);
         if (config_save_all()) {
             bios_printf(pc->cpu, "PSRAM: %d MHz is too fast, %d from now on. Restarting...\n",
                         psram_freq, PSRAM_MAX_FREQ_MHZ);
@@ -2854,6 +2854,10 @@ void bios_post(PC *pc) {
         bios_post_components(pc, psram_size);
         if (disk_raw_usb_gpt_projected())
             bios_puts(pc->cpu, "WARNING: USB GPT projected as MBR for DOS compatibility\r\n");
+
+        if (config_clock_trial_failed())
+            bios_printf(pc->cpu, "The last start did not end: PSRAM and flash at %d MHz from now on\n"
+                                 "(Win+F11 changes that)\n", FLASH_MAX_FREQ_MHZ);
 
         /* Memory test and its result tone are cold-POST features only. */
         boot_watch_step(BOOT_RAM_TEST);

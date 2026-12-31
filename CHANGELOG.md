@@ -2,9 +2,16 @@
 
 Versions with a release have their date and a link. The numbers between them were given to builds for tests.
 
+## v1.52
+
+- PSRAM and flash run as fast as the board takes them, without a setting: at each start the firmware takes the fastest clock that reads without a fault, up to 133 MHz for the PSRAM and 100 for the flash. It was 66 for both. By the model of the board Doom 1.9 takes 24 % less time so, and Quake 28 %.
+- `psram_max_freq` and `flash_max_freq` in `config.ini` (**PSRAM Max Freq**, **Flash Max Freq** in Win+F11) are the limits for that, `Auto` without them. `psram_freq` and `flash_freq` are not read any more: the versions before saved 66 there without being asked. If you had a limit of your own there, set it again.
+- If the memory test at power-on finds a fault, the limit of the PSRAM becomes 66 MHz, and the board starts again. If the first start with `Auto` does not come to DOS, the next one sets both limits to 66 MHz.
+- With another clock of the processor than 504 MHz (`cpu_freq`, files without `HSTX`) PSRAM and flash are as fast, too.
+
 ## v1.51
 
-- PSRAM and flash have `Auto` in Win+F11, and it is the default: at the start the firmware takes the fastest clock that reads without a fault, up to 133 MHz for the PSRAM and 100 for the flash, instead of 66 for both. By the model of the board Doom 1.9 takes 24 % less time so, and Quake 28 %. If the memory test at power-on finds a fault with that clock, 66 MHz is saved for the PSRAM and the board starts again. Clocks that are in `config.ini` stay: earlier versions wrote `psram_freq=66` and `flash_freq=66` there by themselves, so choose `Auto` once.
+- PSRAM and flash have `Auto` in Win+F11, and it is the default.
 
 ## v1.50 (2026-12-30)
 

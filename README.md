@@ -2,7 +2,7 @@
 
 Firmware that turns an RP2350 board into a PC/AT-compatible computer: a 386 with a native BIOS and FreeDOS 7.1 kernel, VGA or HDMI output, disks on the SD card or a USB drive, PS/2 and USB input, Sound Blaster and AdLib. It also has WINN, a native implementation of the Windows 3.x API.
 
-Current version: **1.50**. What is new: [CHANGELOG.md](CHANGELOG.md). Files: [Releases](https://github.com/DnCraptor/murm386/releases). More documentation: [wiki](https://github.com/DnCraptor/murm386/wiki/Overview) and `docs/`.
+Current version: **1.52**. What is new: [CHANGELOG.md](CHANGELOG.md). Files: [Releases](https://github.com/DnCraptor/murm386/releases). More documentation: [wiki](https://github.com/DnCraptor/murm386/wiki/Overview) and `docs/`.
 
 ## Builds
 
@@ -18,7 +18,7 @@ One `.uf2` file for each board, with or without paging, with or without EMS, and
 
 VGA or HDMI and the sound output are detected at the start or selected in the settings (Win+F11), so there are no separate files for them.
 
-The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.50-emm-jit32.uf2`:
+The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.52-emm-jit32.uf2`:
 
 | Part | Meaning |
 |---|---|
@@ -26,8 +26,8 @@ The name of a file, for example `m2p2p-386-HSTX-504MHz-1.6V-P66-v1.50-emm-jit32.
 | **`p`** after the board | **needs QSPI PSRAM** and has no paging: the fastest one. Without the `p`: the firmware with paging, for boards **without PSRAM**, too |
 | `386` | the processor |
 | `HSTX` | M2, PC, C2: VGA and HDMI by the HSTX block of the RP2350. Without it: by PIO, the only way on M1 and Z2, see below |
-| `504MHz-1.6V-P66` | clock and voltage of the RP2350, 66 MHz as the safe clock of the PSRAM. The firmware finds a faster one at the start, up to 133 MHz; `config.ini` can set it |
-| `v1.50` | the version |
+| `504MHz-1.6V-P66` | clock and voltage of the RP2350, 66 MHz as the safe clock of the PSRAM. The firmware finds a faster one at the start, up to 133 MHz; `config.ini` can limit it |
+| `v1.52` | the version |
 | `emm` | with 2 MB of EMS, see [EMM](#emm-for--emmuf2-only). Slower than without: take it only for programs that need EMS |
 | `jit32` | with the translator from x86 to ARM, always together with `p` |
 
@@ -55,7 +55,7 @@ The authoritative GPIO map is `src/board_config.h`. Board-specific Pico SDK head
 
 ## Programs for the disk
 
-GCC, TinyCC, WINN (the native Windows), Frank DEV Commander and native Doom, Duke Nukem 3D and UFO: Enemy Unknown are not in the firmware. They are files for the disk, in one archive with the release: `murm386-v1.50-programs.zip`.
+GCC, TinyCC, WINN (the native Windows), Frank DEV Commander and native Doom, Duke Nukem 3D and UFO: Enemy Unknown are not in the firmware. They are files for the disk, in one archive with the release: `murm386-v1.52-programs.zip`.
 
 1. Unpack it to the root of the SD card, which is the disk C: of the PC. That gives `C:\WINN`, `C:\GCC`, `C:\TCC`, `C:\FDC` and `C:\NATIVE`; nothing else on the card changes.
 2. Add three lines to `AUTOEXEC.BAT` (`FDAUTO.BAT`, if there is one) and `FILES=60` to `CONFIG.SYS`, as `MURM386.TXT` in the archive says.
@@ -168,16 +168,18 @@ SD root/
 
 All of it is optional: without `config.ini` the firmware starts with defaults, and the settings (Win+F11) and the disk manager (Win+F12) write it. The card itself is the hard disk of the PC.
 
-The clocks are in the section `[murm-286]` of `config.ini` (`[murm386]` is read, too). Without `psram_freq` and `flash_freq` (`Auto` in Win+F11) the firmware tries at each start how fast PSRAM and flash read without a fault, up to 133 and 100 MHz; much of the speed depends on that. If the memory test of the BIOS then finds a fault, 66 MHz is set for the PSRAM and saved. A clock in the file is taken as it is. Versions before 1.51 always saved `66` there, so set both to `Auto` once, or delete the two lines:
+The clocks are in the section `[murm-286]` of `config.ini` (`[murm386]` is read, too). At each start the firmware tries how fast PSRAM and flash read without a fault, up to 133 and 100 MHz; much of the speed depends on that. This is `Auto` in Win+F11. **PSRAM Max Freq** and **Flash Max Freq** set another limit, for which these are the lines:
 
 ```ini
 [murm-286]
 cpu_freq=504
-psram_freq=133
-flash_freq=100
+psram_max_freq=133
+flash_max_freq=100
 ```
 
-If the board does not start with them, delete the lines on a PC, or hold **Del** at power-on for the safe setup.
+If the memory test of the BIOS finds a fault, the limit of the PSRAM becomes 66 MHz. If the first start with `Auto` does not come to DOS, the next one sets both limits to 66 and says so (`clocks.txt` beside `config.ini` is the note for that). If the board does not start all the same, hold **Del** at power-on for the safe setup and set both to 66 MHz there, or write `psram_max_freq=66` and `flash_max_freq=66` into the file on a PC. To delete the lines does not help: it means `Auto`.
+
+`psram_freq` and `flash_freq` of the versions before 1.52 are not read any more.
 
 ## Building
 

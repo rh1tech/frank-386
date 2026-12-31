@@ -361,13 +361,13 @@ void qspi_tune(int flash_mhz, int psram_mhz) {
         }
     }
 #if QSPI_PSRAM_ALLOWED
-    /* psram_init_with_freq() never passes the setting; one above 133 MHz may be by 2 % (504 MHz: 168 for 166) */
-    const bool automatic = psram_mhz <= 0;
-    if ((!automatic && psram_mhz <= 133) || psram_freq_cap_mhz > 0 || detected_psram_size < (1u << 20)) return;
+    /* By up to 2 % above the setting (504 MHz: 168 for 166, 100.8 for 100) */
+    if (psram_mhz <= 0) psram_mhz = PSRAM_AUTO_MHZ;
+    if (psram_freq_cap_mhz > 0 || detected_psram_size < (1u << 20)) return;
     const uint32_t psram = qmi_hw->m[1].timing, now = psram & QMI_M1_TIMING_CLKDIV_BITS;
-    const uint32_t most = automatic ? PSRAM_AUTO_MHZ * 1000000u : (uint32_t)psram_mhz * 1020000u;
+    const uint32_t most = (uint32_t)psram_mhz * 1020000u;
     uint32_t divisor = (hz + most - 1u) / most;
-    if (divisor < 2u || hz / divisor > PSRAM_TUNE_MAX_HZ || (!automatic && hz / divisor <= 133500000u)) return;
+    while (divisor < 2u || hz / divisor > PSRAM_TUNE_MAX_HZ) ++divisor;
     for (; divisor < now; ++divisor) {
         const int delay = middle_delay(psram_passes(psram_with(psram, divisor, 0), (volatile uint32_t *)PSRAM_UNCACHED_BASE_ADDR,
                                                     (detected_psram_size / 256u - 4u) / 4u), divisor);
@@ -375,7 +375,6 @@ void qspi_tune(int flash_mhz, int psram_mhz) {
             tuned_psram = divisor << 8 | (uint32_t)delay;
             break;
         }
-        if (!automatic) break;
     }
 #endif
 }
@@ -387,6 +386,10 @@ void psram_use_tuned(void) {
     if (tuned_psram && clock_get_hz(clk_sys) == tuned_hz && tuned_psram >> 8 < (psram & QMI_M1_TIMING_CLKDIV_BITS))
         qmi_timing(1, psram_with(psram, tuned_psram >> 8, tuned_psram & 7u));
 #endif
+}
+
+int psram_tuned_mhz(void) {
+    return tuned_psram ? (int)(tuned_hz / 1000000u / (tuned_psram >> 8)) : 0;
 }
 
 int qmi_clock_mhz(unsigned window) {
