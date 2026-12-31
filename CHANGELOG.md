@@ -2,6 +2,10 @@
 
 Versions with a release have their date and a link. The numbers between them were given to builds for tests.
 
+## v1.53
+
+- The settings (Win+F11) have a scroll bar: it shows which part of the list is in the window.
+
 ## v1.52 (2026-12-31)
 
 [Release](https://github.com/DnCraptor/murm386/releases/tag/v.1.52)
