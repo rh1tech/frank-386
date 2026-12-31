@@ -2,7 +2,9 @@
 
 Versions with a release have their date and a link. The numbers between them were given to builds for tests.
 
-## v1.52
+## v1.52 (2026-12-31)
+
+[Release](https://github.com/DnCraptor/murm386/releases/tag/v.1.52)
 
 - PSRAM and flash run as fast as the board takes them, without a setting: at each start the firmware takes the fastest clock that reads without a fault, up to 133 MHz for the PSRAM and 100 for the flash. It was 66 for both. By the model of the board Doom 1.9 takes 24 % less time so, and Quake 28 %.
 - `psram_max_freq` and `flash_max_freq` in `config.ini` (**PSRAM Max Freq**, **Flash Max Freq** in Win+F11) are the limits for that, `Auto` without them. `psram_freq` and `flash_freq` are not read any more: the versions before saved 66 there without being asked. If you had a limit of your own there, set it again.
