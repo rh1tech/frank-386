@@ -600,10 +600,7 @@ static void draw_file_browser(void) {
         }
     }
 
-    if (file_scroll_offset > 0)
-        osd_putchar(FILE_X + FILE_W - 3, FILE_Y + 1, '\x1e', OSD_ATTR_HIGHLIGHT);
-    if (file_scroll_offset + FILE_VISIBLE < file_count)
-        osd_putchar(FILE_X + FILE_W - 3, FILE_Y + FILE_H - 2, '\x1f', OSD_ATTR_HIGHLIGHT);
+    osd_draw_scrollbar(FILE_X + FILE_W - 1, FILE_Y + 1, FILE_VISIBLE, file_scroll_offset, file_count, OSD_ATTR_BORDER);
 
     if (file_count == 0) {
         osd_print_center(FILE_Y + FILE_H / 2,

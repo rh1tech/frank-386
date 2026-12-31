@@ -2,6 +2,10 @@
 
 Versions with a release have their date and a link. The numbers between them were given to builds for tests.
 
+## v1.54
+
+- The list of files in the disk manager (Win+F12) has a scroll bar, too. Its mark for more files below was never to be seen.
+
 ## v1.53
 
 - The settings (Win+F11) have a scroll bar: it shows which part of the list is in the window.

@@ -710,19 +710,6 @@ static void cycle_option(int direction) {
     }
 }
 
-/* On the right border: which part of the items is in the window */
-static void draw_scrollbar(int count) {
-    enum { TRACK = VISIBLE_ITEMS - 2 };
-    if (count <= VISIBLE_ITEMS) return;
-    const int thumb = TRACK * VISIBLE_ITEMS / count;
-    const int from = ((TRACK - thumb) * scroll_offset + (count - VISIBLE_ITEMS) / 2) / (count - VISIBLE_ITEMS);
-    const int x = MENU_X + MENU_W - 1, y = MENU_Y + 2;
-    osd_putchar(x, y, '\x1e', OSD_ATTR_BORDER);
-    for (int i = 0; i < TRACK; ++i)
-        osd_putchar(x, y + 1 + i, i >= from && i < from + thumb ? '\xdb' : '\xb0', OSD_ATTR_BORDER);
-    osd_putchar(x, y + 1 + TRACK, '\x1f', OSD_ATTR_BORDER);
-}
-
 static void draw_settings_menu(void) {
     // Draw plasma background (animated) - covers everything outside window
     osd_draw_plasma_background(plasma_frame * 3, MENU_X, MENU_Y, MENU_W, MENU_H);
@@ -957,7 +944,7 @@ static void draw_settings_menu(void) {
         osd_print(MENU_X + MENU_W - 4 - val_len, y, value, attr);
     }
 
-    draw_scrollbar(settings_item_count());
+    osd_draw_scrollbar(MENU_X + MENU_W - 1, MENU_Y + 2, VISIBLE_ITEMS, scroll_offset, settings_item_count(), OSD_ATTR_BORDER);
 
     // Show if changes pending
     if (settingsui_has_changes()) {

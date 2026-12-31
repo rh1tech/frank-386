@@ -324,6 +324,20 @@ void osd_fill(int x, int y, int w, int h, char ch, uint8_t attr) {
     }
 }
 
+void osd_draw_scrollbar(int x, int y, int rows, int first, int count, uint8_t attr) {
+    const int track = rows - 2, hidden = count - rows;
+    if (hidden <= 0) return;
+    int thumb = track * rows / count;
+    if (thumb < 1) thumb = 1;
+    // At an end of the track only at that end of the list
+    int from = (track - thumb) * first / hidden;
+    if (from == 0 && first > 0 && track - thumb > 1) from = 1;
+    osd_putchar(x, y, '\x1e', attr);
+    for (int i = 0; i < track; ++i)
+        osd_putchar(x, y + 1 + i, i >= from && i < from + thumb ? '\xdb' : '\xb0', attr);
+    osd_putchar(x, y + rows - 1, '\x1f', attr);
+}
+
 uint8_t *osd_get_buffer(void) {
     return osd_buffer;
 }

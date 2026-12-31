@@ -90,6 +90,10 @@ void osd_draw_box_titled(int x, int y, int w, int h, const char *title, uint8_t 
 // Fill a rectangular region
 void osd_fill(int x, int y, int w, int h, char ch, uint8_t attr);
 
+// Scroll bar in column x beside `rows` rows of a list of `count` items, of which
+// `first` is the uppermost visible one. Nothing if all of them are visible.
+void osd_draw_scrollbar(int x, int y, int rows, int first, int count, uint8_t attr);
+
 // Get pointer to OSD buffer (for direct manipulation)
 // Buffer is OSD_COLS * OSD_ROWS * 2 bytes (char + attr pairs)
 uint8_t *osd_get_buffer(void);
