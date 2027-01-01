@@ -300,6 +300,19 @@ static void copy_to_screen(void)
     if (!below(3)) put(0x66);
     put(below(4) ? 0xA5 : 0xA4);
 }
+/* A block within memory, most often within a page each; sometimes over itself, sometimes nothing */
+static void block_in_memory(void)
+{
+    const uint32_t from = 0x101000u + below(0x30000u), to = below(4) ? 0x101000u + below(0x30000u) : from + below(80u) - 40u;
+    put(0xBE); put32(from);
+    put(0xBF); put32(to);
+    put(0xB9); put32(below(8) ? below(70u) : below(2) ? 0 : below(1500u));
+    if (below(20)) put(0xFC); else put(0xFD);
+    put(0xF3);
+    if (!below(8)) put(0x66);
+    put(ANY(0xA4, 0xA5, 0xA5, 0xAA, 0xAB, 0xAB));
+    put(0xFC);
+}
 /* What only f32_step() runs, but for what instruction() has of that */
 static void rare_instruction(void)
 {
@@ -419,6 +432,10 @@ static void instruction(void)
 {
     if (with_fpu && (calm_fpu ? below(4) != 0 : !below(3))) { x87(); return; }
     if (!below(100)) { copy_to_screen(); return; }
+#ifdef TEST_BLOCKS                                  /* (many of them) */
+    if (!below(3)) { block_in_memory(); return; }
+#endif
+    if (!below(60)) { block_in_memory(); return; }
     if (!below(40)) { rare_instruction(); return; }
     if (!below(40)) { port(); return; }
     if (!below(40)) { division(); return; }

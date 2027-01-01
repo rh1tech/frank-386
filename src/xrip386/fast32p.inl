@@ -554,6 +554,36 @@ static uint32_t F32_PAGED(f32p_block_near)(CPU *c, uint32_t kind, uint32_t size,
     return f32p_block_body(c, kind, size, left, si, di, true);
 }
 
+/* REP MOVS or STOS (how: 4) of all count elements of 1 << (how & 3) bytes for
+ * a trace, when it is within a page of the table each: no access faults then,
+ * and there is no translated code (f32p_protect()). The bytes, with bit 31 for
+ * MOVS; 0: not here, and nothing has happened. */
+uint32_t F32_PAGED(f32p_moves)(uint32_t how, uint32_t value, uint32_t count, uint32_t si, uint32_t di)
+{
+    const bool from = !(how & 4u);
+    const uint32_t bytes = count << (how & 3u);
+    if (count > 0x1000u || (di & 0xFFFu) + bytes > 0x1000u || di >> 12 >= F32P_PAGES || !f32p_running) return 0;
+    if (f32p_pages[di >> 12] == F32P_UNKNOWN) f32p_fill(di);    /* (without a fault) */
+    const uint32_t to = f32p_pages[di >> 12];
+    CPU *const c = active_cpu;
+#define active_cpu c
+    if (to >= F32P_BAD || df || ES_BASE != f32p_base) return 0;
+    uint8_t *const d = (uint8_t *)(uintptr_t)(to + di);
+    if (!from) {
+        f32_fill(d, how & 2u ? value : (value & 0xFFu) * 0x01010101u, bytes);
+        return bytes;
+    }
+    if ((si & 0xFFFu) + bytes > 0x1000u || si >> 12 >= F32P_PAGES || DS_BASE != f32p_base) return 0;
+    if (f32p_pages[si >> 12] == F32P_UNKNOWN) f32p_fill(si);
+    const uint32_t at = f32p_pages[si >> 12];
+    if (at >= F32P_BAD) return 0;
+    const uint8_t *const s = (const uint8_t *)(uintptr_t)(at + si);
+    if (d > s && d < s + bytes) return 0;
+    f32_copy(d, s, bytes, true);
+    return bytes | 1u << 31;
+#undef active_cpu
+}
+
 /* As f32_string(). The registers are those of the elements that are done,
  * whenever an access can fault. */
 bool F32_LENT(f32p_string)(uint32_t opcode, uint32_t rep, uint32_t wide, uint32_t max)

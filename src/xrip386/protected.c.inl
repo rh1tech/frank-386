@@ -452,7 +452,7 @@ LENT_SYSTEM(16)
 LENT_SYSTEM(32)
 
 // LLDT and task switches: a null selector leaves no LDT.
-static LENT_CODE void load_ldtr(uint16_t selector) {
+static __attribute__((noinline)) void load_ldtr(uint16_t selector) {
     descriptor_t d;
     ldtr_selector = selector;
     ldtr = (table_register_t) {0, 0};
@@ -480,7 +480,7 @@ static __attribute__((noinline)) void task_v86_segments(const uint8_t *order, co
 }
 
 // The 386 TSS: EIP at 20h, EFLAGS 24h, EAX..EDI 28h-44h, ES CS SS DS FS GS 48h-5Ch, LDT 60h, CR3 1Ch
-static LENT_CODE void task_switch(uint16_t selector, uint8_t reason, int32_t error_code) {
+static __attribute__((noinline)) void task_switch(uint16_t selector, uint8_t reason, int32_t error_code) {
     descriptor_t d;
     if (!AWAY(read_descriptor)(selector, &d) || is_segment(d)) AWAY(raise_fault)(13, selector & ~3u);
     if (system_type(d) == 5) { // a task gate in the GDT or LDT
@@ -556,7 +556,7 @@ static XRIP_RARE_FN void far_jump(uint16_t selector, uint32_t offset) {
     if (!is_segment(d)) { // a call gate, to the same privilege level
         const uint8_t type = system_type(d);
         if (type != 4 && type != 0xC) {
-            LENT(task_switch)(selector, TASK_JMP, NO_ERROR_CODE);
+            task_switch(selector, TASK_JMP, NO_ERROR_CODE);
             return;
         }
         check_gate(selector, d);
@@ -592,7 +592,7 @@ static XRIP_RARE_FN void far_call(uint16_t selector, uint32_t offset, bool size3
     }
     const uint8_t type = system_type(d);
     if (type != 4 && type != 0xC) {
-        LENT(task_switch)(selector, TASK_CALL, NO_ERROR_CODE);
+        task_switch(selector, TASK_CALL, NO_ERROR_CODE);
         return;
     }
     check_gate(selector, d);
@@ -678,7 +678,7 @@ static XRIP_RARE_FN void protected_interrupt(uint8_t vector, int32_t error_code,
     if (type == 5) { // a task gate: the TSS selector is in it
         if (software && descriptor_dpl(gate) < cpl) raise_fault(13, idt_error);
         if (!is_present(gate)) raise_fault(11, idt_error);
-        LENT(task_switch)(gate.low >> 16, TASK_CALL, error_code);
+        task_switch(gate.low >> 16, TASK_CALL, error_code);
         return;
     }
     if (is_segment(gate) || (type & 7) < 6) raise_fault(13, idt_error); // 286/386 interrupt and trap gates
@@ -752,7 +752,7 @@ static XRIP_RARE_FN void interrupt_return(bool size32) {
         return;
     }
     if (nt) { // return to the task in the back link
-        LENT(task_switch)(system_read16(tr.base), TASK_IRET, NO_ERROR_CODE);
+        task_switch(system_read16(tr.base), TASK_IRET, NO_ERROR_CODE);
         return;
     }
     const uint32_t offset = pop_sized(size32);

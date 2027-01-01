@@ -71,6 +71,7 @@
 #define f32j_miss f32pj_miss
 #define f32j_compared f32pj_compared
 #define f32j_fld64 f32pj_fld64
+#define f32j_x87 f32pj_x87
 #define f32j_fld80 f32pj_fld80
 #define f32j_fst64 f32pj_fst64
 #define f32j_fst80 f32pj_fst80
@@ -590,10 +591,12 @@ fast32_cold:
 .macro LOOK                     /* is there a trace for EIP r0, at host address r4? */
 .Llook:
     ldr     r1, [r7, #X_TABLE]
-    cbz     r1, .Lnext
+    cmp     r1, #0
+    beq.w   .Lnext
     ldr     r2, =jit32_place
     ldr     r2, [r2, #8]
-    ands    r2, r2, r0
+    eor     r3, r0, r0, lsr #JIT16_COUNT_BITS
+    ands    r2, r2, r3
     add     r1, r1, r2, lsl #3
     .rept JIT16_PROBES
     ldrd    r2, r12, [r1], #8
@@ -602,8 +605,9 @@ fast32_cold:
     adds    r2, r2, #1          /* EMPTY */
     beq     2f
     .endr
-2:  ldr     r1, [r7, #X_TABLE]  /* no: how often is there a jump to it? */
-    ubfx    r2, r0, #0, #JIT16_COUNT_BITS
+2:
+    ldr     r1, [r7, #X_TABLE]  /* no: how often is there a jump to it? */
+    ubfx    r2, r3, #0, #JIT16_COUNT_BITS
     subs    r2, r2, #(1 << JIT16_COUNT_BITS)
     ldrb    r3, [r1, r2]
     adds    r3, r3, #1
@@ -1735,6 +1739,10 @@ fast32p_sync:
     bicne   r9, r9, #8
     ldrdne  r1, r2, [sp, #K_DST]
     strdne  r1, r2, [r7, #X_DST]
+    cmp     r8, #1
+    ite     eq
+    moveq   r2, #3
+    movne   r2, #1
     add     lr, r7, #T_EA
 .endm
 
@@ -1756,7 +1764,8 @@ fast32p_sync:
     push    {r1, r2}
     ldr     r1, =jit32_place
     ldrd    r1, r2, [r1, #4]
-    ands    r2, r2, r0
+    eor     r12, r0, r0, lsr #JIT16_COUNT_BITS
+    ands    r2, r2, r12
     add     r1, r1, r2, lsl #3
     .rept JIT16_PROBES
     ldrd    r2, r12, [r1], #8
@@ -1777,7 +1786,8 @@ fast32p_sync:
     push    {r1, r2}
     ldr     r1, =jit32_place
     ldrd    r1, r2, [r1, #4]
-    ands    r2, r2, r0
+    eor     r12, r0, r0, lsr #JIT16_COUNT_BITS
+    ands    r2, r2, r12
     add     r1, r1, r2, lsl #3
     .rept JIT16_PROBES
     ldrd    r2, r12, [r1], #8
@@ -1859,6 +1869,31 @@ fast32p_sync:
     strh    r1, [r12, #FPU_SW]
     pop     {r0, r1}
     bx      lr
+
+/* One that C has to do (x87_trace.inl): d0 = its operand, r12 = which one, its
+ * EIP behind the call. struct FPU is up to date, nothing faults. */
+    FN      f32j_x87
+    push    {r1-r3, lr}
+    ldr     r0, [sp, #16 + K_FPU]
+    ldr     r2, [r0, #FPU_WIDE]
+    adds    r2, r2, #1          /* no FPU for it: #NM */
+    beq     1f
+    mov     r1, r12
+    movs    r3, #0
+    vmsr    fpscr, r3
+    ldr     r12, =jit32_x87
+#ifdef F32_PAGED
+    ldr     lr, =fast32_tables
+    ldr     lr, [lr, #X_LENT]
+    add     r12, r12, lr
+#endif
+    vmov    r2, r3, d0
+    blx     r12
+    pop     {r1-r3, lr}
+    add     lr, lr, #4
+    bx      lr
+1:  pop     {r1-r3, lr}
+    b       f32j_step
 
 /* r12 = the float that the operand at the host's address r0 is; NE: it is
  * none. lr is lost. */
@@ -2018,6 +2053,28 @@ fast32p_sync:
     beq     f32j_step
     add     lr, lr, #4
     bx      lr
+
+#ifdef F32_PAGED
+/* REP MOVS or STOS (4) of elements of 1 << r0 (0, 2) bytes, when f32p_moves()
+ * can: that does not fault, and there is no code where it writes */
+    FN      f32pj_moves
+    cbz     r2, 1f
+    push    {r1-r3, lr}
+    push    {r10, r12}          /* EDI: the fifth argument; EAX and ECX are in r1 and r2 */
+    mov     r3, r9
+    bl      f32p_moves
+    add     sp, sp, #8
+    pop     {r1-r3, lr}
+    cmp     r0, #0              /* the bytes; bit 31: MOVS */
+    beq     f32j_step           /* (nothing has happened) */
+    ubfx    r12, r0, #0, #13
+    it      mi
+    addmi   r9, r9, r12
+    add     r10, r10, r12
+    movs    r2, #0
+1:  add     lr, lr, #4
+    bx      lr
+#endif
 
 /* The interpreter runs the instruction at the EIP behind the call. */
     FN      f32j_step

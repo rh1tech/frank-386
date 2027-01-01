@@ -86,10 +86,12 @@ extern void f32j_in8(void), f32j_out8(void), f32j_out16(void), f32pj_in8(void), 
 extern void f32j_vga8(void), f32j_vga16(void), f32j_vga32(void), f32j_vread8(void), f32j_vread16(void), f32j_vread32(void), f32j_miss(void), f32j_compared(void);
 extern void f32pj_refill(void), f32pj_link(void), f32pj_goto(void), f32pj_again(void), f32pj_step(void), f32pj_slow(void), f32pj_miss(void);
 extern void f32pj_look(void), f32pj_trapped(void), f32pj_leave(void), f32pj_compared(void);
+extern void f32j_x87(void), f32pj_x87(void);
+extern void f32pj_moves(void);
 extern void f32j_fld64(void), f32j_fld80(void), f32j_fst64(void), f32j_fst80(void), f32pj_fld64(void), f32pj_fld80(void), f32pj_fst64(void), f32pj_fst80(void);
-static const struct helpers { void (*refill)(void), (*link)(void), (*go)(void), (*again)(void), (*step)(void), (*slow)(void), (*miss)(void), (*compared)(void), (*fld64)(void), (*fld80)(void), (*fst64)(void), (*fst80)(void), (*in8)(void), (*out8)(void), (*out16)(void), (*div)(void), (*idiv)(void); }
-    flat_helpers = { f32j_refill, f32j_link, f32j_goto, f32j_again, f32j_step, f32j_slow, f32j_miss, f32j_compared, f32j_fld64, f32j_fld80, f32j_fst64, f32j_fst80, f32j_in8, f32j_out8, f32j_out16, f32j_div, f32j_idiv },
-    paged_helpers = { f32pj_refill, f32pj_link, f32pj_goto, f32pj_again, f32pj_step, f32pj_slow, f32pj_miss, f32pj_compared, f32pj_fld64, f32pj_fld80, f32pj_fst64, f32pj_fst80, f32pj_in8, f32pj_out8, f32pj_out16, f32pj_div, f32pj_idiv };
+static const struct helpers { void (*refill)(void), (*link)(void), (*go)(void), (*again)(void), (*step)(void), (*slow)(void), (*miss)(void), (*compared)(void), (*fld64)(void), (*fld80)(void), (*fst64)(void), (*fst80)(void), (*in8)(void), (*out8)(void), (*out16)(void), (*div)(void), (*idiv)(void), (*x87)(void), (*moves)(void); }
+    flat_helpers = { f32j_refill, f32j_link, f32j_goto, f32j_again, f32j_step, f32j_slow, f32j_miss, f32j_compared, f32j_fld64, f32j_fld80, f32j_fst64, f32j_fst80, f32j_in8, f32j_out8, f32j_out16, f32j_div, f32j_idiv, f32j_x87, f32j_step },
+    paged_helpers = { f32pj_refill, f32pj_link, f32pj_goto, f32pj_again, f32pj_step, f32pj_slow, f32pj_miss, f32pj_compared, f32pj_fld64, f32pj_fld80, f32pj_fst64, f32pj_fst80, f32pj_in8, f32pj_out8, f32pj_out16, f32pj_div, f32pj_idiv, f32pj_x87, f32pj_moves };
 static const struct helpers *H = &flat_helpers;
 bool jit32_paged;
 #define paged jit32_paged
@@ -223,6 +225,7 @@ typedef struct __attribute__((packed)) {
     uint8_t live, n, n_sites, n_ranges, n_outs;
     uint8_t misses;             /* checks before a loop that failed, lately */
     uint8_t holds;              /* it has patched constants in registers */
+    uint8_t loop;               /* its end is its start */
     range_t range[];            /* then its sites, then x87_out_t of some of them */
 } trace_t;
 #define RANGES 12u
@@ -321,6 +324,7 @@ struct translation {
         bool unsure;
         bool to_int;            /* it was that: which need not be exact, whatever the precision */
         uint8_t sure_i;
+        bool by_c;              /* C did one: there is an FPU, and what is recorded of its state may be wrong from here on: */
         uint32_t r12_at;        /* r12 is struct FPU for code from here on */
     } x87;
     unsigned n_outs;
@@ -340,6 +344,8 @@ struct translation {
     bool no_holds;
     unsigned held;              /* so many of them this pass has loaded */
     bool for_float;             /* VLDR is to read there */
+    unsigned counter;           /* instruction with a loop-carried INC/DEC in r6, or n */
+    bool counter_lost;
 };
 static struct jit32_memory {
     struct rec path;
@@ -369,7 +375,7 @@ static struct jit32_memory {
     struct { uint32_t base, mask; } stack[STACKS];      /* the segments that are not flat, from 1 */
     unsigned n_stacks;
 } *J;
-_Static_assert(sizeof(struct jit32_memory) <= JIT32_MEMORY, "");
+_Static_assert(sizeof(struct jit32_memory) + (48u << 10) <= JIT32_MEMORY, "");       /* (the shelf) */
 #define rec (J->path)
 #define CS_OF(i) 0u
 #define T (J->t)
@@ -392,7 +398,7 @@ _Static_assert(sizeof(struct jit32_memory) <= JIT32_MEMORY, "");
 static uint32_t helper(void (*f)(void)) { return (uint32_t)(uintptr_t)f & ~1u; }
 static bool eip_behind(uint32_t to)
 {
-    void (*const f[])(void) = { H->link, H->again, H->step, H->miss, H->in8, H->out8, H->out16, H->div, H->idiv };
+    void (*const f[])(void) = { H->link, H->again, H->step, H->miss, H->in8, H->out8, H->out16, H->div, H->idiv, H->moves };
     for (unsigned k = 0; k < sizeof(f) / sizeof(f[0]); ++k) if ((to & ~1u) == helper(f[k])) return true;
     return false;
 }
@@ -405,8 +411,157 @@ static bool stack_narrow;       /* SP, not ESP */
 #define NO_KEY (STACKS << 28)   /* one too many: no traces */
 static uint32_t tag_of(uint32_t base, uint32_t ip) { return ip ^ base ^ slots_key; }
 static uint32_t branch_bits(uint32_t at, uint32_t to, bool link);
+#define SHELVE(k) shelve(k)                     /* compact(): that one goes */
+static void shelve(unsigned k);
 
+/* Keep aligned branch targets from piling up in the same four slots.
+ * LOOK, f32j_link and f32j_goto in fast32_m33.S use the same hash. */
+#define LINEAR(base) (base)
+#define HASH(base, ip) ((ip) ^ ((ip) >> JIT16_COUNT_BITS))
+#define COUNT_HASH(base, ip) HASH(base, ip)
 #include "jit_traces.inl"
+
+/* ---- the shelf: traces that the arena has no room for ----
+ * What must leave it for a hotter one goes there, in PSRAM: the last ones, in a
+ * ring. When it is wanted again that takes a copy, and no translation: that is
+ * most of a millisecond, and a program with more hot code than room has a
+ * hundred a second. As good as those in the arena: what is killed is not here
+ * either, and with all of them all of these go. But nobody watches the guest's
+ * code for them, so there is a sum of it. The code is as if it were at
+ * NOWHERE_AT, and leads to no other trace. */
+struct shelved {
+    uint32_t base, ip, sum;
+    uint16_t len, words;
+    uint8_t n, n_ranges, n_sites, n_outs, loop, pad[3];
+};
+#ifndef SHELF_SLOTS
+#define SHELF_SLOTS 1024u                       /* a power of 2 */
+#endif
+#define NOWHERE_AT 0x20100000u                  /* (a BL can reach all of the SRAM from there) */
+static uint32_t *shelf;                         /* where in the ring, and 1; 0: none. Behind it the ring, */
+static uint32_t shelf_size, shelf_top;          /* its bytes; and all that ever were put there */
+#define SHELF_RING ((uint8_t *)(shelf + SHELF_SLOTS))
+static uint32_t *shelf_slot(uint32_t base, uint32_t ip) { return &shelf[(ip ^ ip >> 10 ^ base >> 20) & (SHELF_SLOTS - 1u)]; }
+static struct shelved *shelf_find(uint32_t base, uint32_t ip)
+{
+    const uint32_t at = shelf ? *shelf_slot(base, ip) : 0;
+    if (!at || shelf_top - (at - 1u) > shelf_size) return NULL;
+    struct shelved *const s = (struct shelved *)(void *)(SHELF_RING + (at - 1u) % shelf_size);
+    return s->ip == ip && s->base == base ? s : NULL;
+}
+static void shelf_drop(uint32_t base, uint32_t ip) { if (shelf_find(base, ip)) *shelf_slot(base, ip) = 0; }
+static void shelf_clear(void)
+{
+    if (shelf) memset(shelf, 0, SHELF_SLOTS * 4u);
+    shelf_top = 0;
+}
+static void forget_traces(void) { forget_all(); shelf_clear(); }
+/* The guest's code of these ranges, as one number; or it is not all there, or
+ * has a constant that is patched: false */
+static bool code_sum(const range_t *range, unsigned n, uint32_t *sum)
+{
+    uint32_t h = 0;
+    for (unsigned r = 0; r < n; ++r) {
+        const uint32_t lo = range[r].lo, hi = range[r].hi;
+        if (!code_at(lo) || !code_at(hi - 1u)) return false;
+        for (unsigned k = 0; k < J->n_soft; ++k) if (J->soft[k] + 4u > lo && J->soft[k] < hi) return false;
+        for (uint32_t at = lo; at < hi;) {
+            uint32_t v = 0;
+            const uint32_t left = hi - at, size = left < 4u ? left : 4u;
+            memcpy(&v, CODE(at), size);
+            h = (h ^ v) * 0x9E3779B1u;
+            h ^= h >> 15;
+            at += size;
+        }
+    }
+    *sum = h;
+    return true;
+}
+/* A trace's code goes from one place to another: its branches. To the shelf:
+ * those to other traces are none. */
+static void copy_code(uint16_t *to, uint32_t to_at, const uint16_t *from, uint32_t from_at, uint32_t len, bool away)
+{
+    const unsigned n = len / 2u;
+    for (unsigned i = 0; i < n; ++i) {
+        const uint32_t hw1 = to[i] = from[i];
+        if (hw1 < 0xE800u || i + 1u >= n) continue;
+        const uint32_t hw2 = to[i + 1u] = from[i + 1u], at = from_at + 2u * i++;
+        if (hw1 >= 0xF800u || hw1 < 0xF000u || !(hw2 & 0x8000u) || !(hw2 & 0x1000u)) continue;
+        const uint32_t s = hw1 >> 10 & 1u, i1 = ~(hw2 >> 13 ^ s) & 1u, i2 = ~(hw2 >> 11 ^ s) & 1u;
+        const uint32_t target = at + 4u + ((hw2 & 0x7FFu) << 1 | (hw1 & 0x3FFu) << 12 | i2 << 22 | i1 << 23 | (s ? 0xFF000000u : 0u));
+        const uint32_t new_at = at - from_at + to_at;
+        bool behind = true;                             /* an EIP: SKIP() */
+        if (target - from_at >= len) {                  /* (within it the distance is the same) */
+            const bool trace = away && word_at(target) < start[n_traces];
+            const uint32_t bits = trace ? UNLINKED(new_at, 0) : branch_bits(new_at, target, hw2 & 0x4000u);
+            to[i - 1u] = (uint16_t)bits;
+            to[i] = (uint16_t)(bits >> 16);
+            behind = trace || eip_behind(target);
+        }
+        for (unsigned k = 0; behind && k < 2u && i + 1u < n; ++k) { ++i; to[i] = from[i]; }
+    }
+}
+static void shelve(unsigned k)
+{
+    const trace_t *const t = TRACE_AT(k);
+    uint32_t sum;
+    if (!shelf || !t->live || t->holds || stale || !code_sum(t->range, t->n_ranges, &sum)) return;
+    const uint32_t facts = t->n_ranges * sizeof(range_t) + t->n_sites * sizeof(site_t) + t->n_outs * sizeof(x87_out_t);
+    const uint32_t bytes = (sizeof(struct shelved) + t->len + facts + 7u) & ~7u, left = shelf_size - shelf_top % shelf_size;
+    if (left < bytes) shelf_top += left;
+    if (shelf_top > 0xF0000000u) shelf_clear();
+    uint8_t *const to = SHELF_RING + shelf_top % shelf_size;
+    *(struct shelved *)(void *)to = (struct shelved){ .base = t->base, .ip = t->ip, .sum = sum, .len = t->len, .words = (uint16_t)words_of(k), .n = t->n,
+                           .n_ranges = t->n_ranges, .n_sites = t->n_sites, .n_outs = t->n_outs, .loop = t->loop };
+    const uint32_t at = host_at(start[k]) + HEAD;
+    copy_code((uint16_t *)(void *)(to + sizeof(struct shelved)), NOWHERE_AT, (const uint16_t *)(uintptr_t)at, at, t->len, true);
+    memcpy(to + sizeof(struct shelved) + t->len, t->range, facts);
+    *shelf_slot(t->base, t->ip) = shelf_top + 1u;
+    shelf_top += bytes;
+}
+/* What is wanted (rec: head, jumps) is on the shelf: to the arena, if it is
+ * worth its room there. False: it has to be made. */
+static bool from_shelf(void)
+{
+    const struct shelved *const s = shelf_find(rec.head_cs, rec.head);
+    if (!s || stale) return false;
+    const uint8_t *const code = (const uint8_t *)(s + 1);
+    const struct shelved h = *s;
+    uint32_t sum;
+    if (!code_sum((const range_t *)(const void *)(code + h.len), h.n_ranges, &sum) || sum != h.sum) {
+        shelf_drop(rec.head_cs, rec.head);
+        return false;
+    }
+    rec.n = h.n;
+    const uint32_t top = shelf_top;
+    if (!wins_room(h.words)) return true;               /* (nor would a new one) */
+    if (shelf_top != top && shelf_find(rec.head_cs, rec.head) != s) {  /* (what left for it is where it was) */
+        rec.n = 0;
+        return false;
+    }
+    unsigned id = 0;
+    while (HEATS[id] != FREE) ++id;
+    trace_t *const t = TRACE_AT(n_traces);
+    *t = (trace_t){ .base = h.base, .ip = h.ip, .len = h.len, .live = 1, .n = h.n, .n_sites = h.n_sites, .n_ranges = h.n_ranges,
+                    .n_outs = h.n_outs, .loop = h.loop };
+    memcpy(t->range, code + h.len, h.n_ranges * sizeof(range_t) + h.n_sites * sizeof(site_t) + h.n_outs * sizeof(x87_out_t));
+    const uint32_t at = host_at(start[n_traces]) + HEAD, code_words = (h.len + HEAD) / 4u;
+    put_code(at - 8u, id);
+    put_code(at - 4u, h.ip);
+    copy_code((uint16_t *)(uintptr_t)at, at, (const uint16_t *)(const void *)code, NOWHERE_AT, h.len, false);
+    memset((void *)(uintptr_t)(at + h.len), 0, 4u * (h.words - code_words));
+    xlat_sync_code((void *)(uintptr_t)(at - 8u), h.len + 8u);
+    number[n_traces] = (uint16_t)id;
+    placed(h.words);
+    J->bare_hi = 0;
+    const uint32_t heat = rec.jumps * h.n * JIT16_WORTH / 128u;
+    HEATS[id] = (uint16_t)(heat < 0x9000u ? heat : 0x9000u);
+    enter(h.base, h.ip, at | 1u);
+    *shelf_slot(h.base, h.ip) = 0;                      /* (it comes back with what it is then) */
+    jit32_stats.shelved++;
+    jit32_stats.live++;
+    return true;
+}
 #include "../fpu_state.h"
 
 /* Code marks: 64-byte blocks of 1 MB, more than once. Only stores into the
@@ -461,7 +616,7 @@ static void cover_pages(uint32_t lo, uint32_t hi)
     for (uint32_t k = lo >> 12; k <= (hi - 1u) >> 12; ++k) {
         if (BIT(J->code_page, k)) continue;
         if (BIT(J->stored_page, k)) {                   /* some traces write there without a look */
-            forget_all();
+            forget_traces();
             J->soft_direct = 0;
             memset(J->stored_page, 0, sizeof(J->stored_page));
             for (unsigned i = 0; i < rec.n; ++i) mark(rec.in[i].ip, rec.in[i].ip + rec.in[i].len);
@@ -493,7 +648,7 @@ static void cover(uint32_t lo, uint32_t hi)
         jit32_code = J->code_lo;
         jit32_code_size = J->code_hi - J->code_lo;
         if (choose_window()) {
-            forget_all();
+            forget_traces();
             J->soft_direct = 0;
             for (unsigned i = 0; i < rec.n; ++i) mark(rec.in[i].ip, rec.in[i].ip + rec.in[i].len);
         }
@@ -557,6 +712,7 @@ static void kill(unsigned k)
     if (s && (s->code & ~1u) == at) s->tag = GONE;
     put_exit(at, t->ip);
     t->live = 0;
+    shelf_drop(t->base, t->ip);
     HEATS[number[k]] = 0;
     jit32_stats.live--;
     jit32_stats.killed++;
@@ -625,6 +781,31 @@ void __attribute__((used)) jit32_missed(uint32_t ret)
     if (!t->live || ++t->misses < 32u || t->misses * 8u < HEATS[number[k]]) return;
     J->mixed[J->n_mixed++ % MIXED] = t->ip;
     kill(k);
+}
+
+/* A new trace begins within these: what they have from there on is there
+ * twice. The next ones end at its start (jit32_record_insn()). Not a loop, it
+ * would be none then, nor what is short anyway. */
+#ifndef JIT32_TWICE
+#define JIT32_TWICE 24u                         /* bytes of the guest's code */
+#define JIT32_TWICE_FAR 0x100u                  /* (one that jumped here from elsewhere stays) */
+#endif
+static void end_at(uint32_t ip)
+{
+    for (unsigned k = 0; k < n_traces; ++k) {
+        /* (its EIP is in SRAM, what else is known of it is not: 900 of them there take 1 ms) */
+        const uint32_t from = ip - *(const uint32_t *)(uintptr_t)(host_at(start[k]) + 4u);
+        if (from - 1u >= JIT32_TWICE_FAR) continue;
+        const trace_t *const t = TRACE_AT(k);
+        if (!t->live || t->loop) continue;
+        uint32_t left = 0;
+        for (unsigned r = 0; r < t->n_ranges; ++r) {
+            const uint32_t lo = RANGE(t, r).lo, hi = RANGE(t, r).hi;
+            if (left) left += hi - lo;
+            else if (ip - lo < hi - lo) left = hi - ip;
+        }
+        if (left >= JIT32_TWICE) kill(k);
+    }
 }
 
 static bool is_mixed(uint32_t ip)
@@ -781,7 +962,7 @@ uint64_t __attribute__((used)) jit32_leave(uint32_t *v, uint32_t ret, uint8_t *f
 }
 
 /* ---- recording ---- */
-bool jit32_record_begin(uint32_t eip) { return record_begin(stack_key, eip); }
+bool jit32_record_begin(uint32_t eip) { return record_begin(stack_key, eip) && !from_shelf(); }
 
 static bool translatable(const pm32_insn_t *in, bool x87)
 {
@@ -1126,7 +1307,10 @@ static void compare_address(int reg, int32_t d, unsigned where, bool reach)
     if (where == LOW) { cmp_imm(reg, LOW_DATA - (reach ? REACH : 0)); return; }
     if (!arm_dp_imm(E, DP_SUB, 0, A_R12, reg, where == WINDOW ? jit32_window : EXT)) T.failed = true;
     if (where == WINDOW) cmp_imm(A_R12, jit32_window_size);
-    else arm_dp_reg(E, DP_SUB, 1, A_PC, A_R12, A_R6, SH_LSL, 0);
+    else {
+        T.counter_lost = true;
+        arm_dp_reg(E, DP_SUB, 1, A_PC, A_R12, A_R6, SH_LSL, 0);
+    }
 }
 /* The room behind and before register + d after that */
 static room_t room_at(unsigned where, bool loose, int32_t d)
@@ -1274,10 +1458,10 @@ static int32_t lowest(unsigned g, int32_t d)
     }
     return lo;
 }
-/* The register that most accesses go by */
+/* In a loop, even two accesses can reuse a pointer from the entry guard. */
 static unsigned favourite(void)
 {
-    unsigned best = NOWHERE, most = 2;
+    unsigned best = NOWHERE, most = rec.next[T.n - 1u] == rec.head ? 1u : 2u;
     for (unsigned g = 0; g < 8u; ++g) {
         unsigned n = 0;
         int32_t d;
@@ -1926,6 +2110,7 @@ static void store(const pm32_insn_t *in, int size, int t)
         put_video(size, t, R(in->ea.base), (int32_t)in->ea.disp);
         return;
     }
+    T.counter_lost = true;
     uint32_t a;
     if (size == 32) know_address(in);
     if (size == 32 && constant_address(in, &a) && is_soft(a)) {     /* its traces read it where it is */
@@ -2356,7 +2541,8 @@ static void inc_dec(const pm32_insn_t *in)
     const bool kept = must_keep(ok, HOST_SUB, F_ALL & ~F_C), aux = kept && (need & F_A);
     place_t p;
     int h = 0;
-    if (memory) { open_memory(in, size == 8 ? L8 : size == 16 ? L16 : L32, A_LR, &p); h = A_LR; }
+    if (T.i == T.counter) { p = locate(in, true, true); h = A_R6; }
+    else if (memory) { open_memory(in, size == 8 ? L8 : size == 16 ? L16 : L32, A_LR, &p); h = A_LR; }
     else if (size != 32) h = value(in, &in->a, size, A_LR, false);
     else h = R(in->a.reg);
     if (!need) {
@@ -2757,19 +2943,54 @@ static void x87_mode(void)
     vmsr(A_LR);
 }
 
-/* Is the state what the trace was recorded with? All registers floats. */
+/* The registers that instruction k reads or writes, a bit for each */
+static unsigned x87_touches(unsigned k)
+{
+    const pm32_insn_t *const in = &rec.in[k];
+    const unsigned op = in->sub & 7u, group = in->sub >> 3 & 7u, top = rec.x87[k] >> 16 & 7u;
+    const unsigned st0 = 1u << top, pushed = 1u << ((top + 7u) & 7u), sti = 1u << ((top + in->a.reg) & 7u);
+    if (in->sub == PM32_FPU_WAIT) return 0;
+    if (in->a.kind == PM32_MEM) {
+        if (!(op & 1u)) return st0;
+        if (group == 0 || (group == 5 && op != 1u)) return pushed;
+        return op == 1u && (group == 5 || group == 7) ? 0u : st0;
+    }
+    if (op == 1u) return group == 0 ? pushed | sti : group == 1 ? st0 | sti : group == 5 ? pushed : st0;
+    return op == 7u && group == 4 ? 0u : st0 | sti;
+}
+/* Are they floats before instruction k, and after it? Another register may be
+ * none: what a caller left there. A trace writes no bit of FPU_WIDE. */
+static bool x87_floats(unsigned k)
+{
+    const uint32_t before = rec.x87[k], after = k + 1u < T.n ? rec.x87[k + 1u] : 0u;
+    return before != UINT32_MAX && !((before | after) & x87_touches(k));
+}
+/* Is the state what the trace was recorded with? All registers that it uses are floats. */
 static void enter_x87(void)
 {
-    const uint32_t state = rec.x87[T.i];
+    uint32_t state = rec.x87[T.i];
+    unsigned used = 0, k = T.i;
+    for (unsigned n = T.n; n && (k < T.n || rec.next[T.n - 1u] == rec.head); --n, ++k) {
+        if (k >= T.n) k = 0;
+        if (rec.in[k].op != PM32_FPU) continue;
+        if (!x87_floats(k)) break;
+        used |= x87_touches(k);
+    }
     flags_lost();
     arm_ls_imm(E, LS_LDR, A_R12, A_SP, K_FPU);
     arm_ls_imm(E, LS_LDR, A_LR, A_R12, FPU_WIDE);
+    if (used != 0xFFu) {
+        arm_dp_imm(E, DP_BIC, 0, A_LR, A_LR, ~used & 0xFFu);
+        state &= ~(uint32_t)(~used & 0xFFu);
+    }
     if (!arm_dp_imm(E, DP_SUB, 1, A_PC, A_LR, state)) {
         arm_mov32(E, A_R12, state);
         arm_dp_reg(E, DP_SUB, 1, A_PC, A_LR, A_R12, SH_LSL, 0);
     }
     again_if(C_NE);
+    const bool by_c = T.x87.by_c;
     memset(&T.x87, 0, sizeof(T.x87));
+    T.x87.by_c = by_c;
     T.x87.on = true;
     NOW.top = NOW.was_top = state >> 16 & 7u;
     T.x87.precise = state >> 8 & 0xFFu;
@@ -2787,7 +3008,7 @@ static bool x87_here(const pm32_insn_t *in)
 {
     const unsigned op = in->sub & 7u, group = in->sub >> 3 & 7u, i = in->a.reg;
     const bool last = T.i + 1u == T.n;
-    if ((rec.x87[T.i] & 0xFFu) || (!last && (rec.x87[T.i + 1u] & 0xFFu))) return false;
+    if (!x87_floats(T.i)) return false;
     if (in->sub == PM32_FPU_WAIT) return true;
     if (in->a.kind == PM32_MEM) switch (op) {
         case 0: return true;
@@ -2885,15 +3106,78 @@ static void x87_compare(unsigned b, unsigned keep, unsigned pops)
     call_out(H->compared, true);
     x87_pop(pops);
 }
+/* C does it (x87_trace.inl), without a way through the interpreter. False:
+ * that has to do it. All of the state is in struct FPU before and after. */
+static bool x87_by_c(const pm32_insn_t *in)
+{
+    const unsigned op = in->sub & 7u, group = in->sub >> 3 & 7u, i = in->a.reg;
+    const bool memory = in->a.kind == PM32_MEM, stores = memory && (op == 1 || op == 3 || op == 5) && group;
+    uint32_t a, code = op | group << 3 | (memory ? 0x200u : (uint32_t)i << 6);
+    if (in->sub == PM32_FPU_WAIT || (!memory && (op == 7 || op == 3))) return false;
+    if (memory) {
+        if (stores ? op == 7 || (group != 2 && group != 3) || !(paged ? !slow_page(true) : part_of(rec.ea[T.i], true) != UNKNOWN)
+                   : (op & 3u) == 3u && group) return false;
+        if (!stores && (op == 4 || op == 5) && !long_here(false) &&
+            !(paged && constant_address(in, &a) && plain_at(a, 8, false))) return false;
+    } else if (op == 1 ? !(group < 2 || (group == 4 && i < 2) || (group == 5 && i < 7)) : op == 2 ? group != 5 || i != 1 :
+               op == 4 ? (group & 6u) == 2 : op == 5 ? group < 2 || group > 5 : op == 6 && (group == 2 || (group == 3 && i != 1))) return false;
+    x87_spill();
+    if (memory) {
+        if (stores || op == 4 || op == 5) {
+            T.check_look = true;
+            const place_t p = paged ? locate_page(in, op == 5 || op == 4 ? 8 : 4, stores, stores) : locate(in, stores, true);
+            T.check_look = false;
+            if (p.how == AT_HOST) { if (p.reg != A_R0 || p.off) add_imm(A_R0, p.reg, p.off); }
+            else if (p.how == AT_TABLE) arm_dp_reg(E, DP_ADD, 0, A_R0, p.reg, p.index, SH_LSL, p.shift);
+            else if (p.how == AT_CHECKED) arm_dp_reg(E, DP_ADD, 0, A_R0, A_R11, p.reg, SH_LSL, 0);
+            else { T.failed = true; return true; }
+            if (stores) to_s(0, A_R0);
+            else {
+                arm_ls_imm(E, LS_LDR, A_LR, A_R0, 0);
+                arm_ls_imm(E, LS_LDR, A_R12, A_R0, 4);
+                to_s(0, A_LR);
+                to_s(1, A_R12);
+            }
+        } else {
+            load(in, op >= 6 ? L16S : L32, A_LR);
+            to_s(0, A_LR);
+        }
+        T.p = NOWHERE;
+    }
+    arm_mov32(E, A_R12, code);
+    step_by(H->x87);
+    T.x87.on = false;
+    T.x87.by_c = true;
+    return true;
+}
+/* FNSTSW AX, where C has the state */
+static void x87_status(void)
+{
+    x87_spill();
+    arm_ls_imm(E, LS_LDR, A_R12, A_SP, K_FPU);
+    arm_ls_imm(E, LS_LDRH, A_LR, A_R12, FPU_SW);
+    arm_ls_imm(E, LS_LDRB, A_R12, A_R12, FPU_TOP);
+    arm_bfi(E, A_LR, A_R12, 11, 3);
+    arm_bfi(E, R(AX), A_LR, 0, 16);
+    wrote_part(AX, 0xFFFFu);
+    T.x87.on = false;
+}
 static void x87(const pm32_insn_t *in)
 {
     const unsigned op = in->sub & 7u, group = in->sub >> 3 & 7u, i = in->a.reg;
     const uint32_t state = rec.x87[T.i];
-    if (T.x87.on && state != ((uint32_t)T.x87.precise << 8 | (uint32_t)NOW.top << 16 | (uint32_t)T.x87.rounding << 24)) {
+    if (T.x87.on && (state & ~0xFFu) != ((uint32_t)T.x87.precise << 8 | (uint32_t)NOW.top << 16 | (uint32_t)T.x87.rounding << 24)) {
         T.failed = true;        /* (never) */
         return;
     }
-    if (!x87_here(in)) { step(); T.x87.on = false; return; }
+    if (!x87_here(in)) {
+        if (T.x87.by_c && in->sub == (7 | 4 << 3) && in->a.kind == PM32_REG && !in->a.reg) { x87_status(); return; }
+        if (T.x87.by_c && in->sub == PM32_FPU_WAIT) return;
+        if (x87_by_c(in)) return;
+        step();
+        T.x87.on = false;
+        return;
+    }
     if (!T.x87.on) enter_x87();
     T.x87.pops = 0;
     if (in->sub == PM32_FPU_WAIT) return;
@@ -3315,6 +3599,14 @@ static void translate_insn(const pm32_insn_t *in)
         arm_ls_imm(E, LS_STR, A_LR, A_R12, (uint32_t)offsetof(CPU, flags));
         break;
     case PM32_FPU: x87(in); break;
+    case PM32_STRING:                   /* REP MOVS and STOS, bytes or doublewords: f32p_moves() */
+        if (paged && in->rep == 0xF3 && in->segment == PM32_NO_REG && in->addr_width == 32 && in->width != 16 &&
+            ((in->sub & ~1u) == 0xA4 || (in->sub & ~1u) == 0xAA)) {
+            x87_spill();
+            arm_mov32(E, A_R0, (in->width == 32 ? 2u : 0u) | ((in->sub & ~1u) == 0xAA ? 4u : 0u));
+            step_by(H->moves);
+        } else step();
+        break;
     default: step(); break;
     }
 }
@@ -3346,6 +3638,52 @@ static void live_flags(void)
         }
         if (loop) T.end_need = (uint8_t)live;
         if (!loop || first == live) break;
+    }
+}
+
+/* A flat loop with one RAM write, no helpers and no bounds checks in the
+ * body can borrow r6 after the entry checks. Store through on every turn:
+ * even a load that aliases the counter must see the latest value. */
+static unsigned loop_counter(void)
+{
+    unsigned at = T.n;
+    for (unsigned i = 0; i < T.n; ++i) {
+        const pm32_insn_t *const in = &rec.in[i];
+        switch (in->op) {
+        case PM32_INCDEC:
+            if (in->a.kind != PM32_MEM) break;
+            if (at != T.n || in->a.width != 32 || in->ea.base != PM32_NO_REG ||
+                in->ea.index != PM32_NO_REG || in->ea.scale || soft_tail(in, in->ea.disp) ||
+                !part_of(in->ea.disp, true)) return T.n;
+            at = i;
+            break;
+        case PM32_MOV:
+            if (in->a.kind == PM32_MEM && (in->b.kind != PM32_REG || !in_video(rec.ea[i]))) return T.n;
+            break;
+        case PM32_ALU: case PM32_SHIFT: case PM32_SHLD: case PM32_SHRD:
+            if (in->a.kind == PM32_MEM) return T.n;
+            break;
+        case PM32_MOVZX: case PM32_MOVSX: case PM32_LEA: case PM32_NOP:
+        case PM32_JCC: case PM32_JMP: case PM32_LOOP: break;
+        default: return T.n;
+        }
+    }
+    return at;
+}
+
+/* Narrow branches stay within the trace. compact() expects an EIP after a
+ * wide unconditional branch to a trace, even one back to our own header. */
+static void loop_branch(uint32_t target, int cond)
+{
+    const uint32_t back = E->pos + 4u - target;
+    const uint32_t mask = cond == C_AL ? 0x7FFu : 0xFFu;
+    if (back <= mask + 1u) {
+        const uint32_t op = cond == C_AL ? 0xE000u : 0xD000u | (unsigned)cond << 8;
+        arm_e16(E, (uint16_t)(op | ((0u - back) >> 1 & mask)));
+    } else {
+        const uint32_t at = arm_branch_slot(E);
+        if (!arm_patch_branch(E, at, target, cond)) T.failed = true;
+        if (cond == C_AL) word(rec.head);
     }
 }
 
@@ -3390,6 +3728,13 @@ static void translate(unsigned before, const int32_t *down, const int32_t *up)
             }
             to_s(24u + k, A_R0);
         }
+    const unsigned entry_exits = T.n_exits;
+    T.counter_lost = false;
+    if (T.counter < T.n) {
+        arm_mov32(E, A_R0, (uint32_t)(uintptr_t)fast_memory + rec.in[T.counter].ea.disp);
+        arm_ls_imm(E, LS_LDR, A_R6, A_R0, 0);
+        T.p = NOWHERE;
+    }
     T.fixed = 0xFF;
     const unsigned pointer = T.q;
     const uint32_t body = E->pos;
@@ -3410,22 +3755,40 @@ static void translate(unsigned before, const int32_t *down, const int32_t *up)
                 J->soft[k--] = J->soft[last];
             }
     }
+    const bool counter = T.counter < T.n;
+    if (counter && (T.counter_lost || T.n_calls != 1u || T.n_stubs)) {
+        T.counter = T.n;
+        T.again = true;
+        return;
+    }
     if (!T.left) {
         x87_spill();
         if (end == rec.head) {                          /* SUBS.W r8, #n; BPL body; else as from outside */
             if (pointer < 8u) restore_pointer(pointer);
             arm_e32(E, 0xF1B8, (uint16_t)(0x0800u | T.n));
-            const uint32_t on = arm_branch_slot(E);
+            loop_branch(body, C_PL);
+            if (counter) arm_mov32(E, A_R6, jit32_extended - MARGIN);
             arm_dp_imm(E, DP_ADD, 0, A_R8, A_R8, T.n);
-            const uint32_t over = arm_branch_slot(E);
-            if (!arm_patch_branch(E, on, body, C_PL) || !arm_patch_branch(E, over, 0, C_AL)) T.failed = true;
-        } else call_out(rec.refused ? H->again : H->link, true);
-        word(end);
+            loop_branch(0, C_AL);
+        } else {
+            call_out(rec.refused ? H->again : H->link, true);
+            word(end);
+        }
     }
+    uint32_t miss = 0;
     for (unsigned k = 0; k < T.n_exits; ++k) {
         const exit_t *const x = &T.exit[k];
+        /* All TO_MISS checks precede the body, with the same EIP, count and x87 state. */
+        if (x->kind == TO_MISS) {
+            if (miss) {
+                if (!arm_patch_branch(E, x->pos, miss, x->cond)) T.failed = true;
+                continue;
+            }
+            miss = E->pos;
+        }
         const unsigned rest = x->rest + (x->kind == TO_AGAIN || x->kind == TO_MISS);
         if (!arm_patch_branch(E, x->pos, E->pos, x->cond)) T.failed = true;
+        if (counter && k >= entry_exits) arm_mov32(E, A_R6, jit32_extended - MARGIN);
         if (paged && x->kind == TO_AGAIN && !is_often(x->ip) && T.n_sites + T.n_stubs < JIT32_SITES && T.n_outs < X87_OUTS) {
             call_out(f32pj_leave, true);                /* (most of them never run) */
             T.site[T.n_sites++] = (site_t){ .off = (uint16_t)E->pos, .rest = (uint8_t)rest, .x87 = out_number(&x->x87), .ip = x->ip };
@@ -3465,13 +3828,15 @@ bool jit32_record_end(bool stuck)
     T.for_float = false;
     int32_t down[8], up[8];
     unsigned before = 0;
+    T.counter = T.n;
     translate(0, down, up);
     if (rec.next[T.n - 1u] == rec.head && !T.left) {
         for (unsigned g = 0; g < 8u; ++g)
             if (stays(g, &down[g], &up[g]) && (T.want[g].where != VIDEO || vga_direct.base)) before |= 1u << g;
         if (is_mixed(rec.head)) before = 0;
     }
-    if (before) {
+    if (!paged && !T.no_holds && !T.left) T.counter = loop_counter();
+    if (before || T.counter < T.n) {
         memset(T.loud, 0, sizeof(T.loud));
         memset(T.keep, 0, sizeof(T.keep));
         translate(before, down, up);
@@ -3510,6 +3875,7 @@ bool jit32_record_end(bool stuck)
     t->live = 1;
     t->misses = 0;
     t->holds = false;
+    t->loop = rec.next[T.n - 1u] == rec.head;
     for (unsigned k = 0; k < T.held; ++k) t->holds |= T.hold[k].kind == HOLD_SOFT;
     t->n_sites = (uint8_t)T.n_sites;
     t->n_outs = (uint8_t)T.n_outs;
@@ -3528,11 +3894,17 @@ bool jit32_record_end(bool stuck)
     J->bare_hi = 0;
     const uint32_t heat = rec.jumps * T.n * JIT16_WORTH / 128u;
     HEATS[id] = (uint16_t)(heat < 0x9000u ? heat : 0x9000u);
+    if (max_traces > JIT16_TRACES) end_at(rec.head);
     enter(rec.head_cs, rec.head, at | 1u);
     jit32_stats.traces++;
     jit32_stats.insns += T.n;
     jit32_stats.bytes += len;
     jit32_stats.live++;
+#ifdef SHELF_STRESS                             /* (a test: some of them leave each time) */
+    static uint32_t dice = 1;
+    for (unsigned k = 0; k < n_traces; ++k) if ((dice = dice * 1103515245u + 12345u) >> 30 == 0) number[k] |= GOES;
+    compact();
+#endif
     return true;
 }
 
@@ -3540,7 +3912,7 @@ bool jit32_record_end(bool stuck)
 static void reset(void)
 {
     stale = false;
-    forget_all();
+    forget_traces();
     memset(J->plain, 0, sizeof(J->plain));
     memset(J->known_page, 0, sizeof(J->known_page));
     memset(J->code_page, 0, sizeof(J->code_page));
@@ -3565,19 +3937,22 @@ void jit32_start(uint8_t *where, uint32_t size, bool with_paging)
     stack_narrow = false;
     if (!J) return;
     memset(J, 0, sizeof(*J));
+    shelf_size = (JIT32_MEMORY - sizeof(*J) - SHELF_SLOTS * 4u - 8u) & ~7u;
+    shelf = (uint32_t *)(void *)(((uintptr_t)(J + 1) + 7u) & ~(uintptr_t)7u);
     home = where;
     home_size = size;
     use_room(where, size);
     reset();
 }
 /* The traces have their place elsewhere from here on; none is on the stack. */
+static void move_to(uint8_t *where, uint32_t size);
 void jit32_move(uint8_t *where, uint32_t size)
 {
     if (!J) return;
     if (n_traces) jit32_stats.flushes++;
     use_room(where, size);
     if (stale) { reset(); return; }
-    forget_all();
+    forget_traces();
     J->soft_direct = 0;
 }
 #ifndef JIT32_ENOUGH                            /* bytes of traces, to ask for more room */
@@ -3597,6 +3972,7 @@ void jit32_stop(void)
 {
     jit32_flush();
     J = NULL;
+    shelf = NULL;
     jit32_code_size = 0;
 }
 bool JIT32_SRAM(jit32_ready)(uint32_t extended)

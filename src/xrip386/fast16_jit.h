@@ -44,6 +44,7 @@ typedef struct {
     uint32_t live;                      /* now */
     uint32_t flushes, killed, links, attempts, cold, evicted, compactions;
     uint32_t trapped;                   /* exceptions: f32p_trap() */
+    uint32_t shelved;                           /* came back from the shelf */
 } jit16_stats_t;
 extern jit16_stats_t jit16_stats;
 
@@ -95,14 +96,14 @@ bool jit16_full(void);                  /* they could use more */
 
 /* ---- the traces of fast32 (fast32_jit.c), while it is loaded ---- */
 #ifndef JIT32_MEMORY
-#define JIT32_MEMORY 122880u            /* PSRAM: the same as jit16_memory(), for both; behind it is what the lent display memory had */
+#define JIT32_MEMORY 212992u            /* PSRAM: the same as jit16_memory(), for both, and the shelf of fast32_jit.c; behind it is what the lent display memory had */
 #endif
 /* With so much room in SRAM (jit32_move()) the tables are larger ones. */
 #ifndef JIT32_BIG
 #define JIT32_BIG 0xE000u
 #endif
 #ifndef JIT32_TRACES
-#define JIT32_TRACES 1200u
+#define JIT32_TRACES 1450u
 #define JIT32_SLOTS 2048u               /* (a table 0.85 full loses entries: they are looked for in JIT16_PROBES slots) */
 #endif
 #ifndef JIT32_FEW_TRACES                /* less than JIT32_TIGHT is lent */

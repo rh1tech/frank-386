@@ -25,11 +25,14 @@ void fast32p_lent(uint32_t by);         /* sets it, while fast32p is in the aren
 #define LENDS_CODE 1
 extern uint8_t __start_lent_text[], __stop_lent_text[];         /* (memmap.ld.in) */
 #define LENT_CODE __attribute__((noinline, noclone, used, section("lent_text")))
+/* In a file all of which is lent (fpu.c): this one stays in flash. No LENT() for it. */
+#define NOT_LENT __attribute__((noinline, noclone, section(".xrip_cold.not_lent")))
 #define LENT(function) ((__typeof__(&(function)))((uintptr_t)(function) + lent_code))
 #define AWAY(function) \
     ({ __typeof__(&(function)) away_ = (function); __asm__("" : "+r"(away_)); away_; })
 #else
 #define LENDS_CODE 0
+#define NOT_LENT __attribute__((noinline))
 #define LENT_CODE __attribute__((noinline))
 #define LENT(function) (function)
 #define AWAY(function) (function)

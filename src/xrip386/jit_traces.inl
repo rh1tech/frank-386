@@ -61,7 +61,7 @@ static uint32_t home_size, arena_size;          /* that of all banks */
  * the next: start[k], and bank.from to bank.to. A trace is in one of them,
  * by number: what is left of a bank behind its last trace (used) is a hole,
  * and looks like the end of that trace. */
-#define BANKS 2u
+#define BANKS 3u
 #define NO_WORD UINT32_MAX
 static struct bank { uint32_t host, from, to, used; } bank[BANKS]      /* host: of word 0, if it were there */
 #if !defined(XLAT_HOST_TEST) && !FAST32
@@ -231,13 +231,16 @@ static uint32_t of_density(unsigned d, uint32_t words)      /* the least heat */
  * others together, each as far down as it fits in a bank: never up. Every
  * branch out of a trace is a BL or B.W: to a helper, to its new distance; to a
  * trace, too, or back to what it was if it goes. */
+#ifndef SHELVE
+#define SHELVE(k) ((void)0)
+#endif
 static void compact(void)
 {
     uint16_t *const to = J->to;
     uint32_t end = 0, used[BANKS] = { 0 };
     unsigned left = 0;
     for (unsigned k = 0; k < n_traces; ++k) {
-        if (number[k] & GOES) continue;
+        if (number[k] & GOES) { SHELVE(k); continue; }
         const uint32_t words = words_of(k), at = fit(end, words);
         to[k] = (uint16_t)at;
         used[bank_of(at) - bank] = end = at + words;
@@ -336,9 +339,11 @@ static bool wins_room(uint32_t words)
         while (d < own && (free < BATCH || numbers < BATCH / 32u)) { free += in[d]; numbers += many[d++]; }
         free = arena_size / 4u - start[n_traces];
         numbers = MAX_TRACES - n_traces;
+        for (unsigned k = 0; k < n_traces; ++k)         /* the dead go in any case */
+            if (!TRACE_AT(k)->live) { number[k] |= GOES; free += start[k + 1u] - start[k]; ++numbers; }
         for (unsigned k = 0; k < n_traces && (free < BATCH || free < want || numbers < BATCH / 32u); ++k) {
             const uint32_t w = start[k + 1u] - start[k];
-            if (density(HEATS[number[k]], w) < d) { number[k] |= GOES; free += w; ++numbers; }
+            if (!(number[k] & GOES) && density(HEATS[number[k]], w) < d) { number[k] |= GOES; free += w; ++numbers; }
         }
         compact();
     }

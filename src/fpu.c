@@ -831,7 +831,8 @@ void fpu_arith_odd(FPU *fpu, int group, unsigned int d, uint32_t a, uint32_t b)
 	fparith_floats(fpu, group, d - fpu->top, x.f, y.f);
 }
 
-bool fpu_exec2(FPU *fpu, void *cpu, bool opsz16, int op, int group, int seg, uint32_t addr)
+/* (the traces do not need it: jit32_x87()) */
+NOT_LENT bool fpu_exec2(FPU *fpu, void *cpu, bool opsz16, int op, int group, int seg, uint32_t addr)
 {
 	double a;
 	switch (op) {
@@ -1525,6 +1526,7 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 }
 
 #if FAST16 && FAST16_JIT && FAST32 && defined(NO_PAGING)
+#include "xrip386/x87_trace.inl"
 #include "xrip386/x87_fast.inl"
 #endif
 

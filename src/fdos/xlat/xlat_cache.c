@@ -643,7 +643,7 @@ static void lend_room(uint32_t now)
     fast16_stats.rooms++;
 #endif
 #if LENDS_CODE
-    const uint32_t code = (uint32_t)(__stop_lent_text - __start_lent_text);
+    const uint32_t code = ((uint32_t)(__stop_lent_text - __start_lent_text) + 7u) & ~7u;      /* (constants are read relative to a PC that is a multiple of 4) */
     if (fast32_loaded && fast32_paged && size >= LENT_LEAST + code && lend_code(place + size - code, code)) {
         size -= code;
 #if FAST16_STATS

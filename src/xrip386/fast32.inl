@@ -99,7 +99,7 @@ static inline __attribute__((always_inline)) uint32_t f32_fpu_body(uint32_t opco
     const uint32_t group = modrm >> 3 & 7u, st = modrm & 7u;
     if (modrm < 0xC0u)
         return (opcode == 1u && group == 1u) || (opcode == 3u && (group == 4u || group == 6u)) || (opcode == 5u && group == 5u)
-                   ? false : LENT(fpu_exec2)(c->fpu, c, opsz16, (int)opcode, (int)group, 0, address);
+                   ? false : fpu_exec2(c->fpu, c, opsz16, (int)opcode, (int)group, 0, address);
     switch (opcode) {
     case 1: if (modrm == 0xEFu || (group == 4u && (st & 2u))) return false; break;
     case 2: if (modrm != 0xE9u) return false; break;
