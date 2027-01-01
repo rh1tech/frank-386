@@ -144,7 +144,14 @@ static inline __attribute__((always_inline)) uint8_t *f32p_edge(uint32_t offset,
 static inline bool f32p_follows(const uint8_t *page, const uint8_t *at)
 {
 #if F32_PAST_PAGES
-    return page && PHYSICAL(page) == PHYSICAL(at);
+    if (!page) return false;
+    const uint8_t *const before = at - 0x1000u;         /* (that is a page of theirs) */
+    if (IS_NEAR(before) || IS_NEAR(page)) return page == at && IS_NEAR(before) && IS_NEAR(page);
+    if (past_hard) {
+        const uint32_t lo = past_range[1].lo, size = past_range[1].hi - lo;
+        if ((PHYSICAL(before) - lo < size) != (PHYSICAL(page) - lo < size)) return false;
+    }
+    return PHYSICAL(page) == PHYSICAL(at);
 #else
     return page == at;
 #endif
@@ -287,7 +294,7 @@ static LENT_CODE bool f32p_compare(void)
         if (!*e) continue;
         t.bits = *e & 2u ? 0x61u | user | user >> 1 : 0x21u | user;
         t.at = UINT32_MAX;                              /* (its table may have been left for the other bits) */
-        if (!f32p_leads(&t, first + (*e >> 2 & 0x3FFFu), *e >> 16 << 12 & 0xFFFFFFu)) *e = 0;
+        if (!f32p_leads(&t, first + (*e >> 2 & 0x3FFFu), PHYSICAL(memory + (*e >> 16 << 12)))) *e = 0;
     }
     return true;
 }
@@ -521,6 +528,7 @@ static inline __attribute__((always_inline)) uint32_t f32p_block_body(CPU *c, ui
     n = n / size < left ? n / size : left;
     if (!n) return 0;
     const uint32_t bytes = n * size;
+    F32_PAST(if (f32p_watching) { AWAY(f32p_noted)(di, bytes, true); if (from) AWAY(f32p_noted)(si, bytes, false); })
     uint8_t *const s = from ? f32p_direct(si, false) : NULL;
     uint8_t *const d = f32p_direct(di, true);
     if (d && !from) {

@@ -2,6 +2,7 @@
  * ordinary SRAM. The fault handler never allocates, logs, or walks JIT
  * descriptors. Existing MPU regions, MAIR users and other faults are kept. */
 #include "pm32_mpu.h"
+#include "../../xrip386/lent_code.h"
 /* Only CMake's XLAT_MPU build compiles this; the host/ARM test globs of the
  * src/fdos/xlat sources get an empty unit. */
 #if defined(XLAT_MPU) && XLAT_MPU
@@ -308,6 +309,64 @@ FAULT_WRAPPER(mpu_memmanage,0)
 FAULT_WRAPPER(mpu_hardfault,1)
 FAULT_WRAPPER(mpu_busfault,2)
 
+/* The most frequent of all, some 500 a second: a page at an end of a run that
+ * is past the cache is wanted by its other address (past_fault(), which does
+ * the same). From flash the way there and back was 6000 clocks. This one is
+ * lent (lent_code.h), so it calls nobody. True: done. */
+#define PAST_ALIAS 0x04000000u
+uint32_t pm32_mpu_flips, pm32_mpu_flips_at[PM32_MPU_HOLES];
+uint32_t pm32_mpu_pairs;            /* so many holes are of ranges with pieces */
+static LENT_CODE uint32_t mpu_flip(void)
+{
+    if(CFSR!=MEM_FAULT) return 0;
+    const uint32_t address=MMFAR, n=pm32_mpu_pairs<holes?pm32_mpu_pairs:holes;
+    for(uint32_t i=1;i<n;i+=i%3u) {             /* 1, 2, 4, 5: the first of three is the inside of a run */
+        const uint32_t lo=hole_lo[i], hi=hole_hi[i];
+        if(address<lo || address>=hi) continue;
+        const uint32_t to=lo&PAST_ALIAS?lo-PAST_ALIAS:lo+PAST_ALIAS;    /* is closed from here on */
+        const uint32_t old=MPU_RNR;
+        if(!(to&PAST_ALIAS))                    /* in the cache until now */
+            for(uint32_t at=to;at!=to+(hi-lo);at+=8u) {
+                REG8(at+0x08000003u)=0;         /* write back, */
+                REG8(at+0x08000002u)=0;         /* and drop */
+            }
+        __asm volatile("dsb" ::: "memory");
+        hole_lo[i]=to; hole_hi[i]=to+(hi-lo);
+        MPU_RNR=pm32_mpu_slots[i+1u].hw;
+        MPU_RLAR=0;
+        MPU_RBAR=to|1u;
+        MPU_RLAR=((to+(hi-lo)-1u)&~31u)|((uint32_t)attr<<1)|1u;
+        MPU_RNR=old;
+        ++pm32_mpu_flips;
+        ++pm32_mpu_flips_at[i];
+        CFSR=MEM_FAULT;
+        __asm volatile("dsb sy\n isb sy" ::: "memory");
+        return 1;
+    }
+    return 0;
+}
+#if LENDS_CODE
+__attribute__((naked,used,section(".time_critical.mpu_first"))) static void mpu_first(void)
+{
+    __asm volatile(
+        "push {r4, lr}\n"
+        "ldr r0, =mpu_flip\n"
+        "ldr r1, =lent_code\n"
+        "ldr r1, [r1]\n"
+        "add r0, r1\n"
+        "orr r0, r0, #1\n"
+        "blx r0\n"
+        "pop {r4, lr}\n"
+        "cbz r0, 1f\n"
+        "bx lr\n"
+        "1: ldr r0, =mpu_memmanage\n"
+        "bx r0\n"
+        ".ltorg\n");
+}
+#else
+#define mpu_first mpu_memmanage
+#endif
+
 /* Do not replace pre-existing MPU regions, including a possible stack
  * guard. Armv8-M does not permit overlapping enabled regions. Preserve
  * the privileged background map, all active MAIR attributes and RNR. */
@@ -348,7 +407,7 @@ static bool init(void)
     attr=(uint8_t)a;
     previous_hard=vectors[3]; previous_mem=vectors[4];
     vectors[3]=(uint32_t)(uintptr_t)mpu_hardfault;
-    vectors[4]=(uint32_t)(uintptr_t)mpu_memmanage;
+    vectors[4]=(uint32_t)(uintptr_t)mpu_first;
     SHPR_MEM=0; /* highest configurable priority */
     SHCSR|=1u<<16; /* MEMFAULTENA */
     drain();

@@ -754,7 +754,7 @@ static uint32_t fast16_stats_live(unsigned idx, unsigned *code)
         case 113: return f32p_traps;
         case 114: return jit32_stats.trapped;
 #if F32_PAST_PAGES
-        case 131: return past_stats.moved;
+        case 131: return past_stats.moved + pm32_mpu_flips;
 #endif
 #endif
         default: return 0;                  /* (74 to 76: the name of the program) */

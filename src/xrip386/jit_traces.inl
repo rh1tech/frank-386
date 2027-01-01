@@ -408,8 +408,16 @@ static void add_bank(uint8_t *where, uint32_t size)
 /* The first bank is there; much room (lent display memory): with larger
  * tables, in what the small ones have otherwise and in home, and what is left
  * of that is a bank, too. */
+static uint8_t *banks_at;
+static uint32_t banks_size, near_room;   /* what use_room() had last; bytes that memory of the guest has at the end of home */
+static uint8_t *near_at;
+static uint32_t near_most;              /* pages: so many could be there */
 static void use_room(uint8_t *where, uint32_t size)
 {
+    banks_at = where;
+    banks_size = size;
+    near_at = NULL;
+    near_most = 0;
     span_t span[SPANS] = { [LENT] = { where, size } };
     if (where != home && size >= JIT32_BIG) {
         span[SMALL] = (span_t){ (uint8_t *)jit16_tables.slot, sizeof(jit16_tables.slot) };
@@ -430,7 +438,17 @@ static void use_room(uint8_t *where, uint32_t size)
     n_traces = n_banks = 0;
     arena_size = 0;
     add_bank(span[LENT].at, span[LENT].left);
-    add_bank(span[REST].at, span[REST].left);
+    if (where != home) {
+        span_t *const s = span + REST;
+        uint8_t *const at = (uint8_t *)(((uintptr_t)s->at + s->left - near_room) & ~(uintptr_t)4095u);
+        const uintptr_t last = ((uintptr_t)s->at + s->left) & ~(uintptr_t)4095u;
+        near_most = last > (uintptr_t)s->at ? (last - (uintptr_t)s->at) >> 12 : 0u;
+        if (near_room && near_room >> 12 <= near_most) {
+            near_at = at;
+            add_bank(s->at, (uint32_t)(at - s->at));
+            add_bank(at + near_room, (uint32_t)(s->at + s->left - (at + near_room)));
+        } else add_bank(s->at, s->left);
+    } else add_bank(span[REST].at, span[REST].left);
 #if defined(XLAT_HOST_TEST)
     for (const struct bank *b = bank; b != bank + n_banks; ++b) {       /* nothing but what is theirs */
         const uintptr_t at = b->host + 4u * b->from, end = b->host + 4u * b->to;

@@ -26,6 +26,11 @@ static unsigned past_stand_blocks;
 #define PAST_LINE(at) (*(volatile uint64_t *)((at) & ~(uintptr_t)7u) = 0xDEADBEEFDEADBEEFull)
 #define PAST_FENCE() ((void)past_stand_blocks++)
 #endif
+#define PAST_LOCK() 0u
+#define PAST_UNLOCK(irq) ((void)(irq))
+extern uint32_t pm32_mpu_pairs;
+uint32_t pm32_mpu_pairs;
+static bool past_hard;                  /* (past_pages.inl) a range without pieces, behind those with */
 #define PAST_ALLOWED() true
 #ifndef PAST_CLOSED
 #define PAST_CLOSED PROT_NONE
@@ -68,7 +73,9 @@ bool pm32_mpu_shut(const uint32_t (*range)[2], unsigned n)
 {
     pm32_mpu_open();
     past_stand_protect(0x11000000u + PAST_ALIAS, 0x11000000u + PAST_ALIAS + past_stand_size, PAST_CLOSED);
-    for (unsigned k = 0; k < n; k += 3u)        /* the usual addresses of a run; its others are open */
+    for (unsigned k = pm32_mpu_pairs; k < pm32_mpu_pairs + (past_hard ? 1u : 0u); ++k)
+        past_stand_protect(range[k][0] + PAST_ALIAS, range[k][1] + PAST_ALIAS, PROT_READ | PROT_WRITE);
+    for (unsigned k = 0; k < pm32_mpu_pairs; k += 3u)        /* the usual addresses of a run; its others are open */
         past_stand_protect(range[k + 1u][0] + PAST_ALIAS, range[k][1] + PAST_ALIAS, PROT_READ | PROT_WRITE);
     for (; past_stand_holes < n; ++past_stand_holes) {
         past_stand_hole[past_stand_holes][0] = range[past_stand_holes][0];
@@ -110,6 +117,8 @@ static bool past_stand_trap(mcontext_t *m, uint32_t address)
 static void *past_stand_memory(uint32_t size)           /* at 0x11000000 */
 {
     if (mmap((void *)0x4FFFE000u, 0x80004000u, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) return MAP_FAILED;
+    /* SRAM for a run of pages: that of the test, and of jit32_near() */
+    if (mmap((void *)0x20040000u, 0x20000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) return MAP_FAILED;
     const int file = (int)syscall(SYS_memfd_create, "ram", 0u);
     past_stand_size = size;
     if (file < 0 || ftruncate(file, size)) return MAP_FAILED;

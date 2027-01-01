@@ -3949,6 +3949,41 @@ static void move_to(uint8_t *where, uint32_t size);
 void jit32_move(uint8_t *where, uint32_t size)
 {
     if (!J) return;
+#if F32_PAST_PAGES
+    near_leaves();
+#endif
+    near_room = 0;
+    move_to(where, size);
+}
+#if F32_PAST_PAGES
+uint32_t jit32_near_most(void)
+{
+#ifdef XLAT_HOST_TEST
+    return 16u;
+#else
+    return J && paged ? near_most : 0u;
+#endif
+}
+bool jit32_roomy(uint32_t bytes) { return J && 4u * start[n_traces] + bytes < arena_size + near_room; }
+uint8_t *jit32_near(uint32_t pages)
+{
+    near_leaves();
+    if (!J || !paged) return NULL;
+#ifdef XLAT_HOST_TEST                           /* (its arena is too small for that) */
+    near_room = 0;
+    move_to(banks_at, banks_size);
+    return pages && pages <= 16u ? (uint8_t *)0x20050000u : NULL;
+#else
+    if (near_room != pages * 4096u) {
+        near_room = pages * 4096u;
+        move_to(banks_at, banks_size);
+    }
+    return near_at;
+#endif
+}
+#endif
+static void move_to(uint8_t *where, uint32_t size)
+{
     if (n_traces) jit32_stats.flushes++;
     use_room(where, size);
     if (stale) { reset(); return; }
@@ -3970,6 +4005,10 @@ void jit32_flush(void)
 }
 void jit32_stop(void)
 {
+#if F32_PAST_PAGES
+    near_leaves();
+#endif
+    near_room = 0;
     jit32_flush();
     J = NULL;
     shelf = NULL;

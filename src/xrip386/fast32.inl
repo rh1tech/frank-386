@@ -539,7 +539,7 @@ static inline __attribute__((always_inline)) uint32_t f32_copy_body(uint8_t *d, 
 static uint32_t F32_CODE(f32_copy_blocks)(uint8_t *d, const uint8_t *s, uint32_t bytes) { return f32_copy_body(d, s, bytes); }
 static uint32_t F32_PAGED(f32p_copy_blocks)(uint8_t *d, const uint8_t *s, uint32_t bytes) { return f32_copy_body(d, s, bytes); }
 #if F32_PAST_PAGES      /* (memory by either address) */
-#define F32_SAME_CHIP(d, s) (PHYSICAL(d) < 0x1000000u && ((uintptr_t)(d) >> 24 == (uintptr_t)(s) >> 24 || (uintptr_t)(d) - (uintptr_t)(s) + 0x1000000u - PAST_ALIAS < 0x2000000u || (uintptr_t)(s) - (uintptr_t)(d) + 0x1000000u - PAST_ALIAS < 0x2000000u))
+#define F32_SAME_CHIP(d, s) (!IS_NEAR(d) && !IS_NEAR(s) && PHYSICAL(d) < 0x1000000u && ((uintptr_t)(d) >> 24 == (uintptr_t)(s) >> 24 || (uintptr_t)(d) - (uintptr_t)(s) + 0x1000000u - PAST_ALIAS < 0x2000000u || (uintptr_t)(s) - (uintptr_t)(d) + 0x1000000u - PAST_ALIAS < 0x2000000u))
 #else
 #define F32_SAME_CHIP(d, s) ((uintptr_t)(d) >> 24 == (uintptr_t)(s) >> 24)
 #endif
