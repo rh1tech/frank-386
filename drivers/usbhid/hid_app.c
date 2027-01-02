@@ -7,7 +7,6 @@
  */
 
 #include "tusb.h"
-extern void hcd_rp2040_in_listen(void) __attribute__((weak));   /* drivers/tinyusb; not with PIO-USB */
 #include "usbhid.h"
 #include "debug.h"
 #include "usbgamepad.h"
@@ -422,7 +421,6 @@ void usbhid_init(void) {
 void usbhid_task(void) {
     // Process USB events
     tuh_task();
-    if (hcd_rp2040_in_listen) hcd_rp2040_in_listen();   /* a device muted by a lost ACK is heard again */
 
     // Process key repeat (typematic)
     process_key_repeat();
